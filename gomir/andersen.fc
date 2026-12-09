@@ -8,7 +8,7 @@
 package gomir pure
 
 import (
-	"github.com/zerogo-lang/zerogo/gotype"
+	"github.com/rosenk/zerogo/gotype"
 )
 
 func SolveAndersen(env *gotype.TypeEnv, m *Program) {

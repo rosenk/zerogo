@@ -2,9 +2,9 @@ package gotype
 
 import (
 	"std/testing"
-	"github.com/zerogo-lang/zerogo/gopool"
-	"github.com/zerogo-lang/zerogo/golex"
-	"github.com/zerogo-lang/zerogo/goast"
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/goast"
 )
 
 var tPool gopool.Pool

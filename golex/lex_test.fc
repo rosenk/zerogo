@@ -2,7 +2,7 @@ package golex
 
 import (
 	"std/testing"
-	"github.com/zerogo-lang/zerogo/gopool"
+	"github.com/rosenk/zerogo/gopool"
 )
 
 var testPool gopool.Pool

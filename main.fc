@@ -8,12 +8,12 @@ package main with Stdio, FS, Env, Syscall, Globals
 
 import (
 	"std/os"
-	"github.com/zerogo-lang/zerogo/gopool"
-	"github.com/zerogo-lang/zerogo/golex"
-	"github.com/zerogo-lang/zerogo/goast"
-	"github.com/zerogo-lang/zerogo/gotype"
-	"github.com/zerogo-lang/zerogo/gomir"
-	"github.com/zerogo-lang/zerogo/gocodegen"
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/goast"
+	"github.com/rosenk/zerogo/gotype"
+	"github.com/rosenk/zerogo/gomir"
+	"github.com/rosenk/zerogo/gocodegen"
 )
 
 var gPool gopool.Pool

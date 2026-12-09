@@ -2,8 +2,8 @@
 package goast pure
 
 import (
-	"github.com/zerogo-lang/zerogo/gopool"
-	"github.com/zerogo-lang/zerogo/golex"
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
 )
 
 type Parser struct {

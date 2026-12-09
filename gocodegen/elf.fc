@@ -1,7 +1,7 @@
 // Direct static Linux x86-64 ELF64 + DWARF v4 linker (zero gcc/as/ld!).
 package gocodegen pure
 
-import "github.com/zerogo-lang/zerogo/gopool"
+import "github.com/rosenk/zerogo/gopool"
 
 const (
 	ELFBaseVaddr u64 = 0x400000

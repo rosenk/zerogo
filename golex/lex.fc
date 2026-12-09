@@ -2,7 +2,7 @@
 // Semicolon Insertion (ASI), full literal parsing, and zero heap allocation.
 package golex pure
 
-import "github.com/zerogo-lang/zerogo/gopool"
+import "github.com/rosenk/zerogo/gopool"
 
 const (
 	MaxTokens usize = 65536

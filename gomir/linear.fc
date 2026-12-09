@@ -3,8 +3,8 @@
 package gomir pure
 
 import (
-	"github.com/zerogo-lang/zerogo/gopool"
-	"github.com/zerogo-lang/zerogo/gotype"
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/gotype"
 )
 
 type AnalyzeOpts struct {

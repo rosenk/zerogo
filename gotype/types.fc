@@ -4,8 +4,8 @@
 package gotype pure
 
 import (
-	"github.com/zerogo-lang/zerogo/gopool"
-	"github.com/zerogo-lang/zerogo/goast"
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/goast"
 )
 
 const (

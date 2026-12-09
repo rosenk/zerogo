@@ -1,3 +1,3 @@
-module github.com/zerogo-lang/zerogo
+module github.com/rosenk/zerogo
 
 finc 0.52.0
