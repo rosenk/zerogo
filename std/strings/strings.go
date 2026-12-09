@@ -211,6 +211,17 @@ func (b *Builder) Reset() {
 	b.buf = b.buf[:0]
 }
 
+func (b *Builder) Grow(n int) {
+	if n <= 0 {
+		return
+	}
+	if cap(b.buf)-len(b.buf) < n {
+		nb := make([]byte, len(b.buf), 2*cap(b.buf)+n)
+		copy(nb, b.buf)
+		b.buf = nb
+	}
+}
+
 func (b *Builder) WriteByte(c byte) error {
 	b.buf = append(b.buf, c)
 	return nil

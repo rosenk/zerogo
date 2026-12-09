@@ -33,8 +33,15 @@ const (
 
 func (g *CodeGen) emitBibopRuntime() {
 	// 1. _zg_bibop_alloc(rdi=sizeBytes, rsi=initRC) -> rax=zeroed slot ptr
+	// Large objects (> 2048 bytes) exceed max BiBOP slab class -> delegate to RtRegionAlloc!
 	g.RtOff[RtBibopAlloc-RtStart] = u32(g.CodeLen)
 	baOff := u32(g.CodeLen)
+	g.cmpRI(RDI, 2048)
+	smallObj := g.newLabel()
+	g.jccLabel(CCBe, smallObj)
+	g.callTarget(RtRegionAlloc)
+	g.ret()
+	g.bindLabel(smallObj)
 	g.pushR(RBP); g.movRR(RBP, RSP)
 	g.subRI(RSP, 64)
 	g.store64(RBP, -8, RDI)  // sizeBytes

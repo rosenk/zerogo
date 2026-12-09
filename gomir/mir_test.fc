@@ -231,3 +231,55 @@ func main() {
 	t.Assert(te.MonoFuncCount >= 1, "generic pickFirst monomorphized at least once")
 	t.Assert(tm.PrunedFuncCount >= 1, "dead unusedDeadHelper pruned by reachability DCE")
 }
+
+func TestClosuresIndirectCallsFallthroughAndMultiReturn(t *testing.T) {
+	src := `package main
+func makeCounter(start int) func() int {
+	n := start
+	return func() int {
+		n++
+		return n
+	}
+}
+func split3(s string) (a string, ok bool, n int) {
+	a, n = s, len(s)
+	ok = n > 0
+	return
+}
+func classify(x int) int {
+	r := 0
+	switch x {
+	case 1:
+		r += 10
+		fallthrough
+	default:
+		r += 5
+	}
+	return r
+}
+func main() {
+	c := makeCounter(10)
+	v := c()
+	s, ok, n := split3("abc")
+	_ = s
+	_ = ok
+	_ = classify(v + n)
+}
+`
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: false})
+	gomir.PruneDeadFuncs(&tp, &tr, &te, &tm)
+	t.Assert(!tp.HasErrors(), "closures + indirect calls + 3-value returns + fallthrough check cleanly")
+	t.Assert(te.ClosureCount == 1, "lifted 1 closure literal")
+	hasMakeCl := false
+	hasCallInd := false
+	hasLoadEnv := false
+	for ii := u32(0); ii < tm.InstCount; ii++ {
+		if tm.Insts[ii].Op == gomir.OpMakeClosure { hasMakeCl = true }
+		if tm.Insts[ii].Op == gomir.OpCallIndirect { hasCallInd = true }
+		if tm.Insts[ii].Op == gomir.OpLoadEnv { hasLoadEnv = true }
+	}
+	t.Assert(hasMakeCl, "emitted OpMakeClosure")
+	t.Assert(hasCallInd, "emitted OpCallIndirect")
+	t.Assert(hasLoadEnv, "emitted OpLoadEnv inside closure")
+	t.Assert(tm.Tier1Count >= 2, "escaping closure env & captured cell promoted off stack by Andersen")
+}

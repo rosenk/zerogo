@@ -1,6 +1,6 @@
 # ZeroGo Handoff Document
 
-> **Last updated:** 2026-12-09 (v0.6.0)
+> **Last updated:** 2026-12-09 (v0.7.0)
 > **Repository:** https://github.com/rosenk/zerogo (local: `/home/rossen/dev/zerogo`)
 > **Host Compiler:** FinCore `v0.52.2` (`/home/rossen/dev/fincore-lang/finc/bin/finc`, repo: `fincore-lang/fincore`)
 > **Target Go Version:** **Go 1.27.5** parity (runtime stdout for valid sound Go; stricter compile-time bug detection than official `go build`)
@@ -28,54 +28,53 @@ Always preserve these non-negotiable principles from the project owner:
 
 ---
 
-## 2. Current Architecture & What Works Today (v0.6.0)
+## 2. Current Architecture & What Works Today (v0.7.0)
 
 ### Package Map
-- `gopool/` — flat-arena string interner, file table, line/col lookup, diagnostics, pure-integer IEEE-754 binary64 float literal parser (`float.fc`).
+- `gopool/` — flat-arena string interner, file table, line/col lookup, diagnostics, pure-integer IEEE-754 decimal + **hex float (`0x1.8p+3`, `0x1p-1022`)** literal parser & `F64BitsToF32Bits` (`float.fc`).
 - `golex/` — Go lexer with ASI, Unicode escapes (`\uXXXX`/`\UXXXXXXXX`, octal, UTF-8 runes), hex floats (`0x1p127`), and native `//go:build` + `*_GOOS`/`*_GOARCH` evaluator (`buildtags.fc`).
-- `goast/` — Go recursive-descent + Pratt parser (`NKFile`, `NKImport`, `NKFuncDecl` with generic type param lists `[T C]`, `NKTypeDecl`, `NKVarDecl`, `NKConstDecl`, `NKTypeStruct` with embedded anonymous fields, `NKTypeIface` with embedded interfaces & `~T | U` union constraints, `NKSwitch` + type switches, `NKLabel`/`NKGoto`/`NKFallthrough`, generic instantiation `fn[T1, T2]`, AST `CloneSubtree` for monomorphization).
-- `gotype/` — multi-package Go typechecker (`CheckPackages`), predeclared `error` & `comparable`, `min`/`max` builtins, `unsafe` intrinsics, variadic `...T`, embedded interface flattening & promoted struct fields/methods, exact method-signature `Implements` matching (`Unwrap() error` vs `Unwrap() []error`), compile-time string const concatenation + `1<<64 - 1`, type switches, and whole-program **Go Generics Monomorphizer** with constraint-based type inference (`[S ~[]E, E cmp.Ordered]`).
+- `goast/` — Go recursive-descent + Pratt parser (`NKFile`, `NKImport`, `NKFuncDecl` with generic type param lists `[T C]`, `NKTypeDecl`, `NKVarDecl`, `NKConstDecl`, `NKTypeStruct` with embedded anonymous fields, `NKTypeIface` with embedded interfaces & `~T | U` union constraints, `NKSwitch` + type switches, `NKLabel`/`NKGoto`/`NKFallthrough`, labeled `break`/`continue`, generic instantiation `fn[T1, T2]`, AST `CloneSubtree` for monomorphization).
+- `gotype/` — multi-package Go typechecker (`CheckPackages`), predeclared `error` & `comparable`, `min`/`max`/`copy` builtins, `unsafe.*` intrinsics (incl. `unsafe.Pointer` + `(*T)(x)` pointer casts), variadic `...T`, embedded interface flattening & promoted struct fields/methods, exact method-signature `Implements` matching, compile-time string const concatenation + `1<<64 - 1`, type switches, **closure lifting & capture analysis** (`ClosureInfo`, nested grandparent captures, `NKIndex` generic func values, generic callback argument inference `slices.SortFunc(s, cmp.Compare)`), function-body/named-return scope sharing (`checkBlockStmts`), `*[N]T` auto-deref, and **5-type-parameter Go Generics Monomorphizer** with slice/ptr/map/func constraint inference.
 - `gomir/` — complete typed CFG MIR pipeline:
-  - `mir.fc` + `lower.fc`: lowers multi-package AST + monomorphized generics into 3-address MIR basic blocks, synthetic `_zg_init` (package-level `var` initializers + `init()` functions in topological order), named return values + naked `return` + multi-return forwarding, variadic packing + `append(b, s...)`, UTF-8 rune-stepping `for range s`, type switches, `goto`/labels, and `unsafe.*` ops.
-  - `andersen.fc`: whole-program inclusion-based Andersen points-to fixed-point solver (`ValPts`, `FieldPts`, `GlobPts`, dynamic interface call-graph discovery, per-call-site devirtualization `NodeDevirtSym`, 5-tier Variant-B classification).
+  - `mir.fc` + `lower.fc`: lowers multi-package AST + monomorphized generics + lifted closures (`OpMakeClosure`, `OpCallIndirect`, `OpLoadEnv`) into 3-address MIR basic blocks, unified escape-analyzed cell allocation for captured & address-taken locals (`&local` never aliases a detached copy; Go 1.22+ per-iteration loop variable capture), `copy([]T, []T)` / `copy([]byte, string)`, switch `fallthrough` + `break` inside switch + labeled `break`/`continue`, `*[N]T` auto-deref, pointer-to-value method auto-deref (`ptr.ValMeth()`), zero-copy array/struct `==`/`!=`, 3-value returns, synthetic `_zg_init` (vars + `init()`), variadic packing + `append(b, s...)`, UTF-8 rune-stepping `for range s`, and `unsafe.*` ops.
+  - `andersen.fc`: whole-program inclusion-based Andersen points-to fixed-point solver (`ValPts`, `FieldPts`, `GlobPts`, closure env propagation, `BiAppend` slice-element escape, multi-return escape, dynamic interface call-graph discovery, per-call-site devirtualization, 5-tier Variant-B classification).
   - `linear.fc`: path-sensitive CFG linear resource tracker (`ZGO-E001` branch-sensitive leaks, `ZGO-E005` double-close), Andersen alias-aware goroutine data-race detector (`ZGO-E003`), `--no-heap` verifier (`ZGO-E004`), and lint warnings (`ZGO-W001..W004`).
-  - `opt.fc`: constant folding, copy propagation, DCE, **whole-program dead-function reachability pruning (`PruneDeadFuncs`)**, small non-escaping `make([]T, constN)` stack promotion, and automatic `OpMapDel` `Tier2Linear`/`Tier2RC` drop planning.
+  - `opt.fc`: constant folding, copy propagation, DCE, **whole-program dead-function reachability pruning (`PruneDeadFuncs`, incl. `OpMakeClosure` targets)**, small non-escaping `make([]T, constN)` stack promotion, and automatic `OpMapDel` `Tier2Linear`/`Tier2RC` drop planning.
   - `regalloc.fc`: loop-weighted callee-saved hardware register allocator (`RBX`, `R12`, `R13`, `R14`, `R15`).
-- `gostd/` + `std/` + `scripts/pack_std.py` — embedded Go 1.27.5-compatible stdlib (`gostd/std.bin`, 126.6 KB, 23 files across **18 packages**, packed with `//go:build` filtering):
-  - **11 Unmodified Upstream Go 1.27 Packages:** `errors` (`errors.go` + `join.go`), `unicode/utf8`, `cmp`, `slices` (`slices.go` + `sort.go` + `zsortordered.go` PDQSort!), `math/bits` (`bits.go` + `bits_tables.go` + `bits_errors.go`), `internal/byteorder`, `hash`, `hash/fnv`, `hash/adler32`, `container/heap`, `container/list`, `container/ring`.
-  - Plus `internal/bytealg`, `strings`, `bytes`, `strconv`, `sort`, `io`.
+- `gostd/` + `std/` + `scripts/pack_std.py` — embedded Go 1.27.5-compatible stdlib (`gostd/std.bin`, 213.6 KB, **40 files across 25 packages**, packed with `//go:build` filtering):
+  - **19 Unmodified Upstream Go 1.27 Packages:** `errors` (`errors.go` + `join.go`), `unicode/utf8`, `cmp`, `slices` (`slices.go` + `sort.go` + `zsortordered.go` + `zsortanyfunc.go`), `maps` (`maps.go`), `math` (`unsafe.go`, `bits.go`, `abs.go`, `copysign.go`, `signbit.go`, `const.go`, `nextafter.go`), `math/bits` (`bits.go` + `bits_tables.go` + `bits_errors.go`), `internal/byteorder`, `hash`, `hash/fnv`, `hash/adler32`, `hash/crc64` (`crc64.go`), `container/heap`, `container/list`, `container/ring`, `path` (`path.go` + `match.go`), `encoding/base64` (`base64.go`), `encoding/base32` (`base32.go`), `encoding/hex` (`hex.go`).
+  - Plus `internal/bytealg` (+ upstream `lastindexbyte_generic.go`), `strings`, `bytes`, `strconv`, `sort`, `io`, `sync`.
 - `gocodegen/`:
-  - `mir_x64.fc`: direct MIR → x86-64 backend with hardware regalloc, zero-instruction `OpSymLoad`, fused `cmp+jcc`, sub-64-bit signed/unsigned narrowing (`narrowRax`, `loadU32`/`loadI16`/`loadU16`/`loadI8`), **SSE2 `float64` arithmetic + NaN-exact `ucomisd`**, interface-to-interface `OpTypeAssert`, lazy `_zg_utf8_next`, 2-value `(T, error)` register return ABI, true package-qualified DWARF/ELF names, automatic `RtBibopFree`/`RtBibopRCDec`, and per-call-site Andersen devirtualization.
-  - `x64.fc`, `rt_map.fc`, `rt_bibop.fc` (fixed REX.B `0x49` for size classes > 16 B!), `elf.fc`.
+  - `mir_x64.fc`: direct MIR → x86-64 backend with hardware regalloc, zero-instruction `OpSymLoad`, fused `cmp+jcc`, **16-byte `{fnPtr, envPtr}` closures & zero-thunk indirect calls (`leaFuncAddr`, `call rax`, `R10` env reg)**, **SSE2 `float32` (`addss`/`subss`/`mulss`/`divss`/`ucomiss`/`cvtss2sd`/`cvtsd2ss`) & `float64`**, **universal 1/2/3-value return ABI (`RAX:RDX:RCX`, `R8:R9:R10`, `RDI:RSI:R11`)**, `copy` builtin, sub-64-bit signed/unsigned narrowing, interface-to-interface `OpTypeAssert`, lazy `_zg_utf8_next`, true package-qualified DWARF/ELF names, automatic `RtBibopFree`/`RtBibopRCDec`, and per-call-site Andersen devirtualization.
+  - `x64.fc`, `rt_map.fc`, `rt_bibop.fc` (objects `> 2048 B` delegate to `RtRegionAlloc`), `elf.fc`.
 - `main.fc`: CLI (`zerogo build`, `zerogo lint`, `zerogo audit`, `zerogo version`) + `//go:build` directory filter + recursive topological embedded-stdlib loader.
 
-### Verified Metrics (All 11 Unit Tests PASS + All 8 Real Go Examples EXACT MATCH vs Go 1.27)
-- `make build && make test`: 11/11 PASS (`golex` ×2, `goast`, `gotype` ×2, `gomir` ×4, `gostd`, `gocodegen`).
-- Standalone proof: `cp bin/zerogo /tmp/zerogo && (cd /tmp && env -i PATH=/usr/bin:/bin /tmp/zerogo build ...)` compiles `examples/upstream_stdlib.go` (18 files) with zero Go/GCC/files on disk → **100% EXACT MATCH**.
-- Compiler binary size: **~800 KB** (includes 126.6 KB of 23 embedded Go stdlib files across 18 packages).
-- **12 Unmodified Upstream `$GOROOT/src` Packages Pass `zerogo lint` With 0 Errors:** `cmp`, `unicode/utf8`, `math/bits`, `hash`, `hash/fnv`, `hash/adler32`, `hash/crc64` (catches `[ZGO-W003]` global escape at `crc64.go:84`), `slices`, `maps`, `container/heap`, `container/list`, `container/ring`.
+### Verified Metrics (All 12 Unit Tests PASS + All 9 Real Go Examples EXACT MATCH vs Go 1.27)
+- `make build && make test`: 12/12 PASS (`golex` ×2, `goast`, `gotype` ×2, `gomir` ×5, `gostd`, `gocodegen`).
+- Standalone proof: `cp bin/zerogo /tmp/zg_iso/zerogo && (cd /tmp/zg_iso && env -i ./zerogo build ...)` compiles `examples/closures_and_encoding.go` with zero Go/GCC/files on disk → **100% EXACT MATCH**.
+- Compiler binary size: **~900 KB** (includes 213.6 KB of 40 embedded Go stdlib files across 25 packages).
 - Output sizes vs `go build -ldflags="-s -w"`:
-  - `hello.go`: **1,388 B** (1,100× smaller)
-  - `fib.go`: **2,452 B** (625× smaller)
+  - `hello.go`: **1,388 B** (1,103× smaller)
+  - `fib.go`: **2,420 B** (633× smaller)
   - `quicksort.go`: **4,778 B** (320× smaller)
   - `examples/shapes/`: **8,627 B** (179× smaller, 0 heap, 0 lint warnings)
-  - `examples/bibop_cache.go`: **4,789 B** (320× smaller)
-  - `examples/linear_drop.go`: **3,463 B** (443× smaller)
-  - `examples/stdlib_demo.go` (8 stdlib packages, with reachability DCE): **36,591 B** vs 1,601,696 B (**43× smaller**, 100% EXACT MATCH)
-  - `examples/upstream_stdlib.go` (11 unmodified upstream Go 1.27 packages: `utf8`, `cmp`, `slices` PDQSort, `bits`, `fnv`, `adler32`, `errors.Join`, `list`, `ring`): **112,893 B** vs 1,573,024 B (**14× smaller**, 100% EXACT MATCH)
+  - `examples/bibop_cache.go`: **4,805 B** (318× smaller)
+  - `examples/linear_drop.go`: **3,479 B** (441× smaller)
+  - `examples/stdlib_demo.go` (8 stdlib packages, with reachability DCE): **36,654 B** vs 1,601,696 B (**43× smaller**, 100% EXACT MATCH)
+  - `examples/upstream_stdlib.go` (11 unmodified upstream Go 1.27 packages): **112,924 B** vs 1,573,024 B (**14× smaller**, 100% EXACT MATCH)
+  - `examples/closures_and_encoding.go` (closures, `slices.SortFunc(cmp.Compare)`, `maps`, `crc64`, `path`, `base64`, `base32`, `hex.Dump`, `math`, `float32`, hex floats, `fallthrough`): **139,618 B** vs 1,581,216 B (**11.3× smaller**, 100% EXACT MATCH)
 
 ---
 
 ## 3. Known Gaps & High-Priority Next Steps
 
 ### A. Compile & Audit Remaining Real Go 1.27.5 `$GOROOT/src` Packages
-**Done in v0.6.0:** `//go:build` evaluator + filename filters, variadic `...T` & `s...` spread, type switches & interface-to-interface assertions, named returns + naked `return` + multi-return forwarding, Go generics with monomorphization & constraint inference (`[S ~[]E, E cmp.Ordered]`), embedded structs & embedded interfaces, SSE2 `float64` (NaN-exact `ucomisd`), `init()` functions, `min`/`max`, `unsafe.*`, UTF-8 `for range s`, compile-time string const concat, `goto`/labels, and package-level dead-function pruning (`PruneDeadFuncs`).
-**Remaining for larger upstream packages (`strings`, `bytes`, `strconv`, `encoding/*`, `bufio`, `sort`, `math`):**
-1. **Real closures with capture environments** & **function values (`var fn func(int) int`)** (needed by `sort.Search`, `slices.SortFunc`, `strings.IndexFunc`, `strings.Map`, `iter.Seq`).
-2. **Generic types (`type Box[T any] struct`)** & **generic methods** (needed by `iter.Seq[V]`, `iter.Seq2[K, V]`).
-3. **Hex float literal value parser (`0x1p127`)** in `gopool/float.fc` & **`float32` SSE2 (`addss`/`ucomiss`)** + `fmt.Printf("%f"/"%g")` (needed by `math`, `strconv.FormatFloat`).
-4. **Switch `fallthrough` lowering** in `gomir/lower.fc` (needed by `encoding/base32`, `encoding/base64`).
-5. **Expanded embedded `io` / `errors/wrap.go` (`internal/reflectlite`) / `sync` shims** so `encoding/hex`, `encoding/base64`, `bufio`, `path` compile unmodified!
+**Done in v0.7.0:** Real closures & function values (`{fnPtr, envPtr}`, zero-thunk top-level funcs, nested captures, Go 1.22+ per-iteration loop capture), generic callback inference (`slices.SortFunc(s, cmp.Compare)`), 5-type-param generics (`maps.EqualFunc`), hex float literal value parser + SSE2 `float32`, `copy` builtin, switch `fallthrough`, labeled `break`/`continue`, `*[N]T` auto-deref, `ptr.ValMeth()` auto-deref, zero-copy array/struct `==`, universal 3-value returns, unified cell allocation for `&local`, and 7 more unmodified upstream Go 1.27 packages (`slices/zsortanyfunc.go`, `maps`, `hash/crc64`, `path`, `encoding/base64`, `encoding/base32`, `encoding/hex`, `math`).
+**Remaining for larger upstream packages (`bufio`, `encoding/csv`, `encoding/json`, `crypto/sha256`, `unicode`, `strconv`, `strings`, `bytes`, `iter`):**
+1. **Generic types (`type Box[T any] struct`)** & **generic methods** (needed by `iter.Seq[V]`, `iter.Seq2[K, V]`, `slices/iter.go`, `maps/iter.go`).
+2. **Method values (`obj.Method` as a `func(...)` value)** and **method expressions (`(*T).Method`)**.
+3. **Full `fmt.Sprintf` / `fmt.Printf("%f"/"%g"/"%v"/"%q")` runtime formatting** & **`panic`/`recover`**.
+4. **Upstream `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `bufio`, `encoding/binary`, `encoding/csv`, `unicode`** (audit & embed directly from `$GOROOT/src`).
 
 ### B. Expand Standalone `zerogo lint` Into a Real-World Go Linter (`zerogo lint ./...`)
 - Add `go.mod` parser + recursive `./...` directory walker + graceful handling of unknown external third-party imports so `zerogo lint ./...` runs on arbitrary Go repositories.

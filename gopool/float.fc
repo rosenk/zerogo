@@ -26,11 +26,140 @@ func div128By10(hi u64, lo u64) (u64, u64) {
 	return (q3 << 32) | q2, (q1 << 32) | q0
 }
 
-// ParseFloatLit parses a Go decimal float literal into IEEE-754 binary64 bits.
+func hexVal(c byte) (u64, bool) {
+	if c >= '0' && c <= '9' { return u64(c - '0'), true }
+	if c >= 'a' && c <= 'f' { return u64(c-'a') + 10, true }
+	if c >= 'A' && c <= 'F' { return u64(c-'A') + 10, true }
+	return 0, false
+}
+
+func parseHexFloatLit(bs const []byte) (u64, bool) {
+	n := len(bs)
+	i := usize(2) // skip 0x / 0X
+	var mant u64 = 0
+	var exp2 i64 = 0
+	seenDot := false
+	seenDigit := false
+	sticky := false
+	var sigHex u32 = 0
+	for step := usize(0); step < n && i < n; step++ {
+		c := bs[i]
+		if c == '_' { i++; continue }
+		if c == '.' {
+			if seenDot { return 0, false }
+			seenDot = true
+			i++
+			continue
+		}
+		if c == 'p' || c == 'P' {
+			i++
+			break
+		}
+		d, ok := hexVal(c)
+		if !ok { return 0, false }
+		seenDigit = true
+		if mant == 0 && d == 0 {
+			if seenDot { exp2 -= 4 }
+			i++
+			continue
+		}
+		if sigHex < 15 {
+			mant = (mant << 4) | d
+			sigHex++
+			if seenDot { exp2 -= 4 }
+		} else {
+			if d != 0 { sticky = true }
+			if !seenDot { exp2 += 4 }
+		}
+		i++
+	}
+	if !seenDigit || i >= n { return 0, false }
+	expNeg := false
+	if bs[i] == '+' { i++ } else if bs[i] == '-' { expNeg = true; i++ }
+	var eVal i64 = 0
+	hasExp := false
+	for step := usize(0); step < n && i < n; step++ {
+		c := bs[i]
+		if c == '_' { i++; continue }
+		if c < '0' || c > '9' { return 0, false }
+		hasExp = true
+		if eVal < 100000 { eVal = eVal*10 + i64(c-'0') }
+		i++
+	}
+	if !hasExp { return 0, false }
+	if expNeg { exp2 -= eVal } else { exp2 += eVal }
+	if mant == 0 { return 0, true }
+	hi := mant
+	msb := u64(1) << 63
+	for s := u32(0); s < 64 && (hi&msb) == 0; s++ {
+		hi <<= 1
+		exp2--
+	}
+	be := exp2 + 63 + 1023
+	if be >= 2047 { return 0x7ff0000000000000, true }
+	if be <= 0 {
+		// Subnormal binary64
+		sh := 1 - be
+		if sh > 54 { return 0, true }
+		sig := hi >> u64(11+sh)
+		return sig, true
+	}
+	rem := hi & 0x7ff
+	sig := hi >> 11
+	if rem > 0x400 || (rem == 0x400 && ((sig&1) != 0 || sticky)) {
+		sig++
+		if sig == (u64(1) << 53) {
+			sig >>= 1
+			be++
+			if be >= 2047 { return 0x7ff0000000000000, true }
+		}
+	}
+	return (u64(be) << 52) | (sig & 0x000fffffffffffff), true
+}
+
+// F64BitsToF32Bits converts IEEE-754 binary64 bits to binary32 bits (round-to-nearest-even).
+func F64BitsToF32Bits(b u64) u32 {
+	sign := u32((b >> 32) & 0x80000000)
+	exp64 := i64((b >> 52) & 0x7ff)
+	frac64 := b & 0x000fffffffffffff
+	if exp64 == 0x7ff {
+		if frac64 == 0 { return sign | 0x7f800000 }
+		return sign | 0x7fc00000
+	}
+	if exp64 == 0 {
+		return sign
+	}
+	exp32 := exp64 - 1023 + 127
+	if exp32 >= 255 {
+		return sign | 0x7f800000
+	}
+	if exp32 <= 0 {
+		if exp32 < -23 { return sign }
+		full := (u64(1) << 52) | frac64
+		sh := u64(29 + (1 - exp32))
+		return sign | u32(full>>sh)
+	}
+	mant32 := frac64 >> 29
+	rem := frac64 & 0x1fffffff
+	if rem > 0x10000000 || (rem == 0x10000000 && (mant32&1) != 0) {
+		mant32++
+		if mant32 == (u64(1) << 23) {
+			mant32 = 0
+			exp32++
+			if exp32 >= 255 { return sign | 0x7f800000 }
+		}
+	}
+	return sign | (u32(exp32) << 23) | u32(mant32&0x7fffff)
+}
+
+// ParseFloatLit parses a Go decimal or hexadecimal float literal into IEEE-754 binary64 bits.
 func ParseFloatLit(bs const []byte) (u64, bool) {
 	n := len(bs)
 	if n == 0 {
 		return 0, false
+	}
+	if n >= 2 && bs[0] == '0' && (bs[1] == 'x' || bs[1] == 'X') {
+		return parseHexFloatLit(bs)
 	}
 	i := usize(0)
 	var mant u64 = 0

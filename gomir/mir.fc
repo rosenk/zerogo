@@ -68,6 +68,9 @@ const (
 	OpMakeSlice  u8 = 45 // Dst = unsafe.Slice(Ptr=A, Len=B)
 	OpDataPtr    u8 = 46 // Dst = unsafe.StringData/SliceData(A)
 	OpUtf8Next   u8 = 47 // Dst = next rune from Str(A) at byte idx B; Dst+1 = byte width (1..4)
+	OpMakeClosure  u8 = 48 // Dst = {fnPtr=Sym(A), envPtr=Val(B)} (16-byte func value)
+	OpCallIndirect u8 = 49 // Dst = CallIndirect(FuncVal=A, Args[B..B+C)); Aux=retCount
+	OpLoadEnv      u8 = 50 // Dst = current closure's captured envPtr (passed in R10)
 
 	// Allocation flags computed by Andersen + Linear solver
 	AFEscapesRet    u16 = 1
@@ -128,6 +131,7 @@ type Func struct {
 	IsScopedReg  bool
 	HasDefer     bool
 	InGoroutine  bool
+	IsClosure    bool
 	CalleeRegMsk u16 // bitmask of callee-saved hardware regs (RBX,R12..R15) used by this func
 }
 

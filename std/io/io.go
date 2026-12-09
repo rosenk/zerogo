@@ -4,6 +4,7 @@ package io
 import "errors"
 
 var EOF = errors.New("EOF")
+var ErrUnexpectedEOF = errors.New("unexpected EOF")
 var ErrShortWrite = errors.New("short write")
 
 type Reader interface {
@@ -16,6 +17,11 @@ type Writer interface {
 
 type Closer interface {
 	Close() error
+}
+
+type WriteCloser interface {
+	Writer
+	Closer
 }
 
 type StringWriter interface {

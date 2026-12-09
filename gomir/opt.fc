@@ -201,6 +201,10 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 					m.Insts[idx].B = copyOf[ins.B]
 					m.OptCopyProp++
 				}
+				if ins.Op == OpReturn && ins.Aux >= 3 && ins.C != 0 && copyOf[ins.C] != 0 {
+					m.Insts[idx].C = copyOf[ins.C]
+					m.OptCopyProp++
+				}
 			}
 		}
 	}
@@ -216,6 +220,8 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 				if ins.B != 0 { useCnt[ins.B]++ }
 			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen || ins.Op == OpStrToBytes || ins.Op == OpBytesToStr || ins.Op == OpDataPtr {
 				if ins.A != 0 { useCnt[ins.A]++ }
+			} else if ins.Op == OpMakeClosure {
+				if ins.B != 0 { useCnt[ins.B]++ }
 			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpStrCmp || ins.Op == OpIfaceCmp || ins.Op == OpMapGet || ins.Op == OpMapDel || ins.Op == OpMakeStr || ins.Op == OpMakeSlice || ins.Op == OpUtf8Next {
 				if ins.A != 0 { useCnt[ins.A]++ }
 				if ins.B != 0 { useCnt[ins.B]++ }
@@ -228,7 +234,14 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			} else if ins.Op == OpReturn {
 				if ins.Aux >= 1 && ins.A != 0 { useCnt[ins.A]++ }
 				if ins.Aux >= 2 && ins.B != 0 { useCnt[ins.B]++ }
+				if ins.Aux >= 3 && ins.C != 0 { useCnt[ins.C]++ }
 			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall {
+				for k := u32(0); k < ins.C; k++ {
+					av := m.Args[ins.B+k]
+					if av != 0 { useCnt[av]++ }
+				}
+			} else if ins.Op == OpCallIndirect {
+				if ins.A != 0 { useCnt[ins.A]++ }
 				for k := u32(0); k < ins.C; k++ {
 					av := m.Args[ins.B+k]
 					if av != 0 { useCnt[av]++ }
@@ -337,7 +350,7 @@ func PruneDeadFuncs(p const *gopool.Pool, tr const *goast.Tree, env const *gotyp
 							qTail++
 						}
 					}
-				} else if ins.Op == OpAddrSym {
+				} else if ins.Op == OpAddrSym || ins.Op == OpMakeClosure {
 					csym := ins.A
 					if csym != 0 && usize(csym) < gotype.MaxSyms && env.Syms[csym].Kind == gotype.SymFunc {
 						cfid1 := m.SymToFunc[csym]

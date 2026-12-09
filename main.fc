@@ -487,12 +487,12 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.6.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.7.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.6.0 (Go 1.27.5 target, generics + SSE2 + 18 embedded stdlib pkgs, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.7.0 (Go 1.27.5 target, closures + generics + SSE2 f32/f64 + 25 embedded stdlib pkgs, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "lint") {

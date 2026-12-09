@@ -4,10 +4,10 @@ An independent, from-scratch, **zero-GC**, **zero-external-toolchain** native co
 
 ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 ELF64 binaries with DWARF v4 debug info (no GCC, no LLVM, no `as`/`ld`, no tracing garbage collector) while catching classes of bugs at compile time that official `go build` silently accepts.
 
-## Highlights (`v0.6.0` — Go 1.27.5 Target)
+## Highlights (`v0.7.0` — Go 1.27.5 Target)
 
-- **100% Standalone Single Executable (~800 KB):** embeds 23 Go 1.27.5 stdlib files across **18 packages** — including **12 unmodified upstream Go 1.27 packages** (`errors` + `errors/join.go`, `unicode/utf8`, `cmp`, `slices` PDQSort, `math/bits`, `internal/byteorder`, `hash`, `hash/fnv`, `hash/adler32`, `container/heap`, `container/list`, `container/ring`) plus `strings`, `bytes`, `strconv`, `sort`, `io`, `internal/bytealg` — directly inside `bin/zerogo` via FinCore `embedBytes("std.bin")` with `//go:build` evaluation. Zero installed Go, zero GCC/LLVM, zero external files on disk.
-- **Go Generics, SSE2 Floating-Point, Type Switches, Variadics, Named Returns & Reachability DCE:** AST-level monomorphization with constraint type inference (`[S ~[]E, E cmp.Ordered]`), NaN-exact SSE2 `float64` (`ucomisd`), interface-to-interface type switches (`Unwrap() error` vs `Unwrap() []error`), variadic `...T` & `append(b, s...)`, `init()`, UTF-8 rune-stepping `for range s`, and whole-program dead-function pruning (`PruneDeadFuncs`).
+- **100% Standalone Single Executable (~900 KB):** embeds 40 Go 1.27.5 stdlib files across **25 packages** — including **19 unmodified upstream Go 1.27 packages** (`errors` + `errors/join.go`, `unicode/utf8`, `cmp`, `slices` PDQSort + `zsortanyfunc.go`, `maps`, `math` + `math/bits`, `internal/byteorder`, `hash`, `hash/fnv`, `hash/adler32`, `hash/crc64`, `container/heap`, `container/list`, `container/ring`, `path`, `encoding/base64`, `encoding/base32`, `encoding/hex`) plus `strings`, `bytes`, `strconv`, `sort`, `io`, `sync`, `internal/bytealg` — directly inside `bin/zerogo` via FinCore `embedBytes("std.bin")` with `//go:build` evaluation. Zero installed Go, zero GCC/LLVM, zero external files on disk.
+- **Closures, Function Values, Go Generics, SSE2 `float32`/`float64` & Multi-Value Returns:** 16-byte `{fnPtr, envPtr}` closures & zero-thunk top-level function values (`OpMakeClosure`/`OpCallIndirect`/`OpLoadEnv`) with Andersen escape-analyzed capture cells (Go 1.22+ per-iteration loop variable capture), 5-type-parameter AST monomorphization with map/func constraint inference & generic callback inference (`slices.SortFunc(s, cmp.Compare)`), NaN-exact SSE2 `float32` + `float64` & hex float literals (`0x1.8p+3`), 3-value returns across all types, `copy` builtin, `fallthrough`, labeled `break`/`continue`, `*[N]T` auto-deref, zero-copy array/struct `==`, and whole-program dead-function pruning (`PruneDeadFuncs`).
 - **Direct MIR → Optimizer → Register Allocator → x86-64 Pipeline:** compiles multi-package Go AST → typed CFG MIR (`gomir/`) → Andersen points-to & linear analysis → constant folding / copy-prop / DCE / small-slice stack promotion → loop-weighted callee-saved hardware register allocator (`RBX, R12..R15`) → fused compare-branch & direct x86-64 machine code (`gocodegen/mir_x64.fc`).
 - **5-Tier Zero-GC Memory Engine** (powered by `gomir/` + whole-program Andersen points-to + Inferred Linear Types):
   - **Tier 0 (Stack):** non-escaping allocations and small constant `make([]T, N)` stay on the stack frame (0 heap, 0 RC).
@@ -24,18 +24,19 @@ ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 EL
 
 ## Measured Results vs `go build -ldflags="-s -w"`
 
-All 7 examples produce **bit-for-bit identical `stdout`** to official `go build`:
+All 9 examples produce **bit-for-bit identical `stdout`** to official `go build`:
 
 | Example | `zerogo` size | `go -s -w` | Size ratio | `zerogo` time | `go` time | Notes |
 |---|---:|---:|---:|---:|---:|---|
-| [examples/hello.go](examples/hello.go) | **1,276 B** | 1,532,064 B | **1,200×** | — | — | `--no-heap` PASS |
-| [examples/fib.go](examples/fib.go) | **2,372 B** | 1,536,160 B | **647×** | **0.40 ms** | 2.03 ms | **5.1× faster**, `--no-heap` PASS |
-| [examples/quicksort.go](examples/quicksort.go) | **4,666 B** | 1,532,064 B | **328×** | **0.42 ms** | 2.37 ms | **5.6× faster**, `--no-heap` PASS |
-| [examples/shapes/](examples/shapes/main.go) *(2 files, interfaces, maps, 50k scoped allocs)* | **8,639 B** | 1,544,352 B | **178×** | 12.34 ms | 7.17 ms | `--no-heap` PASS, 0 lint warnings |
-| [examples/bibop_cache.go](examples/bibop_cache.go) *(500 BiBOP allocs + call-site devirt)* | **4,693 B** | 1,536,160 B | **327×** | **0.57 ms** | 2.50 ms | **4.4× faster** |
-| [examples/linear_drop.go](examples/linear_drop.go) *(100,000 map insert+delete cycles)* | **3,351 B** | 1,536,160 B | **458×** | **10.28 ms** | 17.39 ms | **1.69× faster**, **264 KB RSS** vs **3,672 KB** (**13.9× less RAM**) |
-| [examples/stdlib_demo.go](examples/stdlib_demo.go) *(8 embedded Go stdlib packages, standalone exe)* | **36,591 B** | 1,601,696 B | **43×** | — | — | **100% standalone** (`env -i`, reachability DCE) |
-| [examples/upstream_stdlib.go](examples/upstream_stdlib.go) *(11 unmodified upstream Go 1.27 pkgs: `utf8`, `cmp`, `slices` PDQSort, `bits`, `fnv`, `adler32`, `errors.Join`, `list`, `ring`)* | **112,893 B** | 1,573,024 B | **14×** | — | — | **100% standalone** (`env -i`, generics + SSE2 NaN) |
+| [examples/hello.go](examples/hello.go) | **1,388 B** | 1,532,064 B | **1,103×** | — | — | `--no-heap` PASS |
+| [examples/fib.go](examples/fib.go) | **2,420 B** | 1,532,064 B | **633×** | **0.40 ms** | 2.03 ms | **5.1× faster**, `--no-heap` PASS |
+| [examples/quicksort.go](examples/quicksort.go) | **4,778 B** | 1,532,064 B | **320×** | **0.42 ms** | 2.37 ms | **5.6× faster**, `--no-heap` PASS |
+| [examples/shapes/](examples/shapes/main.go) *(2 files, interfaces, maps, 50k scoped allocs)* | **8,627 B** | 1,544,352 B | **179×** | 12.34 ms | 7.17 ms | `--no-heap` PASS, 0 lint warnings |
+| [examples/bibop_cache.go](examples/bibop_cache.go) *(500 BiBOP allocs + call-site devirt)* | **4,805 B** | 1,532,064 B | **318×** | **0.57 ms** | 2.50 ms | **4.4× faster** |
+| [examples/linear_drop.go](examples/linear_drop.go) *(100,000 map insert+delete cycles)* | **3,479 B** | 1,536,160 B | **441×** | **10.28 ms** | 17.39 ms | **1.69× faster**, **264 KB RSS** vs **3,672 KB** (**13.9× less RAM**) |
+| [examples/stdlib_demo.go](examples/stdlib_demo.go) *(8 embedded Go stdlib packages, standalone exe)* | **36,654 B** | 1,601,696 B | **43×** | — | — | **100% standalone** (`env -i`, reachability DCE) |
+| [examples/upstream_stdlib.go](examples/upstream_stdlib.go) *(11 unmodified upstream Go 1.27 pkgs: `utf8`, `cmp`, `slices` PDQSort, `bits`, `fnv`, `adler32`, `errors.Join`, `list`, `ring`)* | **112,924 B** | 1,573,024 B | **14×** | — | — | **100% standalone** (`env -i`, generics + SSE2 NaN) |
+| [examples/closures_and_encoding.go](examples/closures_and_encoding.go) *(closures, `slices.SortFunc(cmp.Compare)`, `maps`, `crc64`, `path`, `base64`, `base32`, `hex.Dump`, `math`, `float32`)* | **139,618 B** | 1,581,216 B | **11.3×** | — | — | **100% standalone** (`env -i`, 19 unmodified upstream Go 1.27 pkgs) |
 
 ## Quickstart
 

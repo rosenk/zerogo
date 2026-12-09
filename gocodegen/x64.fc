@@ -454,6 +454,16 @@ func (g *CodeGen) ucomisd01() { g.emit1(0x66); g.emit1(0x0F); g.emit1(0x2E); g.e
 func (g *CodeGen) ucomisd10() { g.emit1(0x66); g.emit1(0x0F); g.emit1(0x2E); g.emit1(0xC8) }
 func (g *CodeGen) cvtsi2sd0Rax() { g.emit1(0xF2); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x2A); g.emit1(0xC0) }
 func (g *CodeGen) cvttsd2siRax0() { g.emit1(0xF2); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x2C); g.emit1(0xC0) }
+func (g *CodeGen) addss01() { g.emit1(0xF3); g.emit1(0x0F); g.emit1(0x58); g.emit1(0xC1) }
+func (g *CodeGen) subss01() { g.emit1(0xF3); g.emit1(0x0F); g.emit1(0x5C); g.emit1(0xC1) }
+func (g *CodeGen) mulss01() { g.emit1(0xF3); g.emit1(0x0F); g.emit1(0x59); g.emit1(0xC1) }
+func (g *CodeGen) divss01() { g.emit1(0xF3); g.emit1(0x0F); g.emit1(0x5E); g.emit1(0xC1) }
+func (g *CodeGen) ucomiss01() { g.emit1(0x0F); g.emit1(0x2E); g.emit1(0xC1) }
+func (g *CodeGen) ucomiss10() { g.emit1(0x0F); g.emit1(0x2E); g.emit1(0xC8) }
+func (g *CodeGen) cvtsi2ss0Rax() { g.emit1(0xF3); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x2A); g.emit1(0xC0) }
+func (g *CodeGen) cvttss2siRax0() { g.emit1(0xF3); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x2C); g.emit1(0xC0) }
+func (g *CodeGen) cvtss2sd00() { g.emit1(0xF3); g.emit1(0x0F); g.emit1(0x5A); g.emit1(0xC0) }
+func (g *CodeGen) cvtsd2ss00() { g.emit1(0xF2); g.emit1(0x0F); g.emit1(0x5A); g.emit1(0xC0) }
 func (g *CodeGen) setpCl() { g.emit1(0x0F); g.emit1(0x9A); g.emit1(0xC1); g.emit1(0x48); g.emit1(0x0F); g.emit1(0xB6); g.emit1(0xC9) }
 func (g *CodeGen) setnpCl() { g.emit1(0x0F); g.emit1(0x9B); g.emit1(0xC1); g.emit1(0x48); g.emit1(0x0F); g.emit1(0xB6); g.emit1(0xC9) }
 
@@ -562,6 +572,19 @@ func (g *CodeGen) callTarget(symOrRt u32) {
 	g.emit1(0xE8)
 	g.addFixup(FixRel32Func, symOrRt)
 	g.emit4(0)
+}
+
+func (g *CodeGen) leaFuncAddr(dst u8, symOrRt u32) {
+	g.emit1(rex(true, dst, 0))
+	g.emit1(0x8D)
+	g.emit1(0x05 | ((dst & 7) << 3))
+	g.addFixup(FixRel32Func, symOrRt)
+	g.emit4(0)
+}
+
+func (g *CodeGen) callRax() {
+	g.emit1(0xFF)
+	g.emit1(0xD0)
 }
 
 func (g *CodeGen) repMovsb() {

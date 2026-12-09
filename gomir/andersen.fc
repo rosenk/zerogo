@@ -37,9 +37,22 @@ func SolveAndersen(env *gotype.TypeEnv, m *Program) {
 			blk := m.Blocks[bi]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == OpCopy || ins.Op == OpFieldAddr || ins.Op == OpIndexAddr || ins.Op == OpIfaceBox || ins.Op == OpSliceExpr || ins.Op == OpTypeAssert {
+				if ins.Op == OpReturn {
+					rv := m.Funcs[blk.FuncID].RetVal
+					if rv != 0 {
+						if ins.A != 0 && m.ValPts[rv].UnionFrom(&m.ValPts[ins.A]) { changed = true }
+						if ins.B != 0 && m.ValPts[rv].UnionFrom(&m.ValPts[ins.B]) { changed = true }
+						if ins.C != 0 && m.ValPts[rv].UnionFrom(&m.ValPts[ins.C]) { changed = true }
+					}
+				} else if ins.Op == OpCopy || ins.Op == OpFieldAddr || ins.Op == OpIndexAddr || ins.Op == OpIfaceBox || ins.Op == OpSliceExpr || ins.Op == OpTypeAssert {
 					if ins.Dst != 0 && ins.A != 0 {
 						if m.ValPts[ins.Dst].UnionFrom(&m.ValPts[ins.A]) {
+							changed = true
+						}
+					}
+				} else if ins.Op == OpMakeClosure {
+					if ins.Dst != 0 && ins.B != 0 {
+						if m.ValPts[ins.Dst].UnionFrom(&m.ValPts[ins.B]) {
 							changed = true
 						}
 					}
@@ -291,6 +304,21 @@ func classifyAllocations(env *gotype.TypeEnv, m *Program) {
 				for a := u32(1); a < m.AllocCount; a++ {
 					if mapStored.Has(a) {
 						m.Allocs[a].Flags |= AFEscapesMap | AFNonLIFO
+					}
+				}
+			}
+			if ins.Op == OpBuiltin && ins.Aux == gotype.BiAppend && ins.C >= 2 {
+				var slStored PtsSet
+				for k := u32(1); k < ins.C; k++ {
+					ev := m.Args[ins.B+k]
+					if ev != 0 { _ = slStored.UnionFrom(&m.ValPts[ev]) }
+				}
+				if !slStored.IsEmpty() {
+					propagateReachable(m, &slStored)
+					for a := u32(1); a < m.AllocCount; a++ {
+						if slStored.Has(a) {
+							m.Allocs[a].Flags |= AFEscapesMap | AFNonLIFO
+						}
 					}
 				}
 			}

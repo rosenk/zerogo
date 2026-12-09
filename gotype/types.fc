@@ -167,9 +167,17 @@ type MonoInst struct {
 	ArgCount u8
 	Pad0     u8
 	Pad1     u16
-	Args     [4]u32
+	Args     [6]u32
 	MonoSym  u32
 	DeclNode u32
+}
+
+type ClosureInfo struct {
+	FuncLitNode u32
+	FnSym       u32
+	CapStart    u32
+	CapCount    u32
+	EnvTypeID   u32
 }
 
 type AllocSite struct {
@@ -227,6 +235,12 @@ type TypeEnv struct {
 	MonoFuncs     [256]u32
 	MonoFuncCount u32
 
+	// Closures (NKFuncLit lifted to synthetic SymFunc with capture lists)
+	Closures     [256]ClosureInfo
+	ClosureCount u32
+	CapSyms      [1024]u32
+	CapSymCount  u32
+
 	PkgCapMask     u32
 	ProvenBCECount u32
 	TotalIdxCount  u32
@@ -256,6 +270,8 @@ func (e *TypeEnv) Reset() {
 	e.PkgBindCnt = 0
 	e.MonoInstCount = 0
 	e.MonoFuncCount = 0
+	e.ClosureCount = 0
+	e.CapSymCount = 0
 	e.PkgCapMask = 0
 	e.ProvenBCECount = 0
 	e.TotalIdxCount = 0
@@ -380,6 +396,29 @@ func (e const *TypeEnv) IsUnsigned(tid u32) bool {
 func (e const *TypeEnv) IsFloat(tid u32) bool {
 	u := e.Under(tid)
 	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKFloat
+}
+
+func (e const *TypeEnv) IsFunc(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKFunc
+}
+
+func (e const *TypeEnv) FindClosureByLit(litNode u32) i32 {
+	for i := u32(0); i < e.ClosureCount; i++ {
+		if e.Closures[i].FuncLitNode == litNode {
+			return i32(i)
+		}
+	}
+	return -1
+}
+
+func (e const *TypeEnv) FindClosureBySym(fnSym u32) i32 {
+	for i := u32(0); i < e.ClosureCount; i++ {
+		if e.Closures[i].FnSym == fnSym {
+			return i32(i)
+		}
+	}
+	return -1
 }
 
 func (e const *TypeEnv) IsString(tid u32) bool {
@@ -738,11 +777,11 @@ func (e const *TypeEnv) SameType(a u32, b u32) bool {
 	if b == TYUntypedStr && e.IsString(a) { return true }
 	if a == TYUntypedNil {
 		ub := e.Under(b)
-		return ub != 0 && (e.Types[ub].Kind == TKPtr || e.Types[ub].Kind == TKSlice)
+		return ub != 0 && (e.Types[ub].Kind == TKPtr || e.Types[ub].Kind == TKSlice || e.Types[ub].Kind == TKFunc || e.Types[ub].Kind == TKIface || e.Types[ub].Kind == TKMap)
 	}
 	if b == TYUntypedNil {
 		ua := e.Under(a)
-		return ua != 0 && (e.Types[ua].Kind == TKPtr || e.Types[ua].Kind == TKSlice)
+		return ua != 0 && (e.Types[ua].Kind == TKPtr || e.Types[ua].Kind == TKSlice || e.Types[ua].Kind == TKFunc || e.Types[ua].Kind == TKIface || e.Types[ua].Kind == TKMap)
 	}
 	ua := e.Under(a)
 	ub := e.Under(b)

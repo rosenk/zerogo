@@ -3,6 +3,8 @@ package strconv
 
 import "errors"
 
+const IntSize = 64
+
 var ErrSyntax = errors.New("invalid syntax")
 var ErrRange = errors.New("value out of range")
 
