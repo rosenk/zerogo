@@ -71,6 +71,7 @@ const (
 	OpMakeClosure  u8 = 48 // Dst = {fnPtr=Sym(A), envPtr=Val(B)} (16-byte func value)
 	OpCallIndirect u8 = 49 // Dst = CallIndirect(FuncVal=A, Args[B..B+C)); Aux=retCount
 	OpLoadEnv      u8 = 50 // Dst = current closure's captured envPtr (passed in R10)
+	OpSyscall      u8 = 51 // Linux x86-64 syscall & process arg intrinsics (Aux=0:rawSyscall6, 1:slicePtr, 2:procArgs, 3:cstrAt)
 
 	// Allocation flags computed by Andersen + Linear solver
 	AFEscapesRet    u16 = 1
@@ -274,6 +275,11 @@ type Program struct {
 	OptDCE              u32
 	StackPromotedSlices u32
 	RegPromotedVars     u32
+	TypestatePairs      u32
+	HangCount           u32
+	InfRecurseCount     u32
+	DivZeroCount        u32
+	NilDerefCount       u32
 }
 
 func (m *Program) Reset() {
@@ -305,6 +311,11 @@ func (m *Program) Reset() {
 	m.OptDCE = 0
 	m.StackPromotedSlices = 0
 	m.RegPromotedVars = 0
+	m.TypestatePairs = 0
+	m.HangCount = 0
+	m.InfRecurseCount = 0
+	m.DivZeroCount = 0
+	m.NilDerefCount = 0
 	m.PrunedFuncCount = 0
 	m.GlobPts = PtsSet{}
 	for i := usize(0); i < MaxFuncs; i++ {

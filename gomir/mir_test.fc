@@ -379,3 +379,149 @@ func main() {
 	t.Assert(hasRecover, "emitted BiRecover")
 	t.Assert(hasRecoverBlk, "emitted synthetic RecoverRetBlk for panic unwinding")
 }
+
+func diagHas(code string) bool {
+	want := const []byte(code)
+	for i := u32(0); i < tp.DiagCount; i++ {
+		msg := tp.DiagMsg(i)
+		if len(msg) < len(want) {
+			continue
+		}
+		for j := usize(0); j+len(want) <= len(msg); j++ {
+			ok := true
+			for k := usize(0); k < len(want); k++ {
+				if msg[j+k] != want[k] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestDeepPrincipleVerification(t *testing.T) {
+	// 1. Inferred 2-State Typestate Protocol on arbitrary user struct (ZERO hardcoded type names!)
+	cleanGuard := `package main
+type Guard struct { busy int }
+func (g *Guard) Enter() { g.busy = 1 }
+func (g *Guard) Exit()  { g.busy = 0 }
+func okUse(g *Guard, cond bool) int {
+	g.Enter()
+	defer g.Exit()
+	if cond {
+		return 1
+	}
+	return 2
+}
+func main() {
+	var g Guard
+	_ = okUse(&g, true)
+}
+`
+	analyzeSrc(cleanGuard, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(!tp.HasErrors(), "clean Guard Enter/defer Exit has 0 errors")
+	t.Assert(tm.TypestatePairs >= 1, "inferred (Enter, Exit) 2-state typestate pair automatically")
+
+	badGuard := `package main
+type Guard struct { busy int }
+func (g *Guard) Enter() { g.busy = 1 }
+func (g *Guard) Exit()  { g.busy = 0 }
+func leakBranch(g *Guard, fast bool) {
+	g.Enter()
+	if fast {
+		return
+	}
+	g.Exit()
+}
+func doubleAcquire(g *Guard) {
+	g.Enter()
+	g.Enter()
+	g.Exit()
+}
+func main() {
+	var g Guard
+	leakBranch(&g, true)
+	doubleAcquire(&g)
+}
+`
+	analyzeSrc(badGuard, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(tm.PathLeakCount >= 1, "inferred typestate caught branch leak [ZGO-E001]")
+	t.Assert(tm.DoubleCloseCount >= 1, "inferred typestate caught double-acquire [ZGO-E005]")
+	t.Assert(diagHas("ZGO-E001"), "diagnostic contains ZGO-E001")
+	t.Assert(diagHas("ZGO-E005"), "diagnostic contains ZGO-E005")
+
+	// 2. CFG Loop Progress (ZGO-E006) & Call-Graph Unconditional Mutual Recursion (ZGO-E007)
+	badLoops := `package main
+func spin() {
+	for {
+	}
+}
+func forgotInc(n int) int {
+	s := 0
+	for i := 0; i < n; {
+		s += i
+	}
+	return s
+}
+func ping(n int) int { return pong(n + 1) }
+func pong(n int) int { return ping(n - 1) }
+func goodFib(n int) int {
+	if n <= 1 { return n }
+	return goodFib(n-1) + goodFib(n-2)
+}
+func main() {
+	_ = goodFib(5)
+	_ = forgotInc(10)
+	_ = ping(1)
+	spin()
+}
+`
+	analyzeSrc(badLoops, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(tm.HangCount >= 2, "caught both pure infinite loop and loop-invariant condition [ZGO-E006]")
+	t.Assert(tm.InfRecurseCount >= 2, "caught mutual unconditional infinite recursion [ZGO-E007]")
+	t.Assert(diagHas("ZGO-E006"), "diagnostic contains ZGO-E006")
+	t.Assert(diagHas("ZGO-E007"), "diagnostic contains ZGO-E007")
+
+	// 3. Path-Sensitive Value & Nullness Lattice (ZGO-E008, ZGO-E009, ZGO-W006, ZGO-W007)
+	badLattice := `package main
+type Node struct { V int }
+func divZeroPath(x int, d int) int {
+	if d == 0 {
+		return x / d
+	}
+	return x / d
+}
+func nilDerefPath(p *Node) int {
+	if p == nil {
+		return p.V
+	}
+	return p.V
+}
+func deadAndRedundant(x int, f float64) bool {
+	if f != f {
+		return true
+	}
+	if x == x {
+		return true
+	}
+	return false
+	_ = x + 1
+}
+func main() {
+	_ = divZeroPath(10, 0)
+	_ = nilDerefPath(nil)
+	_ = deadAndRedundant(3, 1.0)
+}
+`
+	analyzeSrc(badLattice, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(tm.DivZeroCount == 1, "caught exactly 1 guaranteed div-by-zero on d==0 branch [ZGO-E008]")
+	t.Assert(tm.NilDerefCount == 1, "caught exactly 1 guaranteed nil deref on p==nil branch [ZGO-E009]")
+	t.Assert(diagHas("ZGO-E008"), "diagnostic contains ZGO-E008")
+	t.Assert(diagHas("ZGO-E009"), "diagnostic contains ZGO-E009")
+	t.Assert(diagHas("ZGO-W006"), "diagnostic contains ZGO-W006 unreachable code")
+	t.Assert(diagHas("ZGO-W007"), "diagnostic contains ZGO-W007 redundant self-op (skipping float64 NaN)")
+}

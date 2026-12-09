@@ -1,0 +1,392 @@
+// go.mod parser, vendor/$GOMODCACHE/local-module package resolver,
+// and recursive `./...` package directory walker for ZeroGo.
+package main with Stdio, FS, Env, Globals
+
+import (
+	"github.com/rosenk/zerogo/gopool"
+)
+
+type ModRequire struct {
+	Path [128]byte
+	PLen usize
+	Ver  [64]byte
+	VLen usize
+}
+
+type ModReplace struct {
+	Old  [128]byte
+	OLen usize
+	New  [256]byte
+	NLen usize
+}
+
+var gModRoot [512]byte
+var gModRootLen usize
+var gModPath [256]byte
+var gModPathLen usize
+var gModReqs [64]ModRequire
+var gModReqCnt usize
+var gModReps [32]ModReplace
+var gModRepCnt usize
+var gModBuf [65536]byte
+
+func startsWithBytes(s const []byte, pfx const []byte) bool {
+	if len(s) < len(pfx) {
+		return false
+	}
+	for i := usize(0); i < len(pfx); i++ {
+		if s[i] != pfx[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func dirnameOf(path const []byte, out []byte) usize {
+	end := len(path)
+	for end > 1 && path[end-1] == '/' {
+		end--
+	}
+	for end > 0 && path[end-1] != '/' {
+		end--
+	}
+	if end == 0 {
+		out[0] = '.'
+		return 1
+	}
+	if end > 1 && path[end-1] == '/' {
+		end--
+	}
+	return copy(out, path[:end])
+}
+
+func joinPath(a const []byte, b const []byte, out []byte) usize {
+	if len(b) > 0 && b[0] == '/' {
+		return copy(out, b)
+	}
+	if len(a) == 0 || (len(a) == 1 && a[0] == '.') {
+		return copy(out, b)
+	}
+	p := copy(out, a)
+	if p > 0 && p < len(out) && out[p-1] != '/' {
+		out[p] = '/'
+		p++
+	}
+	if p < len(out) {
+		p += copy(out[p:], b)
+	}
+	return p
+}
+
+func splitFieldsLine(line const []byte, starts []usize, ends []usize) usize {
+	cnt := usize(0)
+	i := usize(0)
+	n := len(line)
+	for step := usize(0); step < 512 && i < n && cnt < len(starts); step++ {
+		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
+			i++
+		}
+		if i >= n || (line[i] == '/' && i+1 < n && line[i+1] == '/') {
+			break
+		}
+		st := i
+		for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
+			if line[i] == '/' && i+1 < n && line[i+1] == '/' {
+				break
+			}
+			i++
+		}
+		if i > st {
+			starts[cnt] = st
+			ends[cnt] = i
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func trimQuotes(b const []byte) const []byte {
+	if len(b) >= 2 && (b[0] == '"' || b[0] == '`') && b[len(b)-1] == b[0] {
+		return b[1 : len(b)-1]
+	}
+	return b
+}
+
+// loadGoMod searches upward from `startPath` (up to 6 levels) for `go.mod` and parses
+// `module`, `require`, and `replace` directives.
+func loadGoMod(fs FS, env Env, startPath string) {
+	gModRootLen = 0
+	gModPathLen = 0
+	gModReqCnt = 0
+	gModRepCnt = 0
+
+	var dirBuf [512]byte
+	var dirLen usize = 0
+	if fs.IsDir(startPath) {
+		dirLen = copy(dirBuf[:], const []byte(startPath))
+	} else {
+		dirLen = dirnameOf(const []byte(startPath), dirBuf[:])
+	}
+	// Resolve relative "." to current working directory so upward search works
+	if dirLen == 1 && dirBuf[0] == '.' {
+		if wn, err := env.Getwd(dirBuf[:]); err == nil && wn > 0 {
+			dirLen = wn
+		}
+	}
+
+	var cur [512]byte
+	curLen := copy(cur[:], dirBuf[:dirLen])
+	var gmPath [512]byte
+	var gmBytes usize = 0
+	found := false
+
+	for depth := u32(0); depth < 7; depth++ {
+		gp := joinPath(cur[:curLen], const []byte("go.mod"), gmPath[:])
+		if n, err := fs.ReadFileInto(string(gmPath[:gp]), gModBuf[:]); err == nil && n > 0 {
+			gModRootLen = copy(gModRoot[:], cur[:curLen])
+			gmBytes = n
+			found = true
+			break
+		}
+		if curLen <= 1 {
+			break
+		}
+		var parent [512]byte
+		pl := dirnameOf(cur[:curLen], parent[:])
+		if pl == curLen && gopool.BytesEq(parent[:pl], cur[:curLen]) {
+			break
+		}
+		curLen = copy(cur[:], parent[:pl])
+	}
+	if !found {
+		return
+	}
+
+	// Parse go.mod line by line (supports module, single/block require, single/block replace)
+	var inBlock u8 = 0 // 0=none, 1=require, 2=replace
+	var ls usize = 0
+	var fsSt [8]usize
+	var fsEn [8]usize
+	for i := usize(0); i <= gmBytes; i++ {
+		if i == gmBytes || gModBuf[i] == '\n' {
+			line := gModBuf[ls:i]
+			ls = i + 1
+			fc := splitFieldsLine(line, fsSt[:], fsEn[:])
+			if fc == 0 {
+				continue
+			}
+			f0 := trimQuotes(line[fsSt[0]:fsEn[0]])
+			if gopool.BytesEqStr(f0, ")") {
+				inBlock = 0
+				continue
+			}
+			if gopool.BytesEqStr(f0, "module") && fc >= 2 {
+				mp := trimQuotes(line[fsSt[1]:fsEn[1]])
+				gModPathLen = copy(gModPath[:], mp)
+			} else if gopool.BytesEqStr(f0, "require") {
+				if fc >= 2 && gopool.BytesEqStr(line[fsSt[1]:fsEn[1]], "(") {
+					inBlock = 1
+				} else if fc >= 3 && gModReqCnt < len(gModReqs) {
+					p := trimQuotes(line[fsSt[1]:fsEn[1]])
+					v := trimQuotes(line[fsSt[2]:fsEn[2]])
+					gModReqs[gModReqCnt].PLen = copy(gModReqs[gModReqCnt].Path[:], p)
+					gModReqs[gModReqCnt].VLen = copy(gModReqs[gModReqCnt].Ver[:], v)
+					gModReqCnt++
+				}
+			} else if gopool.BytesEqStr(f0, "replace") {
+				if fc >= 2 && gopool.BytesEqStr(line[fsSt[1]:fsEn[1]], "(") {
+					inBlock = 2
+				} else if fc >= 4 && gModRepCnt < len(gModReps) {
+					// replace old [ver] => new [ver]
+					arrow := usize(0)
+					for k := usize(1); k < fc; k++ {
+						if gopool.BytesEqStr(line[fsSt[k]:fsEn[k]], "=>") {
+							arrow = k
+							break
+						}
+					}
+					if arrow >= 2 && arrow+1 < fc {
+						oldP := trimQuotes(line[fsSt[1]:fsEn[1]])
+						newP := trimQuotes(line[fsSt[arrow+1]:fsEn[arrow+1]])
+						gModReps[gModRepCnt].OLen = copy(gModReps[gModRepCnt].Old[:], oldP)
+						gModReps[gModRepCnt].NLen = copy(gModReps[gModRepCnt].New[:], newP)
+						gModRepCnt++
+					}
+				}
+			} else if inBlock == 1 && fc >= 2 && gModReqCnt < len(gModReqs) {
+				p := f0
+				v := trimQuotes(line[fsSt[1]:fsEn[1]])
+				gModReqs[gModReqCnt].PLen = copy(gModReqs[gModReqCnt].Path[:], p)
+				gModReqs[gModReqCnt].VLen = copy(gModReqs[gModReqCnt].Ver[:], v)
+				gModReqCnt++
+			} else if inBlock == 2 && fc >= 3 && gModRepCnt < len(gModReps) {
+				arrow := usize(0)
+				for k := usize(1); k < fc; k++ {
+					if gopool.BytesEqStr(line[fsSt[k]:fsEn[k]], "=>") {
+						arrow = k
+						break
+					}
+				}
+				if arrow >= 1 && arrow+1 < fc {
+					newP := trimQuotes(line[fsSt[arrow+1]:fsEn[arrow+1]])
+					gModReps[gModRepCnt].OLen = copy(gModReps[gModRepCnt].Old[:], f0)
+					gModReps[gModRepCnt].NLen = copy(gModReps[gModRepCnt].New[:], newP)
+					gModRepCnt++
+				}
+			}
+		}
+	}
+}
+
+// resolveExternalImportDir resolves a non-stdlib import path via go.mod (local module,
+// replace directive, vendor/, or $GOMODCACHE / $HOME/go/pkg/mod) into `outDir`.
+func resolveExternalImportDir(fs FS, env Env, imp const []byte, outDir []byte) (usize, bool) {
+	if gModRootLen == 0 || len(imp) == 0 {
+		return 0, false
+	}
+	root := gModRoot[:gModRootLen]
+
+	// 1. Local package inside current go.mod module
+	if gModPathLen > 0 {
+		mp := gModPath[:gModPathLen]
+		if gopool.BytesEq(imp, mp) {
+			n := copy(outDir, root)
+			if fs.IsDir(string(outDir[:n])) {
+				return n, true
+			}
+		} else if len(imp) > len(mp)+1 && startsWithBytes(imp, mp) && imp[len(mp)] == '/' {
+			rel := imp[len(mp)+1:]
+			n := joinPath(root, rel, outDir)
+			if fs.IsDir(string(outDir[:n])) {
+				return n, true
+			}
+		}
+	}
+
+	// 2. go.mod `replace old => localDir`
+	for i := usize(0); i < gModRepCnt; i++ {
+		oldP := gModReps[i].Old[:gModReps[i].OLen]
+		newP := gModReps[i].New[:gModReps[i].NLen]
+		if gopool.BytesEq(imp, oldP) {
+			n := joinPath(root, newP, outDir)
+			if fs.IsDir(string(outDir[:n])) {
+				return n, true
+			}
+		} else if len(imp) > len(oldP)+1 && startsWithBytes(imp, oldP) && imp[len(oldP)] == '/' {
+			var base [512]byte
+			bl := joinPath(root, newP, base[:])
+			n := joinPath(base[:bl], imp[len(oldP)+1:], outDir)
+			if fs.IsDir(string(outDir[:n])) {
+				return n, true
+			}
+		}
+	}
+
+	// 3. vendor/<imp>
+	{
+		var vbase [512]byte
+		vl := joinPath(root, const []byte("vendor"), vbase[:])
+		n := joinPath(vbase[:vl], imp, outDir)
+		if fs.IsDir(string(outDir[:n])) {
+			return n, true
+		}
+	}
+
+	// 4. $GOMODCACHE (or $HOME/go/pkg/mod) for `require <mod> <ver>`
+	var cacheDir [512]byte
+	var cacheLen usize = 0
+	if mc, ok := env.GetEnv("GOMODCACHE"); ok && len(mc) > 0 {
+		cacheLen = copy(cacheDir[:], const []byte(mc))
+	} else if home, ok := env.GetEnv("HOME"); ok && len(home) > 0 {
+		cacheLen = joinPath(const []byte(home), const []byte("go/pkg/mod"), cacheDir[:])
+	}
+	if cacheLen > 0 {
+		for i := usize(0); i < gModReqCnt; i++ {
+			rp := gModReqs[i].Path[:gModReqs[i].PLen]
+			rv := gModReqs[i].Ver[:gModReqs[i].VLen]
+			if gopool.BytesEq(imp, rp) || (len(imp) > len(rp)+1 && startsWithBytes(imp, rp) && imp[len(rp)] == '/') {
+				var modAtVer [256]byte
+				ml := copy(modAtVer[:], rp)
+				if ml < len(modAtVer) {
+					modAtVer[ml] = '@'
+					ml++
+				}
+				ml += copy(modAtVer[ml:], rv)
+				var base [512]byte
+				bl := joinPath(cacheDir[:cacheLen], modAtVer[:ml], base[:])
+				if gopool.BytesEq(imp, rp) {
+					n := copy(outDir, base[:bl])
+					if fs.IsDir(string(outDir[:n])) {
+						return n, true
+					}
+				} else {
+					n := joinPath(base[:bl], imp[len(rp)+1:], outDir)
+					if fs.IsDir(string(outDir[:n])) {
+						return n, true
+					}
+				}
+			}
+		}
+	}
+
+	return 0, false
+}
+
+// Recursive `./...` directory walker for `zerogo lint ./...`
+var gWalkQueue [256][256]byte
+var gWalkQLen [256]usize
+var gPkgDirs [128][256]byte
+var gPkgDirLen [128]usize
+var gWalkDirBuf [32768]byte
+
+func shouldSkipDir(name const []byte) bool {
+	if len(name) == 0 || name[0] == '.' {
+		return true
+	}
+	return gopool.BytesEqStr(name, "vendor") ||
+		gopool.BytesEqStr(name, "testdata") ||
+		gopool.BytesEqStr(name, "node_modules") ||
+		gopool.BytesEqStr(name, "bin")
+}
+
+func collectRecursivePkgDirs(fs FS, baseDir string) usize {
+	qh := usize(0)
+	qt := usize(0)
+	pkgCnt := usize(0)
+	gWalkQLen[0] = copy(gWalkQueue[0][:], const []byte(baseDir))
+	qt = 1
+
+	for step := usize(0); step < 256 && qh < qt; step++ {
+		cur := gWalkQueue[qh][:gWalkQLen[qh]]
+		qh++
+		if !fs.IsDir(string(cur)) {
+			continue
+		}
+		dn := fs.ListDir(string(cur), gWalkDirBuf[:])
+		hasGo := false
+		var start usize = 0
+		var child [256]byte
+		for i := usize(0); i <= dn; i++ {
+			if i == dn || gWalkDirBuf[i] == '\n' {
+				if i > start {
+					ent := gWalkDirBuf[start:i]
+					if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
+						hasGo = true
+					} else if !shouldSkipDir(ent) {
+						cl := joinPath(cur, ent, child[:])
+						if fs.IsDir(string(child[:cl])) && qt < len(gWalkQueue) {
+							gWalkQLen[qt] = copy(gWalkQueue[qt][:], child[:cl])
+							qt++
+						}
+					}
+				}
+				start = i + 1
+			}
+		}
+		if hasGo && pkgCnt < len(gPkgDirs) {
+			gPkgDirLen[pkgCnt] = copy(gPkgDirs[pkgCnt][:], cur)
+			pkgCnt++
+		}
+	}
+	return pkgCnt
+}

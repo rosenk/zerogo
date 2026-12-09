@@ -1839,6 +1839,10 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 		mc.emitMirIfaceCall(ins)
 		return
 	}
+	if op == gomir.OpSyscall {
+		mc.emitMirSyscall(ins)
+		return
+	}
 	if op == gomir.OpDefer {
 		if ins.Aux == 1 && mc.curPanicOff != 0 {
 			// Push dynamic 16-byte {fnPtr, envPtr} closure onto this frame's defer buffer!
@@ -2537,4 +2541,105 @@ func (mc *MirGenCtx) emitMirIfaceCall(ins gomir.Inst) {
 		mc.G.bindLabel(doneLbl)
 	}
 	mc.storeCallRetVals(ins, mSig.D)
+}
+
+func (mc *MirGenCtx) emitMirSyscall(ins gomir.Inst) {
+	if ins.Aux == 0 && ins.C == 7 {
+		// rawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) -> (r1, r2 uintptr, err Errno)
+		bufOff := mc.G.allocLocal(56)
+		for k := u32(0); k < 7; k++ {
+			mc.loadValScalar(RAX, mc.Mir.Args[ins.B+k])
+			mc.G.store64(RBP, bufOff+i32(k*8), RAX)
+		}
+		mc.G.load64(RAX, RBP, bufOff)
+		mc.G.load64(RDI, RBP, bufOff+8)
+		mc.G.load64(RSI, RBP, bufOff+16)
+		mc.G.load64(RDX, RBP, bufOff+24)
+		mc.G.load64(R10, RBP, bufOff+32)
+		mc.G.load64(R8, RBP, bufOff+40)
+		mc.G.load64(R9, RBP, bufOff+48)
+		mc.G.syscall()
+		errLbl := mc.G.newLabel()
+		doneLbl := mc.G.newLabel()
+		mc.G.movRI64(RCX, ^u64(4094)) // -4095 (Linux error range: [-4095, -1])
+		mc.G.cmpRR(RAX, RCX)
+		mc.G.jccLabel(CCAe, errLbl)
+		mc.G.movRI64(R8, 0)
+		mc.G.movRI64(RDI, 0)
+		mc.G.jmpLabel(doneLbl)
+		mc.G.bindLabel(errLbl)
+		mc.G.movRI64(RDI, 0)
+		mc.G.subRR(RDI, RAX) // err = -rax
+		mc.G.movRI64(RAX, ^u64(0))
+		mc.G.movRI64(R8, 0)
+		mc.G.bindLabel(doneLbl)
+		o0 := mc.ensureValSlot(ins.Dst, 8)
+		o1 := mc.ensureValSlot(ins.Dst+1, 8)
+		o2 := mc.ensureValSlot(ins.Dst+2, 8)
+		mc.G.store64(RBP, o0, RAX)
+		mc.G.store64(RBP, o1, R8)
+		mc.G.store64(RBP, o2, RDI)
+	} else if ins.Aux == 1 && ins.C == 1 {
+		// slicePtr(b []byte) -> uintptr
+		mc.loadValSlice(mc.Mir.Args[ins.B]) // rax=ptr, rdx=len
+		keepLbl := mc.G.newLabel()
+		mc.G.testRR(RDX, RDX)
+		mc.G.jccLabel(CCNe, keepLbl)
+		mc.G.movRI64(RAX, 0)
+		mc.G.bindLabel(keepLbl)
+		o0 := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, o0, RAX)
+	} else if ins.Aux == 2 {
+		// procArgs() -> (argc int, argv uintptr, envp uintptr)
+		mc.G.movBssAddr(R11, BssArgc)
+		mc.G.load64(RAX, R11, 0)
+		mc.G.load64(R8, R11, 8)
+		mc.G.load64(RDI, R11, 16)
+		o0 := mc.ensureValSlot(ins.Dst, 8)
+		o1 := mc.ensureValSlot(ins.Dst+1, 8)
+		o2 := mc.ensureValSlot(ins.Dst+2, 8)
+		mc.G.store64(RBP, o0, RAX)
+		mc.G.store64(RBP, o1, R8)
+		mc.G.store64(RBP, o2, RDI)
+	} else if ins.Aux == 3 && ins.C == 2 {
+		// cstrAt(arrPtr uintptr, idx int) -> (s string, ok bool)
+		arrOff := mc.G.allocLocal(8)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B])
+		mc.G.store64(RBP, arrOff, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+1])
+		mc.G.load64(R8, RBP, arrOff)
+		nullLbl := mc.G.newLabel()
+		loopLbl := mc.G.newLabel()
+		doneLbl := mc.G.newLabel()
+		mc.G.testRR(R8, R8)
+		mc.G.jccLabel(CCEq, nullLbl)
+		mc.G.shlRI(RAX, 3)
+		mc.G.addRR(R8, RAX)
+		mc.G.load64(RAX, R8, 0)
+		mc.G.testRR(RAX, RAX)
+		mc.G.jccLabel(CCEq, nullLbl)
+		mc.G.movRI64(RDX, 0)
+		mc.G.bindLabel(loopLbl)
+		mc.G.movRR(R9, RAX)
+		mc.G.addRR(R9, RDX)
+		mc.G.loadU8(RCX, R9, 0)
+		mc.G.testRR(RCX, RCX)
+		mc.G.jccLabel(CCEq, doneLbl)
+		mc.G.addRI(RDX, 1)
+		mc.G.jmpLabel(loopLbl)
+		mc.G.bindLabel(nullLbl)
+		mc.G.movRI64(RAX, 0)
+		mc.G.movRI64(RDX, 0)
+		mc.G.movRI64(R8, 0)
+		skipOk := mc.G.newLabel()
+		mc.G.jmpLabel(skipOk)
+		mc.G.bindLabel(doneLbl)
+		mc.G.movRI64(R8, 1)
+		mc.G.bindLabel(skipOk)
+		o0 := mc.ensureValSlot(ins.Dst, 16)
+		o1 := mc.ensureValSlot(ins.Dst+1, 8)
+		mc.G.store64(RBP, o0, RAX)
+		mc.G.store64(RBP, o0+8, RDX)
+		mc.G.store64(RBP, o1, R8)
+	}
 }

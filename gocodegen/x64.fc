@@ -81,11 +81,15 @@ const (
 	// [640..648) = panicHead (top PanicFrame* on stack, 0 if none)
 	// [648..656) = panicActive (1 if currently panicking, 0 otherwise)
 	// [656..672) = panicVal (boxed `any` {typeID, dataWord})
+	// [672..696) = process argc, argv, envp captured from initial RSP in _start
 	// [704..)    = user global variables
 	BssMultiRetBuf u32 = 128
 	BssPanicHead   u32 = 640
 	BssPanicActive u32 = 648
 	BssPanicVal    u32 = 656
+	BssArgc        u32 = 672
+	BssArgv        u32 = 680
+	BssEnvp        u32 = 688
 	BssUserStart   u32 = 704
 )
 
@@ -629,9 +633,20 @@ func (g *CodeGen) emitRuntime(mainSym u32) {
 }
 
 func (g *CodeGen) emitRuntimeEx(mainSym u32, hasInit bool) {
-	// 0. _start: map 8 MiB Tier-1 region arena (MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE), call init+main, exit(0)
+	// 0. _start: capture Linux argc/argv/envp, map 8 MiB Tier-1 region arena, call init+main, exit(0)
 	g.RtOff[0] = u32(g.CodeLen)
 	startOff := u32(g.CodeLen)
+	// Capture [RSP]=argc, RSP+8=argv, RSP+16+argc*8=envp BEFORE aligning RSP!
+	g.load64(R12, RSP, 0)       // R12 = argc
+	g.lea(R13, RSP, 8)          // R13 = argv
+	g.movRR(R14, R12)           // R14 = argc
+	g.shlRI(R14, 3)             // R14 = argc * 8
+	g.addRR(R14, R13)           // R14 = argv + argc*8
+	g.addRI(R14, 8)             // R14 = envp (skip trailing NULL after argv)
+	g.movBssAddr(RBX, BssArgc)
+	g.store64(RBX, 0, R12)
+	g.store64(RBX, 8, R13)
+	g.store64(RBX, 16, R14)
 	// mmap(0, 8 MiB, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE=0x4022, -1, 0)
 	g.movRI64(RAX, 9)           // SYS_mmap
 	g.movRI64(RDI, 0)           // addr = NULL

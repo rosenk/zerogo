@@ -766,10 +766,13 @@ func (lc *LowerCtx) lowerBlock(blkNode u32) decreases(MaxLowerDepth - lc.depth) 
 	lc.depth++
 	b := lc.Tr.Nodes[blkNode]
 	for i := u32(0); i < b.B; i++ {
+		st := lc.Tr.List[b.A+i]
 		if lc.curBlockTerminated() {
-			break
+			// Continue lowering into a disconnected block so CFG reachability catches
+			// unreachable statements ([ZGO-W006]) and post-return labels remain jumpable.
+			lc.curBlk = lc.M.NewBlock(lc.curFn)
 		}
-		lc.lowerStmt(lc.Tr.List[b.A+i])
+		lc.lowerStmt(st)
 	}
 	lc.depth--
 }
@@ -1812,10 +1815,11 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			doneBlk := lc.M.NewBlock(lc.curFn)
 			if n.Op == golex.TokAndAnd {
 				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBranch, A: lv, B: rhsBlk, C: shortBlk, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, rhsBlk); lc.linkEdge(lc.curBlk, shortBlk)
 			} else {
 				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBranch, A: lv, B: shortBlk, C: rhsBlk, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, shortBlk); lc.linkEdge(lc.curBlk, rhsBlk)
 			}
-			lc.linkEdge(lc.curBlk, rhsBlk); lc.linkEdge(lc.curBlk, shortBlk)
 			lc.curBlk = shortBlk
 			var sv i64 = 0
 			if n.Op == golex.TokOrOr { sv = 1 }
@@ -2408,6 +2412,43 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		res := lc.M.NewValT(gotype.TYUint8)
 		lc.M.EmitInst(lc.curBlk, Inst{Op: OpCopy, Dst: res, Type: gotype.TYUint8, A: bv, AstNode: en, File: n.File, Off: n.Off})
 		return res
+	}
+	if cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymFunc && lc.Env.Syms[cs].PkgID != 0 &&
+		gopool.BytesEqStr(lc.P.StrSlice(lc.Env.Pkgs[lc.Env.Syms[cs].PkgID].PkgNameStr), "syscall") {
+		fnNm := lc.P.StrSlice(lc.Env.Syms[cs].Name)
+		var sk u8 = 255
+		if gopool.BytesEqStr(fnNm, "rawSyscall6") && n.C == 7 {
+			sk = 0
+		} else if gopool.BytesEqStr(fnNm, "slicePtr") && n.C == 1 {
+			sk = 1
+		} else if gopool.BytesEqStr(fnNm, "procArgs") && n.C == 0 {
+			sk = 2
+		} else if gopool.BytesEqStr(fnNm, "cstrAt") && n.C == 2 {
+			sk = 3
+		}
+		if sk != 255 {
+			var avs [8]u32
+			for k := u32(0); k < n.C && k < 8; k++ {
+				avs[k] = lc.lowerExpr(lc.Tr.List[n.B+k])
+			}
+			as := lc.M.ArgCount
+			for k := u32(0); k < n.C && k < 8; k++ {
+				lc.M.AddArg(avs[k])
+			}
+			sigTy := lc.Env.Under(lc.Env.Syms[cs].TypeID)
+			sigT := lc.Env.Types[sigTy]
+			var dst u32 = 0
+			var r0Ty u32 = gotype.TYUintptr
+			if sigT.D >= 1 {
+				r0Ty = lc.Env.TypeList[sigT.C]
+				dst = lc.M.NewValT(r0Ty)
+				for rk := u32(1); rk < sigT.D; rk++ {
+					_ = lc.M.NewValT(lc.Env.TypeList[sigT.C+rk])
+				}
+			}
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpSyscall, Aux: sk, Dst: dst, Type: r0Ty, B: as, C: n.C, AstNode: en, File: n.File, Off: n.Off})
+			return dst
+		}
 	}
 	if callee.Kind == goast.NKSelector && cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymFunc && lc.Env.Syms[cs].PkgID != 0 && gopool.BytesEqStr(lc.P.StrSlice(lc.Env.Pkgs[lc.Env.Syms[cs].PkgID].PkgNameStr), "fmt") {
 		fnNm := lc.P.StrSlice(callee.Name)

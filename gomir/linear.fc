@@ -3,6 +3,7 @@
 package gomir pure
 
 import (
+	"github.com/rosenk/zerogo/golex"
 	"github.com/rosenk/zerogo/gopool"
 	"github.com/rosenk/zerogo/gotype"
 )
@@ -24,6 +25,10 @@ func RunLinearAndChecks(p *gopool.Pool, env *gotype.TypeEnv, m *Program, opts An
 
 	// 3. Plan deterministic linear drops (0-RC), BiBOP RC ops, cycle warnings, and --no-heap
 	planMemoryOps(p, env, m, opts)
+
+	// 4. Deep principle-based verification (inferred 2-state typestate, loop/recursion progress,
+	//    and path-sensitive value/nullness lattice abstract interpretation)
+	RunDeepVerification(p, env, m)
 }
 
 func hasDiagAt(p const *gopool.Pool, file u16, off u32) bool {
@@ -49,14 +54,92 @@ func symHasClose(env const *gotype.TypeEnv, sid u32, closeStr u32) bool {
 	return false
 }
 
+func isZeroOrGlobalInBlk(m const *Program, env const *gotype.TypeEnv, blk Block, v u32) bool {
+	cur := v
+	for step := u32(0); step < 8; step++ {
+		if cur == 0 {
+			return true
+		}
+		advanced := false
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Dst != cur {
+				continue
+			}
+			if ins.Op == OpConst && m.ConstPool[ins.A] == 0 {
+				return true
+			}
+			if ins.Op == OpSymLoad && ins.A != 0 && usize(ins.A) < gotype.MaxSyms && (env.Syms[ins.A].Flags&1) != 0 {
+				return true
+			}
+			if ins.Op == OpCopy {
+				cur = ins.A
+				advanced = true
+			}
+			break
+		}
+		if !advanced {
+			return false
+		}
+	}
+	return false
+}
+
+// findBranchNilCheck inspects the condition of an OpBranch in `blk` and returns
+// (symID, isEqNil) when the branch tests `sym == nil` (isEqNil=true) or `sym != nil` (isEqNil=false).
+func findBranchNilCheck(m const *Program, blk Block, condVal u32) (u32, bool, bool) {
+	if condVal == 0 {
+		return 0, false, false
+	}
+	for ii := blk.InstCount; ii > 0; ii-- {
+		ins := m.Insts[blk.InstStart+ii-1]
+		if ins.Dst != condVal {
+			continue
+		}
+		if ins.Op == OpIfaceCmp && ins.C == 1 && (ins.Aux == golex.TokEqEq || ins.Aux == golex.TokNotEq) {
+			// Check if ins.A is OpSymLoad(sym)
+			for jj := ii - 1; jj > 0; jj-- {
+				d := m.Insts[blk.InstStart+jj-1]
+				if d.Dst == ins.A && d.Op == OpSymLoad && d.A != 0 {
+					return d.A, ins.Aux == golex.TokEqEq, true
+				}
+			}
+		} else if ins.Op == OpBin && (ins.Aux == golex.TokEqEq || ins.Aux == golex.TokNotEq) {
+			var symA u32 = 0
+			var symB u32 = 0
+			zeroA := false
+			zeroB := false
+			for jj := ii - 1; jj > 0; jj-- {
+				d := m.Insts[blk.InstStart+jj-1]
+				if d.Dst == ins.A {
+					if d.Op == OpSymLoad { symA = d.A } else if d.Op == OpConst && m.ConstPool[d.A] == 0 { zeroA = true }
+				}
+				if d.Dst == ins.B {
+					if d.Op == OpSymLoad { symB = d.A } else if d.Op == OpConst && m.ConstPool[d.A] == 0 { zeroB = true }
+				}
+			}
+			if symA != 0 && zeroB {
+				return symA, ins.Aux == golex.TokEqEq, true
+			}
+			if symB != 0 && zeroA {
+				return symB, ins.Aux == golex.TokEqEq, true
+			}
+		}
+		break
+	}
+	return 0, false, false
+}
+
 func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32, closeStr u32) {
 	fn := m.Funcs[fi]
 	if fn.BlockCount == 0 || closeStr == 0 {
 		return
 	}
 
-	// Discover up to 32 tracked resource symbols stored in this function
+	// Discover up to 32 tracked resource symbols stored in this function,
+	// plus any paired `(res, err) := call(...)` error symbol!
 	var resSyms [32]u32
+	var resErrSym [32]u32
 	var resFile [32]u16
 	var resOff [32]u32
 	resCnt := u32(0)
@@ -65,10 +148,15 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 		blk := m.Blocks[bi]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			ins := m.Insts[blk.InstStart+ii]
-			if ins.Op == OpSymStore && ins.A != 0 && symHasClose(env, ins.A, closeStr) {
+			if ins.Op == OpSymStore && ins.A != 0 && (env.Syms[ins.A].Flags&1) == 0 && symHasClose(env, ins.A, closeStr) {
+				if isZeroOrGlobalInBlk(m, env, blk, ins.B) {
+					continue
+				}
+				idx := resCnt
 				found := false
 				for k := u32(0); k < resCnt; k++ {
 					if resSyms[k] == ins.A {
+						idx = k
 						found = true
 						break
 					}
@@ -79,6 +167,13 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 					resOff[resCnt] = ins.Off
 					resCnt++
 				}
+				// Detect Go `(res, err) := call(...)` tuple: next OpSymStore storing `ins.B + 1` of interface/error type!
+				if idx < 32 && ins.B != 0 && ii+1 < blk.InstCount {
+					nxt := m.Insts[blk.InstStart+ii+1]
+					if nxt.Op == OpSymStore && nxt.A != 0 && nxt.B == ins.B+1 && env.IsIface(env.Syms[nxt.A].TypeID) {
+						resErrSym[idx] = nxt.A
+					}
+				}
 			}
 		}
 	}
@@ -87,7 +182,9 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 	}
 
 	// Forward path-sensitive dataflow over CFG blocks of `fn` (up to 128 blocks per func)
-	var openOut [128]u32
+	// Edge-specific open masks handle Go `if err != nil { return }` & `if f == nil { return }` cleanly!
+	var openOut0 [128]u32
+	var openOut1 [128]u32
 	var closedOut [128]u32
 	var deferOut [128]u32
 	var visited [128]bool
@@ -113,19 +210,17 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 				hasPred := false
 				closedSt = 0xFFFFFFFF
 				deferSt = 0xFFFFFFFF
-				if blk.Pred0 >= fn.BlockStart && blk.Pred0 < fn.BlockStart+bCount {
-					pr := blk.Pred0 - fn.BlockStart
-					if visited[pr] {
-						openSt |= openOut[pr]
+				for pr := u32(0); pr < bCount; pr++ {
+					if !visited[pr] { continue }
+					t0, t1 := blkTermTargets(m, m.Blocks[fn.BlockStart+pr])
+					if t0 == bi {
+						openSt |= openOut0[pr]
 						closedSt &= closedOut[pr]
 						deferSt &= deferOut[pr]
 						hasPred = true
 					}
-				}
-				if blk.Pred1 >= fn.BlockStart && blk.Pred1 < fn.BlockStart+bCount {
-					pr := blk.Pred1 - fn.BlockStart
-					if visited[pr] {
-						openSt |= openOut[pr]
+					if t1 == bi {
+						openSt |= openOut1[pr]
 						closedSt &= closedOut[pr]
 						deferSt &= deferOut[pr]
 						hasPred = true
@@ -144,8 +239,12 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 					for k := u32(0); k < resCnt; k++ {
 						if resSyms[k] == ins.A {
 							bit := u32(1) << k
-							openSt |= bit
-							closedSt &= ^bit
+							if isZeroOrGlobalInBlk(m, env, blk, ins.B) {
+								openSt &= ^bit
+							} else {
+								openSt |= bit
+								closedSt &= ^bit
+							}
 						}
 					}
 				} else if ins.Op == OpDefer && ins.B != 0 {
@@ -172,7 +271,6 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 						for k := u32(0); k < resCnt; k++ {
 							sv := m.SymToVal[resSyms[k]]
 							if sv != 0 {
-								// Check if return value shares any alloc site with resSyms[k]
 								shared := false
 								for a := u32(1); a < m.AllocCount; a++ {
 									if m.ValPts[sv].Has(a) && m.ValPts[r0v].Has(a) {
@@ -189,8 +287,37 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 				}
 			}
 
-			if openOut[rel] != openSt || closedOut[rel] != closedSt || deferOut[rel] != deferSt {
-				openOut[rel] = openSt
+			// Edge refinement on OpBranch (`if err != nil` / `if res == nil`)
+			o0 := openSt
+			o1 := openSt
+			if blk.InstCount > 0 {
+				last := m.Insts[blk.InstStart+blk.InstCount-1]
+				if last.Op == OpBranch {
+					cSym, isEqNil, ok := findBranchNilCheck(m, blk, last.A)
+					if ok {
+						for k := u32(0); k < resCnt; k++ {
+							bit := u32(1) << k
+							if resSyms[k] == cSym {
+								if isEqNil {
+									o0 &= ^bit // Succ0 (true branch): res == nil
+								} else {
+									o1 &= ^bit // Succ1 (false branch): res == nil
+								}
+							} else if resErrSym[k] == cSym {
+								if isEqNil {
+									o1 &= ^bit // Succ1 (false branch): err != nil -> open failed!
+								} else {
+									o0 &= ^bit // Succ0 (true branch): err != nil -> open failed!
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if openOut0[rel] != o0 || openOut1[rel] != o1 || closedOut[rel] != closedSt || deferOut[rel] != deferSt {
+				openOut0[rel] = o0
+				openOut1[rel] = o1
 				closedOut[rel] = closedSt
 				deferOut[rel] = deferSt
 				changed = true
@@ -215,17 +342,19 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 		if bi != fn.EntryBlock {
 			closedSt = 0xFFFFFFFF
 			deferSt = 0xFFFFFFFF
-			if blk.Pred0 >= fn.BlockStart && blk.Pred0 < fn.BlockStart+bCount && visited[blk.Pred0-fn.BlockStart] {
-				pr := blk.Pred0 - fn.BlockStart
-				openSt |= openOut[pr]
-				closedSt &= closedOut[pr]
-				deferSt &= deferOut[pr]
-			}
-			if blk.Pred1 >= fn.BlockStart && blk.Pred1 < fn.BlockStart+bCount && visited[blk.Pred1-fn.BlockStart] {
-				pr := blk.Pred1 - fn.BlockStart
-				openSt |= openOut[pr]
-				closedSt &= closedOut[pr]
-				deferSt &= deferOut[pr]
+			for pr := u32(0); pr < bCount; pr++ {
+				if !visited[pr] { continue }
+				t0, t1 := blkTermTargets(m, m.Blocks[fn.BlockStart+pr])
+				if t0 == bi {
+					openSt |= openOut0[pr]
+					closedSt &= closedOut[pr]
+					deferSt &= deferOut[pr]
+				}
+				if t1 == bi {
+					openSt |= openOut1[pr]
+					closedSt &= closedOut[pr]
+					deferSt &= deferOut[pr]
+				}
 			}
 		}
 
@@ -235,8 +364,12 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 				for k := u32(0); k < resCnt; k++ {
 					if resSyms[k] == ins.A {
 						bit := u32(1) << k
-						openSt |= bit
-						closedSt &= ^bit
+						if isZeroOrGlobalInBlk(m, env, blk, ins.B) {
+							openSt &= ^bit
+						} else {
+							openSt |= bit
+							closedSt &= ^bit
+						}
 					}
 				}
 			} else if ins.Op == OpDefer && ins.B != 0 {
