@@ -94,7 +94,25 @@ Go 1.27.4 source is on this machine at `/home/rossen/.local/share/mise/installs/
 - Add `std/syscall` (raw Linux syscalls), `std/os` (`os.Args`, `os.Open`/`Read`/`Write`/`Close` — naturally checked by `ZGO-E001`!), `std/net` (`net.Listen`/`Accept` → **standard Go TCP Echo server in ~10 KB with 0 GC & `--no-heap`!**).
 - Add lazy stdlib source materialization into `~/.cache/zerogo/std/<ver>/` under `-g` (matching FinCore `v0.52.1`) so GDB TUI `Ctrl-x a` shows Go stdlib source lines cleanly.
 
-### D. Backend Speed & Codegen Polish
+### D. Concrete Target Milestone: Real Go TCP Echo Server with `golang.org/x/sync/errgroup`
+Verified by compiling a real `net` + `context` + `io` + `errgroup` TCP echo server against `zerogo v0.5.0`. Exact remaining blockers by layer:
+1. **Parser (`goast/parse.fc`):**
+   - `select { case <-ctx.Done(): ... default: ... }` (`parseSelect` missing in `parseStmtInto`).
+   - Embedded interfaces (`type Conn interface { io.Reader; io.Writer; io.Closer }`) — `TokInterface` currently expects `Method(` and loops when seeing `pkg.Iface` (`.` not consumed).
+2. **Typechecker (`gotype/check.fc`, `gotype/types.fc`):**
+   - **Bug found by probe:** 2-value `NKShortDecl` on an **interface method** (`n, err := conn.Read(buf)`, `_, werr := conn.Write(...)`) fails to resolve the 2nd return type (`error` falls back to `int`, triggering false `type does not implement interface` on `return err`). Fix: inspect `calleeTy := c.env.NodeType[call.A]` in `NKShortDecl` when `NodeSym[call.A] == 0`.
+   - Embedded interface method flattening in `LookupIfaceMethod`.
+   - Calling function-typed variables (`f()` where `f func() error`) and typing closure literals passed as args.
+3. **Module Loader & Stdlib (`main.fc`, `std/`):**
+   - `go.mod` parser + `vendor/` / `$GOMODCACHE` loader for third-party modules like `golang.org/x/sync/errgroup`.
+   - New embedded low-level stdlib packages: `syscall` (raw Linux syscalls), `net` (`Listen`/`Accept`/`Conn`), `context` (`Context`/`Background`/`WithCancel`/`Done`/`Err`), `sync` (`Mutex`/`WaitGroup`/`Once`), and `sync/atomic`.
+4. **MIR, Codegen & Runtime (`gomir/`, `gocodegen/`):**
+   - Closures with capture environments (`{fnPtr, envPtr}`) + indirect calls (`call reg`).
+   - Real `go f()` goroutines + M:N `FiberScope` scheduler + `epoll` netpoller (port from FinCore runtime; currently `go` blocks are only analyzed statically by `ZGO-E003` and skipped in `mir_x64.fc`).
+   - Channels (`make(chan T)`, `<-ch`, `ch <- v`, `close(ch)`) and `select`.
+   - Atomic & `futex` runtime primitives (`lock cmpxchg`, `SYS_futex`) for `sync.Mutex`, `WaitGroup`, `Once`, and `errgroup.Group`.
+
+### E. Backend Speed & Codegen Polish
 - Extend `mir_x64.fc` register allocation beyond locals to **temporary MIR values** (`R10`, `R11`, `R8`, `R9` live-interval linear scan) + small function inlining (`Area()`, `Points()`, `isASCIIWhitespace()`) to beat `go build` on `examples/shapes` as well (currently 12.3 ms vs 7.2 ms on 50k iterations; already faster on `fib`, `quicksort`, `bibop_cache`, and `linear_drop`).
 - Complete automatic `OpDrop`/`OpRCInc`/`OpRCDec` emission on local variable overwrites and scope exits (currently live on `OpMapDel` + `OpAlloc`).
 - Watch out for `MirGenCtx.valOff[1024]` if a single huge Go stdlib function exceeds 1,024 MIR values — bump or make dynamic/larger (`4096`) when ingesting larger upstream files like `encoding/json`.
