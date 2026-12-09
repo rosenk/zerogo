@@ -43,7 +43,7 @@ jobs:
             echo "=== Testing $ex ==="
             ./bin/zerogo build -v -o "/tmp/zg_$ex" "examples/$ex"
             if [ -d "examples/$ex" ]; then
-              (cd "examples/$ex" && go build -buildvcs=false -ldflags="-s -w" -o "/tmp/go_$ex" .)
+              go build -buildvcs=false -ldflags="-s -w" -o "/tmp/go_$ex" examples/$ex/*.go
             else
               go build -buildvcs=false -ldflags="-s -w" -o "/tmp/go_$ex" "examples/$ex"
             fi
