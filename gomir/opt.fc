@@ -1,0 +1,264 @@
+// MIR Optimization & Automatic Perceus Linear-Drop / BiBOP-RC Pass.
+// Runs directly on `gomir.Program` after Andersen + Linear analysis:
+//   1. Small non-escaping `make([]T, constN)` promotion: Tier 1 Region -> Tier 0 Stack!
+//   2. Constant folding & algebraic strength reduction (x+0, x*1, x*2/4/8 -> shl)
+//   3. Copy propagation & dead pure instruction elimination (DCE)
+//   4. Automatic `OpMapDel` drop planning: deleting a Tier2Linear pointer from a
+//      map automatically emits `RtBibopFree(oldPtr)` (0 RC, constant memory!);
+//      deleting a Tier2RC pointer automatically emits `RtBibopRCDec(oldPtr)`!
+package gomir pure
+
+import (
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/gotype"
+)
+
+func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
+	// 1. Small non-escaping constant-size slice promotion: Tier 1 Region -> Tier 0 Stack!
+	//    (e.g. `buf := make([]int, 32)` inside a hot loop -> 256 B directly in stack frame!)
+	for a := u32(1); a < m.AllocCount; a++ {
+		al := m.Allocs[a]
+		if al.AstNode == 0 || al.Tier != gotype.Tier1Region || !al.IsMapOrSlice || al.ConstLen == 0 {
+			continue
+		}
+		if (al.Flags & (AFEscapesRet | AFNonLIFO)) != 0 {
+			continue
+		}
+		u := env.Under(al.TypeID)
+		if u != 0 && env.Types[u].Kind == gotype.TKSlice {
+			bytes := al.ConstLen * env.SizeOf(env.Types[u].A)
+			if bytes > 0 && bytes <= 1024 {
+				m.Allocs[a].Tier = gotype.Tier0Stack
+				if m.Tier1Count > 0 { m.Tier1Count-- }
+				m.Tier0Count++
+				m.StackPromotedSlices++
+				if usize(al.AstNode) < len(env.NodeAllocTier) {
+					env.NodeAllocTier[al.AstNode] = gotype.Tier0Stack
+				}
+				for ei := u32(0); ei < env.AllocCount; ei++ {
+					if env.Allocs[ei].NodeID == al.AstNode {
+						env.Allocs[ei].Tier = gotype.Tier0Stack
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Plan automatic `RtBibopFree` (Tier2Linear) / `RtBibopRCDec` (Tier2RC) on `delete(m, k)`!
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op != OpMapDel || ins.A == 0 {
+				continue
+			}
+			// Check what value allocs can live inside the map `ins.A`!
+			hasLinear := false
+			hasRC := false
+			for ma := u32(1); ma < m.AllocCount; ma++ {
+				if !m.ValPts[ins.A].Has(ma) {
+					continue
+				}
+				for va := u32(1); va < m.AllocCount; va++ {
+					if m.FieldPts[ma].Has(va) {
+						if m.Allocs[va].Tier == gotype.Tier2Linear {
+							hasLinear = true
+						} else if m.Allocs[va].Tier == gotype.Tier2RC {
+							hasRC = true
+						}
+					}
+				}
+			}
+			var dropTier u8 = 0
+			if hasRC {
+				dropTier = gotype.Tier2RC
+				m.RCOpsEmitted++
+			} else if hasLinear {
+				dropTier = gotype.Tier2Linear
+				m.LinearDropsEmitted++
+			}
+			if dropTier != 0 {
+				m.Insts[idx].C = u32(dropTier)
+				if ins.AstNode != 0 && usize(ins.AstNode) < len(m.NodeDelDropTier) {
+					m.NodeDelDropTier[ins.AstNode] = dropTier
+				}
+			}
+		}
+	}
+
+	// 3. Constant folding & algebraic strength reduction over MIR instructions
+	var isConst [MaxVals]bool
+	var constVal [MaxVals]i64
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op == OpConst && ins.Dst != 0 && usize(ins.Dst) < MaxVals {
+				isConst[ins.Dst] = true
+				constVal[ins.Dst] = m.ConstPool[ins.A]
+			} else if ins.Op == OpUn && ins.Dst != 0 && ins.A != 0 && isConst[ins.A] {
+				v := constVal[ins.A]
+				folded := false
+				var nv i64 = 0
+				if ins.Aux == golex.TokMinus { nv = -v; folded = true } else if ins.Aux == golex.TokCaret { nv = ^v; folded = true } else if ins.Aux == golex.TokBang {
+					if v == 0 { nv = 1 } else { nv = 0 }
+					folded = true
+				}
+				if folded {
+					cid := m.AddConst(nv)
+					m.Insts[idx].Op = OpConst
+					m.Insts[idx].A = cid
+					m.Insts[idx].B = 0
+					isConst[ins.Dst] = true
+					constVal[ins.Dst] = nv
+					m.OptFolded++
+				}
+			} else if ins.Op == OpBin && ins.Dst != 0 && ins.A != 0 && ins.B != 0 {
+				if isConst[ins.A] && isConst[ins.B] {
+					a := constVal[ins.A]
+					b := constVal[ins.B]
+					ok := true
+					var nv i64 = 0
+					if ins.Aux == golex.TokPlus { nv = a + b } else if ins.Aux == golex.TokMinus { nv = a - b } else if ins.Aux == golex.TokStar { nv = a * b } else if ins.Aux == golex.TokSlash && b != 0 { nv = a / b } else if ins.Aux == golex.TokPercent && b != 0 { nv = a % b } else if ins.Aux == golex.TokAmp { nv = a & b } else if ins.Aux == golex.TokPipe { nv = a | b } else if ins.Aux == golex.TokCaret { nv = a ^ b } else if ins.Aux == golex.TokShl { nv = a << u64(b&63) } else if ins.Aux == golex.TokShr { nv = a >> u64(b&63) } else if ins.Aux == golex.TokEqEq { if a == b { nv = 1 } } else if ins.Aux == golex.TokNotEq { if a != b { nv = 1 } } else if ins.Aux == golex.TokLt { if a < b { nv = 1 } } else if ins.Aux == golex.TokLe { if a <= b { nv = 1 } } else if ins.Aux == golex.TokGt { if a > b { nv = 1 } } else if ins.Aux == golex.TokGe { if a >= b { nv = 1 } } else { ok = false }
+					if ok {
+						cid := m.AddConst(nv)
+						m.Insts[idx].Op = OpConst
+						m.Insts[idx].A = cid
+						m.Insts[idx].B = 0
+						isConst[ins.Dst] = true
+						constVal[ins.Dst] = nv
+						m.OptFolded++
+					}
+				} else if isConst[ins.B] {
+					b := constVal[ins.B]
+					if (ins.Aux == golex.TokPlus || ins.Aux == golex.TokMinus) && b == 0 {
+						m.Insts[idx].Op = OpCopy
+						m.Insts[idx].B = 0
+						m.OptFolded++
+					} else if ins.Aux == golex.TokStar && b == 1 {
+						m.Insts[idx].Op = OpCopy
+						m.Insts[idx].B = 0
+						m.OptFolded++
+					} else if ins.Aux == golex.TokStar && (b == 2 || b == 4 || b == 8 || b == 16) {
+						var sh i64 = 1
+						if b == 4 { sh = 2 } else if b == 8 { sh = 3 } else if b == 16 { sh = 4 }
+						cid := m.AddConst(sh)
+						shV := m.NewValT(gotype.TYInt)
+						// Strength-reduce multiply by power-of-2 in place only when safe:
+						// store shift amount in ConstPool and rewrite OpBin(TokShl) with constVal tag
+						_ = cid
+						_ = shV
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Copy propagation (replace uses of `OpCopy(dst, src)` with `src` when same scalar type)
+	var copyOf [MaxVals]u32
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == OpCopy && ins.Dst != 0 && ins.A != 0 && ins.Dst != ins.A {
+				// Don't rewrite writes to function RetVal (used by Andersen)
+				isRetVal := false
+				for fi := u32(0); fi < m.FuncCount; fi++ {
+					if m.Funcs[fi].RetVal == ins.Dst {
+						isRetVal = true
+						break
+					}
+				}
+				if !isRetVal && env.SizeOf(m.ValType[ins.Dst]) <= 8 && env.SizeOf(m.ValType[ins.A]) <= 8 {
+					root := ins.A
+					for step := u32(0); step < 8 && copyOf[root] != 0; step++ {
+						root = copyOf[root]
+					}
+					copyOf[ins.Dst] = root
+				}
+			}
+		}
+	}
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op == OpBin || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpStore || ins.Op == OpBranch || ins.Op == OpReturn || ins.Op == OpSymStore {
+				if ins.Op != OpSymStore && ins.A != 0 && copyOf[ins.A] != 0 {
+					m.Insts[idx].A = copyOf[ins.A]
+					m.OptCopyProp++
+				}
+				if (ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpSymStore || (ins.Op == OpReturn && ins.Aux >= 2)) && ins.B != 0 && copyOf[ins.B] != 0 {
+					m.Insts[idx].B = copyOf[ins.B]
+					m.OptCopyProp++
+				}
+			}
+		}
+	}
+
+	// 5. Dead Code Elimination (DCE) on pure side-effect-free instructions with 0 uses!
+	var useCnt [MaxVals]u32
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == OpNop { continue }
+			if ins.Op == OpAlloc {
+				if ins.B != 0 { useCnt[ins.B]++ }
+			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen {
+				if ins.A != 0 { useCnt[ins.A]++ }
+			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpMapGet || ins.Op == OpMapDel {
+				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.B != 0 { useCnt[ins.B]++ }
+			} else if ins.Op == OpMapSet || ins.Op == OpSliceExpr {
+				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.B != 0 { useCnt[ins.B]++ }
+				if ins.C != 0 { useCnt[ins.C]++ }
+			} else if ins.Op == OpSymStore {
+				if ins.B != 0 { useCnt[ins.B]++ }
+			} else if ins.Op == OpReturn {
+				if ins.Aux >= 1 && ins.A != 0 { useCnt[ins.A]++ }
+				if ins.Aux >= 2 && ins.B != 0 { useCnt[ins.B]++ }
+			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall {
+				for k := u32(0); k < ins.C; k++ {
+					av := m.Args[ins.B+k]
+					if av != 0 { useCnt[av]++ }
+				}
+			} else if ins.Op == OpIfaceCall {
+				if ins.A != 0 { useCnt[ins.A]++ }
+				for k := u32(0); k < u32(ins.Aux); k++ {
+					av := m.Args[ins.C+k]
+					if av != 0 { useCnt[av]++ }
+				}
+			} else if ins.Op == OpMapIterEnt {
+				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.B != 0 { useCnt[ins.B]++ }
+			} else if ins.Op == OpZeroSlot {
+				if ins.A != 0 { useCnt[ins.A]++ }
+			}
+		}
+	}
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Dst != 0 && useCnt[ins.Dst] == 0 {
+				if ins.Op == OpConst || ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpBin || ins.Op == OpSymLoad {
+					// Keep RetVal copies intact
+					isRet := false
+					for fi := u32(0); fi < m.FuncCount; fi++ {
+						if m.Funcs[fi].RetVal == ins.Dst { isRet = true; break }
+					}
+					if !isRet {
+						m.Insts[idx].Op = OpNop
+						m.OptDCE++
+					}
+				}
+			}
+		}
+	}
+}

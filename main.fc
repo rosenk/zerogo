@@ -161,7 +161,35 @@ func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 		printDiags(io)
 		return false
 	}
+	gomir.OptimizeMIR(&gEnv, &gMir)
+	gomir.AllocateRegisters(&gEnv, &gMir)
 	return true
+}
+
+func runLint(io Stdio, fs FS, path string, noHeap bool, strict bool) error {
+	ok := loadAndCheck(io, fs, path, noHeap)
+	if !ok {
+		return ErrIO
+	}
+	// Print any actionable warnings ([ZGO-W001..W004]) in compiler-standard format!
+	warnCnt := u32(0)
+	for i := u32(0); i < gPool.DiagCount; i++ {
+		if gPool.Diags[i].IsWarn {
+			warnCnt++
+		}
+	}
+	if warnCnt > 0 {
+		printDiags(io)
+	}
+	var buf [256]byte
+	n := formatTo(buf[:], "zerogo lint: %s — 0 errors, %d warning(s) (Tier0=%d Tier1=%d Linear=%d RC=%d Cycle=%d)\n",
+		path, u64(warnCnt), u64(gMir.Tier0Count), u64(gMir.Tier1Count), u64(gMir.Tier2LinearCount),
+		u64(gMir.Tier2RCCount), u64(gMir.Tier3CycleCount))
+	_ = io.WriteStdout(buf[:n])
+	if strict && warnCnt > 0 {
+		return ErrIO
+	}
+	return nil
 }
 
 func runAudit(io Stdio, fs FS, path string, noHeap bool) error {
@@ -263,6 +291,10 @@ func runAudit(io Stdio, fs FS, path string, noHeap bool) error {
 		u64(gMir.FuncCount), u64(gMir.BlockCount-1), u64(gMir.InstCount), u64(gMir.AndersenIters),
 		u64(gMir.DevirtCallSites), u64(gMir.PolyCallSites))
 	_ = io.WriteStdout(buf[:n])
+	n = formatTo(buf[:], "MIR Opt & RegAlloc: folded=%d copy-prop=%d dce=%d stack-slices=%d reg-vars=%d linear-drops=%d\n",
+		u64(gMir.OptFolded), u64(gMir.OptCopyProp), u64(gMir.OptDCE),
+		u64(gMir.StackPromotedSlices), u64(gMir.RegPromotedVars), u64(gMir.LinearDropsEmitted))
+	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
 		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))
 	_ = io.WriteStdout(buf[:n])
@@ -287,7 +319,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 			gCG.CompDirLen = wn
 		}
 	}
-	if !gocodegen.CompilePackageWithMIR(&gPool, &gTree, &gEnv, &gMir, &gCG, gFileRoots[:gFileRootCnt]) {
+	if !gocodegen.CompilePackageFromMIR(&gPool, &gTree, &gEnv, &gMir, &gCG, gFileRoots[:gFileRootCnt]) {
 		_ = io.WriteStderr(const []byte("zerogo: package main has no func main()\n"))
 		return ErrIO
 	}
@@ -312,13 +344,33 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.3.0 — zero-GC native Go compiler (MIR + Andersen + Inferred Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.4.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.3.0 (MIR + Andersen + Inferred Linear + BiBOP 16KiB Slab, built with FinCore v0.52.2)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.4.0 (MIR->x86-64 + RegAlloc + Andersen + Linear + BiBOP + Linter, FinCore v0.52.2)\n"))
 		return nil
+	}
+	if gopool.BytesEqStr(const []byte(cmd), "lint") {
+		noHeap := false
+		strict := false
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := env.Arg(i)
+			if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+				noHeap = true
+			} else if gopool.BytesEqStr(const []byte(a), "--strict") {
+				strict = true
+			} else {
+				srcPath = a
+			}
+		}
+		if len(srcPath) == 0 {
+			_ = io.WriteStderr(const []byte("zerogo lint: missing <file.go|pkg-dir>\n"))
+			return ErrIO
+		}
+		return runLint(io, fs, srcPath, noHeap, strict)
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "audit") {
 		noHeap := false

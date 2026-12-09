@@ -28,6 +28,8 @@ func analyzeSrc(src string, opts gomir.AnalyzeOpts) {
 	gomir.LowerPackage(&tp, &tr, &te, &tm, files[:])
 	gomir.SolveAndersen(&te, &tm)
 	gomir.RunLinearAndChecks(&tp, &te, &tm, opts)
+	gomir.OptimizeMIR(&te, &tm)
+	gomir.AllocateRegisters(&te, &tm)
 }
 
 func TestAndersenPerCallSiteDevirtAnd5Tiers(t *testing.T) {
@@ -159,4 +161,30 @@ func main() {
 `
 	analyzeSrc(raceSrc, gomir.AnalyzeOpts{NoHeap: false})
 	t.Assert(tm.AliasRaceCount >= 1, "Andersen + MIR catches indirect aliased pointer race *p = 1 in goroutine (ZGO-E003)")
+}
+
+func TestMIROptimizerStackSlicePromoLinearDropAndRegAlloc(t *testing.T) {
+	src := `package main
+type Item struct { V int }
+func hotLoop(n int) int {
+	buf := make([]int, 16)
+	sum := 0
+	for i := 0; i < len(buf); i++ {
+		buf[i] = i + n
+		sum += buf[i]
+	}
+	return sum
+}
+func main() {
+	m := make(map[int]*Item)
+	m[1] = &Item{V: 42}
+	delete(m, 1)
+	_ = hotLoop(10)
+}
+`
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(!tp.HasErrors(), "valid program compiles without errors")
+	t.Assert(tm.StackPromotedSlices >= 1, "small non-escaping make([]int, 16) promoted from Tier 1 Region -> Tier 0 Stack")
+	t.Assert(tm.RegPromotedVars >= 3, "loop-weighted regalloc promoted hot scalar locals/params into hardware registers")
+	t.Assert(tm.LinearDropsEmitted >= 2, "delete(m, 1) planned automatic Tier2Linear RtBibopFree (0 RC)")
 }

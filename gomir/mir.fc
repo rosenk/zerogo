@@ -1,7 +1,8 @@
 // Package gomir implements ZeroGo's typed CFG Mid-Level IR (MIR), whole-program
 // Andersen points-to fixed-point solver (escape analysis + call-site interface
-// devirtualization + alias-aware race detection), and path-sensitive Inferred
-// Linear / Unique type & resource obligation tracker.
+// devirtualization + alias-aware race detection), path-sensitive Inferred Linear
+// tracker, MIR optimizer (const-fold, copy-prop, DCE, stack-slice promotion,
+// automatic Tier2Linear OpDrop / Tier2RC OpRCDec), and loop-weighted register allocator.
 package gomir pure
 
 import (
@@ -11,54 +12,73 @@ import (
 const (
 	MaxFuncs  usize = 512
 	MaxBlocks usize = 4096
-	MaxInsts  usize = 24576
-	MaxVals   usize = 8192
+	MaxInsts  usize = 32768
+	MaxVals   usize = 16384
 	MaxArgs   usize = 16384
+	MaxConsts usize = 4096
 	MaxAllocs usize = 256 // 4 * 64-bit words per points-to bitset
 	PtsWords  usize = 4
 
 	// MIR Opcodes
-	OpNop       u8 = 0
-	OpConst     u8 = 1  // Dst = IntConst(A)
-	OpCopy      u8 = 2  // Dst = Val(A)
-	OpAlloc     u8 = 3  // Dst = alloc(AllocID=A, TypeID=Type) — Tier decided by Andersen!
-	OpAddrSym   u8 = 4  // Dst = &Sym(A) (AllocID=B if local addrTaken)
-	OpLoad      u8 = 5  // Dst = *Ptr(A)
-	OpStore     u8 = 6  // *Ptr(A) = Val(B)
-	OpFieldAddr u8 = 7  // Dst = &Base(A).Field(off=B)
-	OpIndexAddr u8 = 8  // Dst = &Base(A)[Idx(B)]
-	OpBin       u8 = 9  // Dst = A op B (Aux=token op)
-	OpUn        u8 = 10 // Dst = op A (Aux=token op)
-	OpCall      u8 = 11 // Dst = Call(Sym=A, Args[B..B+C))
-	OpIfaceBox  u8 = 12 // Dst = box(Val=A, ConcreteType=B) -> IfaceType=Type
-	OpIfaceCall u8 = 13 // Dst = IfaceCall(Recv=A, MethName=B, Args[C..C+Aux))
-	OpMapNew    u8 = 14 // Dst = make(map[K]V) (AllocID=A)
-	OpMapGet    u8 = 15 // Dst = Map(A)[Key(B)]
-	OpMapSet    u8 = 16 // Map(A)[Key(B)] = Val(C)
-	OpMapDel    u8 = 17 // delete(Map(A), Key(B))
-	OpClose     u8 = 18 // Resource obligation discharged: Sym(A) / Val(B) closed
-	OpGo        u8 = 19 // Spawn goroutine on Func/Block: CalleeSym=A, Args[B..B+C)
-	OpDefer     u8 = 20 // Defer Call/Close: TargetInst=A, Sym=B
-	OpReturn    u8 = 21 // return Val(A) (0 if void)
-	OpJump      u8 = 22 // goto Block(A)
-	OpBranch    u8 = 23 // if Val(A) goto Block(B) else Block(C)
-	OpDrop      u8 = 24 // Deterministic zero-RC linear drop: Val(A), AllocID=B
-	OpRCInc     u8 = 25 // BiBOP RC increment: Val(A), AllocID=B
-	OpRCDec     u8 = 26 // BiBOP RC decrement + free-on-zero: Val(A), AllocID=B
-	OpSymLoad   u8 = 27 // Dst = Sym(A)
-	OpSymStore  u8 = 28 // Sym(A) = Val(B)
+	OpNop        u8 = 0
+	OpConst      u8 = 1  // Dst = ConstPool[A] (full 64-bit i64)
+	OpStrLit     u8 = 2  // Dst = string literal Pool.StrID(A)
+	OpCopy       u8 = 3  // Dst = Val(A)
+	OpAlloc      u8 = 4  // Dst = alloc(AllocID=A, TypeID=Type); B=elemCountVal (for make([]T,n))
+	OpAddrSym    u8 = 5  // Dst = &Sym(A) (AllocID=B if local addrTaken)
+	OpLoad       u8 = 6  // Dst = *Ptr(A) (Type = loaded type)
+	OpStore      u8 = 7  // *Ptr(A) = Val(B) (Type = stored type)
+	OpFieldAddr  u8 = 8  // Dst = Ptr(A) + fieldOffset(B)
+	OpIndexAddr  u8 = 9  // Dst = &Base(A)[Idx(B)] (Aux: 1=boundsProven; C=baseType)
+	OpStrIndex   u8 = 10 // Dst = Str(A)[Idx(B)] (Aux: 1=boundsProven)
+	OpSliceExpr  u8 = 11 // Dst = Base(A)[Lo(B):Hi(C)]
+	OpBin        u8 = 12 // Dst = A op B (Aux = golex.Tok*)
+	OpUn         u8 = 13 // Dst = op A (Aux = golex.Tok*)
+	OpStrConcat  u8 = 14 // Dst = Str(A) + Str(B)
+	OpCall       u8 = 15 // Dst = Call(Sym=A, Args[B..B+C)); Aux=retCount (2nd ret in Dst+1)
+	OpIfaceBox   u8 = 16 // Dst = box(Val=A, ConcreteType=B) -> IfaceType=Type
+	OpIfaceCall  u8 = 17 // Dst = IfaceCall(Recv=A, MethName=B, Args[C..C+Aux))
+	OpTypeAssert u8 = 18 // Dst = Val(A).(Type); 2nd ret `ok` in Dst+1
+	OpMapNew     u8 = 19 // Dst = make(map[K]V) (AllocID=A, Aux=isStrKey)
+	OpMapGet     u8 = 20 // Dst = Map(A)[Key(B)] (Aux=isStrKey; 2nd ret `ok` in Dst+1)
+	OpMapSet     u8 = 21 // Map(A)[Key(B)] = Val(C) (Aux=isStrKey)
+	OpMapDel     u8 = 22 // delete(Map(A), Key(B)) (Aux=isStrKey; C=autoDropTier: 0=none, 4=Linear, 2=RC)
+	OpBuiltin    u8 = 23 // Dst = Builtin(Aux=gotype.Bi*, Args[B..B+C)); A=allocID if make/append
+	OpFmtCall    u8 = 24 // fmt.Println(Aux=0)/Print(Aux=1)/Printf(Aux=2) Args[B..B+C)
+	OpZeroSlot   u8 = 25 // zero(Ptr=A, Size=B)
+	OpClose      u8 = 26 // Resource obligation discharged: Sym(A) / Val(B) closed
+	OpGo         u8 = 27 // Spawn goroutine
+	OpDefer      u8 = 28 // Defer Call: A=astCallNode, B=closeSym (0 if not Close)
+	OpReturn     u8 = 29 // return Val(A), Val(B); Aux=retCount (0, 1, 2)
+	OpJump       u8 = 30 // goto Block(A)
+	OpBranch     u8 = 31 // if Val(A) != 0 goto Block(B) else Block(C)
+	OpDrop       u8 = 32 // Deterministic zero-RC BiBOP free: Val(A), AllocID=B
+	OpRCInc      u8 = 33 // BiBOP RC increment: Val(A), AllocID=B
+	OpRCDec      u8 = 34 // BiBOP RC decrement + free-on-zero: Val(A), AllocID=B
+	OpSymLoad    u8 = 35 // Dst = Sym(A) (B = canonical SymVal)
+	OpSymStore   u8 = 36 // Sym(A) = Val(B) (Dst = canonical SymVal)
+	OpMapIterLen u8 = 37 // Dst = cap(Map(A)) (0 if nil)
+	OpMapIterEnt u8 = 38 // Dst = occupied(Map(A), idx=B) -> bool; writes key->C, val->C+1 (Aux=isStrKey)
 
 	// Allocation flags computed by Andersen + Linear solver
-	AFEscapesRet    u16 = 1   // escapes via function return
-	AFEscapesGlob   u16 = 2   // escapes into global variable
-	AFEscapesParam  u16 = 4   // escapes through caller pointer/slice/map parameter
-	AFEscapesMap    u16 = 8   // stored into a map or escaping slice
-	AFEscapesGo     u16 = 16  // captured/passed into goroutine
-	AFNonLIFO       u16 = 32  // non-LIFO lifetime (cannot be reclaimed by lexical region)
-	AFUniqueLinear  u16 = 64  // inferred unique owner (aliasCount <= 1 -> ZERO RC!)
-	AFResourceClose u16 = 128 // type has Close() linear resource obligation
-	AFCyclic        u16 = 256 // type lies in a cyclic type-graph SCC
-	AFNeedsHeap     u16 = 512 // requires BiBOP slab (Tier2Linear / Tier2RC / Tier3Cycle)
+	AFEscapesRet    u16 = 1
+	AFEscapesGlob   u16 = 2
+	AFEscapesParam  u16 = 4
+	AFEscapesMap    u16 = 8
+	AFEscapesGo     u16 = 16
+	AFNonLIFO       u16 = 32
+	AFUniqueLinear  u16 = 64
+	AFResourceClose u16 = 128
+	AFCyclic        u16 = 256
+	AFNeedsHeap     u16 = 512
+
+	// Hardware register assignments for RegAlloc (0 = stack/spilled)
+	RegNone u8 = 0
+	RegRBX  u8 = 3
+	RegR12  u8 = 12
+	RegR13  u8 = 13
+	RegR14  u8 = 14
+	RegR15  u8 = 15
 )
 
 type Inst struct {
@@ -70,8 +90,8 @@ type Inst struct {
 	A       u32
 	B       u32
 	C       u32
-	AstNode u32 // original AST node ID (for mapping MIR decisions back to codegen!)
-	Off     u32 // byte offset in source file
+	AstNode u32 // original AST node ID
+	Off     u32 // source byte offset (for DWARF line table & diagnostics)
 }
 
 type Block struct {
@@ -82,23 +102,24 @@ type Block struct {
 	Succ1     u32 // 0 = none
 	Pred0     u32
 	Pred1     u32
-	Flags     u16 // 1=reachable, 2=inGoroutine, 4=returns
-	Pad       u16
+	Flags     u16 // 1=reachable, 2=inGoroutine, 4=returns, 8=inLoop
+	LoopDepth u16
 }
 
 type Func struct {
-	SymID       u32
-	AstNode     u32
-	EntryBlock  u32
-	BlockStart  u32
-	BlockCount  u32
-	ParamStart  u32 // indices into ParamSyms / ParamVals
-	ParamCount  u32
-	RetVal      u32 // merged return MirVal for interprocedural points-to
-	HasReturn   bool
-	IsScopedReg bool
-	HasDefer    bool
-	InGoroutine bool
+	SymID        u32
+	AstNode      u32
+	EntryBlock   u32
+	BlockStart   u32
+	BlockCount   u32
+	ParamStart   u32
+	ParamCount   u32
+	RetVal       u32 // merged return MirVal for interprocedural points-to
+	HasReturn    bool
+	IsScopedReg  bool
+	HasDefer     bool
+	InGoroutine  bool
+	CalleeRegMsk u16 // bitmask of callee-saved hardware regs (RBX,R12..R15) used by this func
 }
 
 type AllocInfo struct {
@@ -111,8 +132,9 @@ type AllocInfo struct {
 	Tier         u8 // gotype.Tier0Stack / Tier1Region / Tier2Linear / Tier2RC / Tier3Cycle
 	AliasCount   u8
 	IsMapOrSlice bool
-	DropBlock    u32 // CFG block where deterministic Tier2Linear OpDrop fires (0 = function exit)
-	DropSym      u32 // local sym holding unique owner (for codegen drop)
+	ConstLen     u32 // >0 for `make([]T, constN)` (eligible for Tier-0 Stack promotion!)
+	DropBlock    u32
+	DropSym      u32
 }
 
 type PtsSet struct {
@@ -172,62 +194,67 @@ func (s const *PtsSet) PopCount() u32 {
 	return c
 }
 
-// Program holds the complete lowered MIR CFG, Andersen points-to solution, and
-// inferred linear/resource tracking results (pointer-free so it can live in BSS).
+// Program holds the complete lowered MIR CFG, Andersen points-to solution,
+// optimizer/regalloc decisions, and linear tracking results (pointer-free for BSS).
 type Program struct {
 	Funcs      [MaxFuncs]Func
 	FuncCount  u32
 	Blocks     [MaxBlocks]Block
-	BlockCount u32 // 1-based (0 = invalid)
+	BlockCount u32 // 1-based
 	Insts      [MaxInsts]Inst
 	InstCount  u32
 	Args       [MaxArgs]u32
 	ArgCount   u32
+	ConstPool  [MaxConsts]i64
+	ConstCount u32
 	ValCount   u32 // 1-based MirVal IDs
+	ValType    [MaxVals]u32
 
-	// Per-function parameter MirVals (for interprocedural Andersen flow)
+	// Per-function parameter MirVals
 	ParamSyms  [2048]u32
 	ParamVals  [2048]u32
 	ParamCount u32
 
-	// Mapping SymID -> MirFuncID and SymID -> canonical MirVal
+	// Symbol mappings & register allocation results
 	SymToFunc [gotype.MaxSyms]u32
 	SymToVal  [gotype.MaxSyms]u32
+	SymReg    [gotype.MaxSyms]u8 // 0=stack, 3=RBX, 12=R12, 13=R13, 14=R14, 15=R15
 
-	// Allocation sites discovered during MIR lowering (1-based)
+	// Allocation sites (1-based)
 	Allocs     [MaxAllocs]AllocInfo
 	AllocCount u32
 
-	// Andersen Points-To sets:
-	//   ValPts[v]    = alloc sites that MirVal v may point to
-	//   FieldPts[a]  = alloc sites stored into fields/elements of alloc site a
-	//   GlobPts      = alloc sites reachable from any global variable
+	// Andersen Points-To sets
 	ValPts   [MaxVals]PtsSet
 	FieldPts [MaxAllocs]PtsSet
 	GlobPts  PtsSet
 
-	// Per-AST-node refined decisions fed back to codegen & audit:
-	//   NodeTier[astID]         = final Tier (0=Stack, 1=Region, 4=Linear, 2=RC, 3=Cycle)
-	//   NodeDevirtSym[astID]    = devirtualized concrete method SymID (if Andersen proved monomorphic!)
-	//   NodeLinearDropSym[astID]= if nonzero on function AST node, drop-list info
+	// Per-AST-node refined decisions
 	NodeAllocID   [16384]u32
 	NodeDevirtSym [16384]u32
+	// Per-AST-node auto-drop tier for `delete(m, k)` on map[K]*V (4=Tier2Linear, 2=Tier2RC)
+	NodeDelDropTier [16384]u8
 
 	// Summary metrics
-	AndersenIters      u32
-	DevirtCallSites    u32
-	PolyCallSites      u32
-	Tier0Count         u32
-	Tier1Count         u32
-	Tier2LinearCount   u32
-	Tier2RCCount       u32
-	Tier3CycleCount    u32
-	PathLeakCount      u32
-	DoubleCloseCount   u32
-	AliasRaceCount     u32
-	NoHeapViolations   u32
-	LinearDropsEmitted u32
-	RCOpsEmitted       u32
+	AndersenIters       u32
+	DevirtCallSites     u32
+	PolyCallSites       u32
+	Tier0Count          u32
+	Tier1Count          u32
+	Tier2LinearCount    u32
+	Tier2RCCount        u32
+	Tier3CycleCount     u32
+	PathLeakCount       u32
+	DoubleCloseCount    u32
+	AliasRaceCount      u32
+	NoHeapViolations    u32
+	LinearDropsEmitted  u32
+	RCOpsEmitted        u32
+	OptFolded           u32
+	OptCopyProp         u32
+	OptDCE              u32
+	StackPromotedSlices u32
+	RegPromotedVars     u32
 }
 
 func (m *Program) Reset() {
@@ -235,6 +262,7 @@ func (m *Program) Reset() {
 	m.BlockCount = 1
 	m.InstCount = 0
 	m.ArgCount = 0
+	m.ConstCount = 0
 	m.ValCount = 1
 	m.ParamCount = 0
 	m.AllocCount = 1
@@ -252,13 +280,20 @@ func (m *Program) Reset() {
 	m.NoHeapViolations = 0
 	m.LinearDropsEmitted = 0
 	m.RCOpsEmitted = 0
+	m.OptFolded = 0
+	m.OptCopyProp = 0
+	m.OptDCE = 0
+	m.StackPromotedSlices = 0
+	m.RegPromotedVars = 0
 	m.GlobPts = PtsSet{}
 	for i := usize(0); i < gotype.MaxSyms; i++ {
 		m.SymToFunc[i] = 0
 		m.SymToVal[i] = 0
+		m.SymReg[i] = 0
 	}
 	for i := usize(0); i < MaxVals; i++ {
 		m.ValPts[i] = PtsSet{}
+		m.ValType[i] = 0
 	}
 	for i := usize(0); i < MaxAllocs; i++ {
 		m.FieldPts[i] = PtsSet{}
@@ -266,6 +301,7 @@ func (m *Program) Reset() {
 	for i := usize(0); i < 16384; i++ {
 		m.NodeAllocID[i] = 0
 		m.NodeDevirtSym[i] = 0
+		m.NodeDelDropTier[i] = 0
 	}
 }
 
@@ -276,6 +312,22 @@ func (m *Program) NewVal() u32 {
 	v := m.ValCount
 	m.ValCount++
 	return v
+}
+
+func (m *Program) NewValT(ty u32) u32 {
+	v := m.NewVal()
+	m.ValType[v] = ty
+	return v
+}
+
+func (m *Program) AddConst(val i64) u32 {
+	if usize(m.ConstCount) >= MaxConsts {
+		return u32(MaxConsts - 1)
+	}
+	id := m.ConstCount
+	m.ConstPool[id] = val
+	m.ConstCount++
+	return id
 }
 
 func (m *Program) NewBlock(fnID u32) u32 {
@@ -294,6 +346,9 @@ func (m *Program) EmitInst(bid u32, ins Inst) u32 {
 	}
 	idx := m.InstCount
 	m.Insts[idx] = ins
+	if ins.Dst != 0 && ins.Type != 0 {
+		m.ValType[ins.Dst] = ins.Type
+	}
 	m.InstCount++
 	if m.Blocks[bid].InstCount == 0 {
 		m.Blocks[bid].InstStart = idx

@@ -90,6 +90,7 @@ func (g *CodeGen) emitMapRuntime() {
 	g.pushR(RDI) // -8: m
 	g.pushR(RSI) // -16: key
 	g.pushR(RDX) // -24: keyLen
+	g.pushR(R12) // -32: saved callee-saved R12
 	g.testRR(RDI, RDI)
 	mgNotFound := g.newLabel()
 	g.jccLabel(CCEq, mgNotFound)
@@ -156,11 +157,13 @@ func (g *CodeGen) emitMapRuntime() {
 	g.bindLabel(mgMatched)
 	g.load64(RAX, R12, 24) // val
 	g.movRI64(RDX, 1)      // ok = true
+	g.load64(R12, RBP, -32)
 	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
 
 	g.bindLabel(mgNotFound)
 	g.movRI64(RAX, 0)
 	g.movRI64(RDX, 0)
+	g.load64(R12, RBP, -32)
 	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
 	g.recordFuncRec(RtMapGet, mgOff, u32(g.CodeLen), const []byte("runtime.map_get"), 0, 0)
 
@@ -172,6 +175,8 @@ func (g *CodeGen) emitMapRuntime() {
 	g.pushR(RSI) // -16: key
 	g.pushR(RDX) // -24: keyLen
 	g.pushR(RCX) // -32: val
+	g.pushR(R12) // -40: saved R12
+	g.pushR(R13) // -48: saved R13
 	g.testRR(RDI, RDI)
 	msDone := g.newLabel()
 	g.jccLabel(CCEq, msDone)
@@ -264,6 +269,8 @@ func (g *CodeGen) emitMapRuntime() {
 	g.store64(R12, 24, RCX) // val = newVal
 
 	g.bindLabel(msDone)
+	g.load64(R13, RBP, -48)
+	g.load64(R12, RBP, -40)
 	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
 	g.recordFuncRec(RtMapSet, msOff, u32(g.CodeLen), const []byte("runtime.map_set"), 0, 0)
 
@@ -271,7 +278,7 @@ func (g *CodeGen) emitMapRuntime() {
 	g.RtOff[RtMapDelete-RtStart] = u32(g.CodeLen)
 	mdOff := u32(g.CodeLen)
 	g.pushR(RBP); g.movRR(RBP, RSP)
-	g.pushR(RDI); g.pushR(RSI); g.pushR(RDX)
+	g.pushR(RDI); g.pushR(RSI); g.pushR(RDX); g.pushR(R12)
 	mdDone := g.newLabel()
 	g.testRR(RDI, RDI)
 	g.jccLabel(CCEq, mdDone)
@@ -325,6 +332,7 @@ func (g *CodeGen) emitMapRuntime() {
 	g.subRI(RCX, 1)
 	g.store64(R8, 16, RCX) // m.count--
 	g.bindLabel(mdDone)
+	g.load64(R12, RBP, -32)
 	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
 	g.recordFuncRec(RtMapDelete, mdOff, u32(g.CodeLen), const []byte("runtime.map_delete"), 0, 0)
 

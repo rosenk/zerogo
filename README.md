@@ -4,35 +4,34 @@ An independent, from-scratch, **zero-GC**, **zero-external-toolchain** native co
 
 ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 ELF64 binaries with DWARF v4 debug info (no GCC, no LLVM, no `as`/`ld`, no tracing garbage collector) while catching classes of bugs at compile time that official `go build` silently accepts.
 
-## Highlights (`v0.3.0`)
+## Highlights (`v0.4.0`)
 
+- **Direct MIR → Optimizer → Register Allocator → x86-64 Pipeline:** compiles Go AST → typed CFG MIR (`gomir/`) → Andersen points-to & linear analysis → constant folding / copy-prop / DCE / small-slice stack promotion → loop-weighted callee-saved hardware register allocator (`RBX, R12..R15`) → fused compare-branch & direct x86-64 machine code (`gocodegen/mir_x64.fc`).
 - **5-Tier Zero-GC Memory Engine** (powered by `gomir/` + whole-program Andersen points-to + Inferred Linear Types):
-  - **Tier 0 (Stack):** non-escaping allocations stay on the stack frame (0 heap, 0 RC).
+  - **Tier 0 (Stack):** non-escaping allocations and small constant `make([]T, N)` stay on the stack frame (0 heap, 0 RC).
   - **Tier 1 (Scoped Bump Region):** LIFO/temporary allocations reclaim in **O(1)** (3 instructions on return) with zero GC pauses.
-  - **Tier 2 (Inferred Linear, 0-RC):** uniquely owned non-LIFO allocations use a 16 KiB BiBOP slab with **zero reference-count ops**.
-  - **Tier 2 (BiBOP-RC):** shared non-LIFO acyclic allocations use 16 KiB BiBOP size-class pages (`page = ptr & ~0x3FFF`) with O(1) interior-pointer RC and **0 bytes per-object header**.
+  - **Tier 2 (Inferred Linear, 0-RC):** uniquely owned non-LIFO allocations use a 16 KiB BiBOP slab with **zero reference-count ops** and automatic `RtBibopFree` on `delete(m, k)`.
+  - **Tier 2 (BiBOP-RC Fallback):** shared non-LIFO acyclic allocations use 16 KiB BiBOP size-class pages (`page = ptr & ~0x3FFF`) with O(1) interior-pointer RC and **0 bytes per-object header**.
   - **Tier 3 (Cycle ORC):** escaping cyclic types detected statically via type-graph SCC (`[ZGO-W004]`).
+- **Standalone Static Go Linter (`zerogo lint`):** use ZeroGo purely as a fast (<2 ms) whole-program Go linter even without emitting binaries:
+  - **Compile-time errors (logically buggy Go):** `[ZGO-E001]` path-sensitive resource leaks, `[ZGO-E002]` static OOB, `[ZGO-E003]` direct & Andersen alias-aware goroutine data races, `[ZGO-E004]` `--no-heap` violation, `[ZGO-E005]` double-close.
+  - **Actionable warnings (valid Go with cheaper zero-RC/zero-heap alternatives):** `[ZGO-W001]` aliased non-LIFO RC fallback, `[ZGO-W002]` escaping heap allocation inside loop, `[ZGO-W003]` pointer escaping into global variable, `[ZGO-W004]` escaping cyclic type.
 - **Strict `--no-heap` Mode:** statically verifies **zero dynamic heap allocations** (`[ZGO-E004]`), bringing FinCore-grade determinism to standard Go.
 - **Whole-Program & Per-Call-Site Interface Devirtualization:** monomorphic interfaces (and monomorphic call sites of polymorphic interfaces) compile to direct static calls; remaining polymorphic sites use inline type-ID dispatch with zero vtable bloat.
-- **Catches More Bugs Than `go build`:**
-  - `[ZGO-E001]` Path-sensitive resource leaks (unclosed types implementing `Close()` on any CFG branch).
-  - `[ZGO-E002]` Static negative / out-of-bounds constant indices.
-  - `[ZGO-E003]` Direct & Andersen alias-aware goroutine data races (`p := &x; go func() { *p = 1 }()`).
-  - `[ZGO-E004]` `--no-heap` violation (non-LIFO heap allocation forbidden).
-  - `[ZGO-E005]` Path-sensitive double-close of linear resources.
 - **Static Supply-Chain Audit (`zerogo audit`):** infers per-function and package capabilities (`Pure`, `Stdio`, `FS`, `Net`, `Exec`, `Unsafe`, `Reflect`, `Concur`), type acyclicity, devirtualization, bounds-check elimination, and 5-tier memory classification.
 
 ## Measured Results vs `go build -ldflags="-s -w"`
 
-All examples produce **bit-for-bit identical `stdout`** to official `go build`:
+All 6 examples produce **bit-for-bit identical `stdout`** to official `go build`:
 
-| Example | `zerogo` size | `go build -s -w` | Ratio | `--no-heap` |
-|---|---:|---:|---:|---|
-| [examples/hello.go](examples/hello.go) | **1,228 B** | 1,532,064 B | **1,247× smaller** | PASS (0 heap) |
-| [examples/fib.go](examples/fib.go) | **1,828 B** | 1,536,160 B | **840× smaller** | PASS (0 heap) |
-| [examples/quicksort.go](examples/quicksort.go) | **2,970 B** | 1,532,064 B | **515× smaller** | PASS (0 heap) |
-| [examples/shapes/](examples/shapes/main.go) *(multi-file, interfaces, maps, 50k scoped-region allocs)* | **6,059 B** | 1,544,352 B | **254× smaller** | PASS (0 heap) |
-| [examples/bibop_cache.go](examples/bibop_cache.go) *(500 BiBOP 16 KiB slab allocs + call-site devirt)* | **3,973 B** | 1,536,160 B | **386× smaller** | Uses BiBOP slab |
+| Example | `zerogo` size | `go -s -w` | Size ratio | `zerogo` time | `go` time | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| [examples/hello.go](examples/hello.go) | **1,276 B** | 1,532,064 B | **1,200×** | — | — | `--no-heap` PASS |
+| [examples/fib.go](examples/fib.go) | **2,372 B** | 1,536,160 B | **647×** | **0.40 ms** | 2.03 ms | **5.1× faster**, `--no-heap` PASS |
+| [examples/quicksort.go](examples/quicksort.go) | **4,666 B** | 1,532,064 B | **328×** | **0.42 ms** | 2.37 ms | **5.6× faster**, `--no-heap` PASS |
+| [examples/shapes/](examples/shapes/main.go) *(2 files, interfaces, maps, 50k scoped allocs)* | **8,639 B** | 1,544,352 B | **178×** | 12.34 ms | 7.17 ms | `--no-heap` PASS, 0 lint warnings |
+| [examples/bibop_cache.go](examples/bibop_cache.go) *(500 BiBOP allocs + call-site devirt)* | **4,693 B** | 1,536,160 B | **327×** | **0.57 ms** | 2.50 ms | **4.4× faster** |
+| [examples/linear_drop.go](examples/linear_drop.go) *(100,000 map insert+delete cycles)* | **3,351 B** | 1,536,160 B | **458×** | **10.28 ms** | 17.39 ms | **1.69× faster**, **264 KB RSS** vs **3,672 KB** (**13.9× less RAM**) |
 
 ## Quickstart
 
@@ -45,6 +44,10 @@ make test
 # Compile a multi-file Go package with zero heap guarantee
 ./bin/zerogo build --no-heap -v -o /tmp/shapes examples/shapes
 /tmp/shapes
+
+# Run as a pure static Go linter (0 codegen, <2 ms, errors + ZGO-W001..W004 warnings)
+./bin/zerogo lint examples/bibop_cache.go
+./bin/zerogo lint --strict examples/shapes
 
 # Run whole-program static audit (capabilities, devirt, 5-tier memory, leaks/races)
 ./bin/zerogo audit examples/shapes

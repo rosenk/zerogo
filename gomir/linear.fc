@@ -335,14 +335,59 @@ func checkAliasRaces(p *gopool.Pool, env *gotype.TypeEnv, m *Program) {
 }
 
 func planMemoryOps(p *gopool.Pool, env *gotype.TypeEnv, m *Program, opts AnalyzeOpts) {
+	// Mark loop blocks early so [ZGO-W002] can detect escaping allocations inside loops!
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bi := fn.BlockStart + rel
+			blk := m.Blocks[bi]
+			if blk.Succ0 >= fn.BlockStart && blk.Succ0 <= bi {
+				for lb := blk.Succ0; lb <= bi; lb++ {
+					m.Blocks[lb].Flags |= 8
+				}
+			}
+			if blk.Succ1 >= fn.BlockStart && blk.Succ1 <= bi {
+				for lb := blk.Succ1; lb <= bi; lb++ {
+					m.Blocks[lb].Flags |= 8
+				}
+			}
+		}
+	}
+
+	// Track which alloc sites occur inside a loop block
+	var inLoopAlloc [MaxAllocs]bool
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		if (m.Blocks[bi].Flags & 8) == 0 {
+			continue
+		}
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if (ins.Op == OpAlloc || ins.Op == OpMapNew || (ins.Op == OpBuiltin && ins.Aux == gotype.BiMake)) && ins.A != 0 && usize(ins.A) < MaxAllocs {
+				inLoopAlloc[ins.A] = true
+			}
+		}
+	}
+
 	for a := u32(1); a < m.AllocCount; a++ {
 		al := m.Allocs[a]
+		if al.AstNode == 0 {
+			continue
+		}
 		if al.Tier == gotype.Tier2Linear {
 			m.LinearDropsEmitted++
+			if inLoopAlloc[a] {
+				p.AddWarn(al.File, al.Off, "[ZGO-W002] non-LIFO heap allocation inside loop; consider pre-allocating or reusing buffer outside loop")
+			}
 		} else if al.Tier == gotype.Tier2RC {
 			m.RCOpsEmitted += 2 // inc + dec
+			if (al.Flags & AFEscapesGlob) != 0 {
+				p.AddWarn(al.File, al.Off, "[ZGO-W003] pointer escapes into global variable (forces BiBOP-RC fallback); prefer scoped ownership or value semantics")
+			} else {
+				p.AddWarn(al.File, al.Off, "[ZGO-W001] aliased non-LIFO pointer requires BiBOP-RC fallback; keep single owner (linear/unique) for zero-RC")
+			}
 		} else if al.Tier == gotype.Tier3Cycle {
-			p.AddWarn(al.File, al.Off, "[ZGO-W004] escaping cyclic type requires Tier-3 deterministic local cycle collector")
+			p.AddWarn(al.File, al.Off, "[ZGO-W004] escaping cyclic type requires local cycle collector; consider arena/index-based graph (zero cycle overhead)")
 		}
 		if opts.NoHeap && (al.Flags&AFNeedsHeap) != 0 {
 			m.NoHeapViolations++

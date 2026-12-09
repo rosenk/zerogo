@@ -1,0 +1,133 @@
+// Loop-Weighted Callee-Saved Register Allocator over MIR CFG.
+// Promotes the top 5 hottest non-address-taken scalar/pointer/map locals and
+// parameters per function directly into x86-64 callee-saved hardware registers
+// (`RBX`, `R12`, `R13`, `R14`, `R15`), eliminating stack frame traffic in tight
+// loops and recursive calls (e.g. `fib`, `quicksort`, `scratchWork`).
+package gomir pure
+
+import (
+	"github.com/rosenk/zerogo/gotype"
+)
+
+func AllocateRegisters(env const *gotype.TypeEnv, m *Program) {
+	calleeRegs := [5]u8{RegRBX, RegR12, RegR13, RegR14, RegR15}
+
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 {
+			continue
+		}
+
+		// 1. Detect loop blocks via CFG back-edges (`Succ <= bi` inside this function)
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bi := fn.BlockStart + rel
+			blk := m.Blocks[bi]
+			if blk.Succ0 >= fn.BlockStart && blk.Succ0 <= bi {
+				for lb := blk.Succ0; lb <= bi; lb++ {
+					m.Blocks[lb].Flags |= 8
+					if m.Blocks[lb].LoopDepth < 4 {
+						m.Blocks[lb].LoopDepth++
+					}
+				}
+			}
+			if blk.Succ1 >= fn.BlockStart && blk.Succ1 <= bi {
+				for lb := blk.Succ1; lb <= bi; lb++ {
+					m.Blocks[lb].Flags |= 8
+					if m.Blocks[lb].LoopDepth < 4 {
+						m.Blocks[lb].LoopDepth++
+					}
+				}
+			}
+		}
+
+		// 2. Gather candidate locals/params in `fn` and compute loop-weighted access score
+		var candSyms [64]u32
+		var candScore [64]u32
+		candCnt := usize(0)
+
+		// Also mark any symbol whose address is taken via OpAddrSym (must stay in memory!)
+		var addrTaken [64]bool
+
+		for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			w := u32(1)
+			if blk.LoopDepth == 1 { w = 10 } else if blk.LoopDepth == 2 { w = 100 } else if blk.LoopDepth >= 3 { w = 1000 }
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == OpDefer && ins.B != 0 {
+					for k := usize(0); k < candCnt; k++ {
+						if candSyms[k] == ins.B {
+							addrTaken[k] = true
+						}
+					}
+					continue
+				}
+				if ins.Op == OpSymLoad || ins.Op == OpSymStore || ins.Op == OpAddrSym {
+					sid := ins.A
+					if sid == 0 || usize(sid) >= gotype.MaxSyms {
+						continue
+					}
+					s := env.Syms[sid]
+					if (s.Kind != gotype.SymVar && s.Kind != gotype.SymParam) || (s.Flags&1) != 0 {
+						continue
+					}
+					// Only scalars / pointers / maps (<= 8 bytes, not string/slice/struct/array/iface)
+					ty := s.TypeID
+					u := env.Under(ty)
+					if env.IsString(ty) || env.IsIface(ty) || env.SizeOf(ty) > 8 {
+						continue
+					}
+					if u != 0 && (env.Types[u].Kind == gotype.TKStruct || env.Types[u].Kind == gotype.TKArray || env.Types[u].Kind == gotype.TKSlice) {
+						continue
+					}
+					pos := usize(64)
+					for k := usize(0); k < candCnt; k++ {
+						if candSyms[k] == sid {
+							pos = k
+							break
+						}
+					}
+					if pos == 64 {
+						if candCnt >= 64 {
+							continue
+						}
+						pos = candCnt
+						candSyms[pos] = sid
+						candScore[pos] = 0
+						addrTaken[pos] = (s.Flags & 4) != 0
+						candCnt++
+					}
+					if ins.Op == OpAddrSym {
+						addrTaken[pos] = true
+					} else {
+						candScore[pos] += w
+					}
+				}
+			}
+		}
+
+		// 3. Greedily assign up to 5 callee-saved hardware registers to highest-scoring locals
+		var usedMask u16 = 0
+		for rIdx := usize(0); rIdx < 5; rIdx++ {
+			var bestIdx usize = 64
+			var bestScore u32 = 0
+			for k := usize(0); k < candCnt; k++ {
+				if addrTaken[k] || m.SymReg[candSyms[k]] != RegNone {
+					continue
+				}
+				if candScore[k] > bestScore {
+					bestScore = candScore[k]
+					bestIdx = k
+				}
+			}
+			if bestIdx == 64 || bestScore == 0 {
+				break
+			}
+			hwReg := calleeRegs[rIdx]
+			m.SymReg[candSyms[bestIdx]] = hwReg
+			usedMask |= u16(1) << u16(hwReg)
+			m.RegPromotedVars++
+		}
+		m.Funcs[fi].CalleeRegMsk = usedMask
+	}
+}
