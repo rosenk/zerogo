@@ -12,6 +12,7 @@ import (
 	"github.com/zerogo-lang/zerogo/golex"
 	"github.com/zerogo-lang/zerogo/goast"
 	"github.com/zerogo-lang/zerogo/gotype"
+	"github.com/zerogo-lang/zerogo/gomir"
 	"github.com/zerogo-lang/zerogo/gocodegen"
 )
 
@@ -19,6 +20,7 @@ var gPool gopool.Pool
 var gToks golex.TokenStream
 var gTree goast.Tree
 var gEnv gotype.TypeEnv
+var gMir gomir.Program
 var gCG gocodegen.CodeGen
 var gReadBuf [262144]byte
 var gDirBuf [32768]byte
@@ -103,10 +105,11 @@ func loadOneFile(io Stdio, fs FS, path string) bool {
 	return true
 }
 
-func loadAndCheck(io Stdio, fs FS, path string) bool {
+func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 	gPool.Reset()
 	gTree.Reset()
 	gEnv.Reset()
+	gMir.Reset()
 	gFileRootCnt = 0
 
 	if fs.IsDir(path) {
@@ -151,11 +154,18 @@ func loadAndCheck(io Stdio, fs FS, path string) bool {
 		printDiags(io)
 		return false
 	}
+	gomir.LowerPackage(&gPool, &gTree, &gEnv, &gMir, gFileRoots[:gFileRootCnt])
+	gomir.SolveAndersen(&gEnv, &gMir)
+	gomir.RunLinearAndChecks(&gPool, &gEnv, &gMir, gomir.AnalyzeOpts{NoHeap: noHeap})
+	if gPool.HasErrors() {
+		printDiags(io)
+		return false
+	}
 	return true
 }
 
-func runAudit(io Stdio, fs FS, path string) error {
-	if !loadAndCheck(io, fs, path) {
+func runAudit(io Stdio, fs FS, path string, noHeap bool) error {
+	if !loadAndCheck(io, fs, path, noHeap) {
 		return ErrIO
 	}
 	var buf [512]byte
@@ -218,9 +228,10 @@ func runAudit(io Stdio, fs FS, path string) error {
 
 	t0 := u32(0)
 	t1 := u32(0)
-	t2 := u32(0)
+	t2l := u32(0)
+	t2r := u32(0)
 	t3 := u32(0)
-	_ = io.WriteStdout(const []byte("\n4-Tier Zero-GC Memory Classification:\n"))
+	_ = io.WriteStdout(const []byte("\n5-Tier Zero-GC Memory Classification (MIR + Andersen + Inferred Linearity):\n"))
 	for i := u32(0); i < gEnv.AllocCount; i++ {
 		a := gEnv.Allocs[i]
 		ln, _ := gPool.LineCol(a.File, a.Off)
@@ -230,32 +241,43 @@ func runAudit(io Stdio, fs FS, path string) error {
 		} else if a.Tier == gotype.Tier1Region {
 			tierStr = "Tier 1 (Region)"
 			t1++
+		} else if a.Tier == gotype.Tier2Linear {
+			tierStr = "Tier 2 (Linear 0-RC)"
+			t2l++
 		} else if a.Tier == gotype.Tier2RC {
-			tierStr = "Tier 2 (RC)"
-			t2++
+			tierStr = "Tier 2 (BiBOP-RC)"
+			t2r++
 		} else {
-			tierStr = "Tier 3 (ORC)"
+			tierStr = "Tier 3 (Cycle ORC)"
 			t3++
 		}
 		var tyBuf [64]byte
 		tl := gEnv.FormatType(&gPool, a.TypeID, tyBuf[:])
-		n = formatTo(buf[:], "  %s:%d  %-16s  type=%s\n", string(gPool.FilePath(a.File)), u64(ln), tierStr, string(tyBuf[:tl]))
+		n = formatTo(buf[:], "  %s:%d  %-20s  type=%s\n", string(gPool.FilePath(a.File)), u64(ln), tierStr, string(tyBuf[:tl]))
 		_ = io.WriteStdout(buf[:n])
 	}
-	n = formatTo(buf[:], "Summary: Tier0(Stack)=%d Tier1(Region)=%d Tier2(RC)=%d Tier3(Cycle)=%d | GC=NONE\n",
-		u64(t0), u64(t1), u64(t2), u64(t3))
+	n = formatTo(buf[:], "Summary: Tier0(Stack)=%d Tier1(Region)=%d Tier2(Linear 0-RC)=%d Tier2(BiBOP-RC)=%d Tier3(Cycle)=%d | GC=NONE\n",
+		u64(t0), u64(t1), u64(t2l), u64(t2r), u64(t3))
+	_ = io.WriteStdout(buf[:n])
+	n = formatTo(buf[:], "MIR & Andersen: funcs=%d blocks=%d insts=%d iters=%d | call-site devirt=%d poly=%d\n",
+		u64(gMir.FuncCount), u64(gMir.BlockCount-1), u64(gMir.InstCount), u64(gMir.AndersenIters),
+		u64(gMir.DevirtCallSites), u64(gMir.PolyCallSites))
 	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
 		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))
 	_ = io.WriteStdout(buf[:n])
-	n = formatTo(buf[:], "Strict Bug Audit: unclosed-resources(ZGO-E001)=%d static-OOB(ZGO-E002)=%d data-races(ZGO-E003)=%d\n",
-		u64(gEnv.LeakCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount))
+	noHeapStatus := "PASS (0 heap)"
+	if t2l+t2r+t3 > 0 {
+		noHeapStatus = "USES BiBOP SLAB"
+	}
+	n = formatTo(buf[:], "Strict Bug Audit: leaks(ZGO-E001)=%d double-close(ZGO-E005)=%d OOB(ZGO-E002)=%d races(ZGO-E003)=%d | --no-heap: %s\n",
+		u64(gEnv.LeakCount), u64(gMir.DoubleCloseCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount), noHeapStatus)
 	_ = io.WriteStdout(buf[:n])
 	return nil
 }
 
-func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, emitDbg bool, verbose bool) error {
-	if !loadAndCheck(io, fs, srcPath) {
+func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, emitDbg bool, verbose bool, noHeap bool) error {
+	if !loadAndCheck(io, fs, srcPath, noHeap) {
 		return ErrIO
 	}
 	gCG.EmitDebug = emitDbg
@@ -265,7 +287,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 			gCG.CompDirLen = wn
 		}
 	}
-	if !gocodegen.CompilePackage(&gPool, &gTree, &gEnv, &gCG, gFileRoots[:gFileRootCnt]) {
+	if !gocodegen.CompilePackageWithMIR(&gPool, &gTree, &gEnv, &gMir, &gCG, gFileRoots[:gFileRootCnt]) {
 		_ = io.WriteStderr(const []byte("zerogo: package main has no func main()\n"))
 		return ErrIO
 	}
@@ -279,8 +301,8 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 	_ = osCap.Chmod(outPath, 0o755)
 	if verbose {
 		var buf [256]byte
-		n := formatTo(buf[:], "zerogo: built %s (%d bytes, %d file(s), devirt=%d, scoped-regions=%d, bce-elided=%d/%d)\n",
-			outPath, u64(gCG.ElfLen), u64(gFileRootCnt), u64(gCG.DevirtCallCount), u64(gCG.ScopedRegionFuncs),
+		n := formatTo(buf[:], "zerogo: built %s (%d bytes, %d file(s), devirt=%d, scoped-regions=%d, bibop-allocs=%d, bce-elided=%d/%d)\n",
+			outPath, u64(gCG.ElfLen), u64(gFileRootCnt), u64(gCG.DevirtCallCount), u64(gCG.ScopedRegionFuncs), u64(gCG.BibopAllocCount),
 			u64(gCG.ElidedBoundsChecks), u64(gCG.ElidedBoundsChecks+gCG.EmittedBoundsChecks))
 		_ = io.WriteStdout(buf[:n])
 	}
@@ -290,24 +312,35 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.2.0 — zero-GC native Go compiler (powered by FinCore)\nUsage:\n  zerogo build [-g] [-v] [-o <out>] <file.go|pkg-dir>\n  zerogo audit <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.3.0 — zero-GC native Go compiler (MIR + Andersen + Inferred Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.2.0 (zero-GC, zero-toolchain native Go compiler, built with FinCore v0.52.2)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.3.0 (MIR + Andersen + Inferred Linear + BiBOP 16KiB Slab, built with FinCore v0.52.2)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "audit") {
-		if argc < 3 {
+		noHeap := false
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := env.Arg(i)
+			if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+				noHeap = true
+			} else {
+				srcPath = a
+			}
+		}
+		if len(srcPath) == 0 {
 			_ = io.WriteStderr(const []byte("zerogo audit: missing <file.go|pkg-dir>\n"))
 			return ErrIO
 		}
-		return runAudit(io, fs, env.Arg(2))
+		return runAudit(io, fs, srcPath, noHeap)
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "build") {
 		emitDbg := false
 		verbose := false
+		noHeap := false
 		outPath := "a.out"
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
@@ -316,6 +349,8 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 				emitDbg = true
 			} else if gopool.BytesEqStr(const []byte(a), "-v") {
 				verbose = true
+			} else if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+				noHeap = true
 			} else if gopool.BytesEqStr(const []byte(a), "-o") && i+1 < argc {
 				i++
 				outPath = env.Arg(i)
@@ -327,7 +362,7 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			_ = io.WriteStderr(const []byte("zerogo build: missing <file.go|pkg-dir>\n"))
 			return ErrIO
 		}
-		return runBuild(io, fs, env, sys, srcPath, outPath, emitDbg, verbose)
+		return runBuild(io, fs, env, sys, srcPath, outPath, emitDbg, verbose, noHeap)
 	}
 	_ = io.WriteStderr(const []byte("zerogo: unknown command (use build, audit, version)\n"))
 	return ErrIO

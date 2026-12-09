@@ -12,6 +12,7 @@ test:
 	$(FINC) test -v ./golex
 	$(FINC) test -v ./goast
 	$(FINC) test -v ./gotype
+	$(FINC) test -v ./gomir
 	$(FINC) test -v ./gocodegen
 
 demo: build

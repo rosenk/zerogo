@@ -1,0 +1,375 @@
+// Whole-Program Inclusion-Based Andersen Points-To Solver over MIR.
+// Simultaneously computes:
+//   1. Transitive points-to sets `ValPts[v]` and heap-field sets `FieldPts[a]`
+//   2. Per-call-site interface devirtualization (`NodeDevirtSym[astNode]`)
+//   3. 5-Tier Zero-GC memory classification (Tier0 Stack / Tier1 Region /
+//      Tier2 Linear (0-RC) / Tier2 BiBOP-RC / Tier3 Cycle)
+//   4. Synced refined tiers back into `gotype.TypeEnv` for codegen & audit.
+package gomir pure
+
+import (
+	"github.com/zerogo-lang/zerogo/gotype"
+)
+
+func SolveAndersen(env *gotype.TypeEnv, m *Program) {
+	// 1. Seed points-to sets from OpAlloc, OpMapNew, OpAddrSym
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if (ins.Op == OpAlloc || ins.Op == OpMapNew) && ins.Dst != 0 && ins.A != 0 {
+				_ = m.ValPts[ins.Dst].Set(ins.A)
+			} else if ins.Op == OpAddrSym && ins.Dst != 0 && ins.B != 0 {
+				_ = m.ValPts[ins.Dst].Set(ins.B)
+			}
+		}
+	}
+
+	// 2. Fixed-point iteration over all MIR inclusion constraints (bounded at 64 passes)
+	var iters u32 = 0
+	for pass := u32(0); pass < 64; pass++ {
+		changed := false
+		iters++
+
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == OpCopy || ins.Op == OpFieldAddr || ins.Op == OpIndexAddr || ins.Op == OpIfaceBox {
+					if ins.Dst != 0 && ins.A != 0 {
+						if m.ValPts[ins.Dst].UnionFrom(&m.ValPts[ins.A]) {
+							changed = true
+						}
+					}
+				} else if ins.Op == OpSymStore {
+					if ins.A != 0 && ins.B != 0 {
+						sv := m.SymToVal[ins.A]
+						if sv != 0 && m.ValPts[sv].UnionFrom(&m.ValPts[ins.B]) {
+							changed = true
+						}
+						if (env.Syms[ins.A].Flags & 1) != 0 {
+							if m.GlobPts.UnionFrom(&m.ValPts[ins.B]) {
+								changed = true
+							}
+						}
+					}
+				} else if ins.Op == OpSymLoad {
+					if ins.Dst != 0 && ins.B != 0 {
+						if m.ValPts[ins.Dst].UnionFrom(&m.ValPts[ins.B]) {
+							changed = true
+						}
+					}
+				} else if ins.Op == OpStore {
+					// *ptr = val => for each a in Pts(ptr): Pts(val) subset FieldPts[a]
+					if ins.A != 0 && ins.B != 0 && !m.ValPts[ins.B].IsEmpty() {
+						for a := u32(1); a < m.AllocCount; a++ {
+							if m.ValPts[ins.A].Has(a) {
+								if m.FieldPts[a].UnionFrom(&m.ValPts[ins.B]) {
+									changed = true
+								}
+							}
+						}
+					}
+				} else if ins.Op == OpMapSet {
+					// map[k] = val => for each a in Pts(map): Pts(val) subset FieldPts[a]
+					if ins.A != 0 && ins.C != 0 && !m.ValPts[ins.C].IsEmpty() {
+						for a := u32(1); a < m.AllocCount; a++ {
+							if m.ValPts[ins.A].Has(a) {
+								if m.FieldPts[a].UnionFrom(&m.ValPts[ins.C]) {
+									changed = true
+								}
+							}
+						}
+					}
+				} else if ins.Op == OpLoad || ins.Op == OpMapGet {
+					// dst = *ptr => for each a in Pts(ptr): FieldPts[a] subset Pts(dst)
+					if ins.Dst != 0 && ins.A != 0 {
+						for a := u32(1); a < m.AllocCount; a++ {
+							if m.ValPts[ins.A].Has(a) {
+								if m.ValPts[ins.Dst].UnionFrom(&m.FieldPts[a]) {
+									changed = true
+								}
+							}
+						}
+					}
+				} else if ins.Op == OpCall {
+					if ins.A != 0 && usize(ins.A) < gotype.MaxSyms {
+						fid1 := m.SymToFunc[ins.A]
+						if fid1 != 0 {
+							callee := m.Funcs[fid1-1]
+							for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
+								av := m.Args[ins.B+k]
+								pv := m.ParamVals[callee.ParamStart+k]
+								if av != 0 && pv != 0 && m.ValPts[pv].UnionFrom(&m.ValPts[av]) {
+									changed = true
+								}
+							}
+							if ins.Dst != 0 && callee.RetVal != 0 {
+								if m.ValPts[ins.Dst].UnionFrom(&m.ValPts[callee.RetVal]) {
+									changed = true
+								}
+							}
+						}
+					}
+				} else if ins.Op == OpIfaceCall {
+					// Dynamic call-graph discovery via points-to of receiver!
+					if ins.A != 0 {
+						for a := u32(1); a < m.AllocCount; a++ {
+							if !m.ValPts[ins.A].Has(a) {
+								continue
+							}
+							msym := resolveAllocMethod(env, m.Allocs[a].TypeID, ins.B)
+							if msym == 0 {
+								continue
+							}
+							fid1 := m.SymToFunc[msym]
+							if fid1 == 0 {
+								continue
+							}
+							callee := m.Funcs[fid1-1]
+							if callee.ParamCount >= 1 {
+								pv0 := m.ParamVals[callee.ParamStart]
+								if pv0 != 0 && m.ValPts[pv0].Set(a) {
+									changed = true
+								}
+							}
+							for k := u32(0); k < u32(ins.Aux) && k+1 < callee.ParamCount; k++ {
+								av := m.Args[ins.C+k]
+								pv := m.ParamVals[callee.ParamStart+1+k]
+								if av != 0 && pv != 0 && m.ValPts[pv].UnionFrom(&m.ValPts[av]) {
+									changed = true
+								}
+							}
+							if ins.Dst != 0 && callee.RetVal != 0 {
+								if m.ValPts[ins.Dst].UnionFrom(&m.ValPts[callee.RetVal]) {
+									changed = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if !changed {
+			break
+		}
+	}
+	m.AndersenIters = iters
+
+	// 3. Per-Call-Site Interface Devirtualization using converged `ValPts[recv]`!
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op != OpIfaceCall {
+				continue
+			}
+			var singleSym u32 = 0
+			var targetCnt u32 = 0
+			for a := u32(1); a < m.AllocCount; a++ {
+				if !m.ValPts[ins.A].Has(a) {
+					continue
+				}
+				msym := resolveAllocMethod(env, m.Allocs[a].TypeID, ins.B)
+				if msym == 0 {
+					continue
+				}
+				if singleSym == 0 {
+					singleSym = msym
+					targetCnt = 1
+				} else if singleSym != msym {
+					targetCnt++
+				}
+			}
+			if targetCnt == 1 && usize(ins.AstNode) < len(m.NodeDevirtSym) {
+				m.NodeDevirtSym[ins.AstNode] = singleSym
+				m.DevirtCallSites++
+			} else if targetCnt >= 2 {
+				m.PolyCallSites++
+			}
+		}
+	}
+
+	// 4. Transitive Escape Analysis + Alias/Uniqueness Counting -> 5-Tier Classification!
+	classifyAllocations(env, m)
+}
+
+func resolveAllocMethod(env const *gotype.TypeEnv, allocTy u32, methName u32) u32 {
+	return env.LookupMethod(allocTy, methName)
+}
+
+func propagateReachable(m *Program, seed *PtsSet) {
+	for pass := u32(0); pass < 32; pass++ {
+		changed := false
+		for a := u32(1); a < m.AllocCount; a++ {
+			if seed.Has(a) && !m.FieldPts[a].IsEmpty() {
+				if seed.UnionFrom(&m.FieldPts[a]) {
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+func classifyAllocations(env *gotype.TypeEnv, m *Program) {
+	// 4a. Transitive global reachability
+	globReach := m.GlobPts
+	propagateReachable(m, &globReach)
+	for a := u32(1); a < m.AllocCount; a++ {
+		if globReach.Has(a) {
+			m.Allocs[a].Flags |= AFEscapesGlob | AFNonLIFO
+		}
+	}
+
+	// 4b. Return escape & parameter out-escape per function
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		retReach := m.ValPts[fn.RetVal]
+		propagateReachable(m, &retReach)
+		for a := u32(1); a < m.AllocCount; a++ {
+			if m.Allocs[a].FuncID == fi && retReach.Has(a) {
+				m.Allocs[a].Flags |= AFEscapesRet
+			}
+		}
+		// Any local alloc stored into a caller-passed parameter's object escapes non-LIFO!
+		var paramFieldReach PtsSet
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			for pa := u32(1); pa < m.AllocCount; pa++ {
+				if m.ValPts[pv].Has(pa) {
+					_ = paramFieldReach.UnionFrom(&m.FieldPts[pa])
+				}
+			}
+		}
+		propagateReachable(m, &paramFieldReach)
+		for a := u32(1); a < m.AllocCount; a++ {
+			if m.Allocs[a].FuncID == fi && paramFieldReach.Has(a) {
+				m.Allocs[a].Flags |= AFEscapesParam | AFNonLIFO
+			}
+		}
+	}
+
+	// 4c. Stored into a map or escaping container / goroutine capture
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		isGoBlk := (blk.Flags & 2) != 0
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == OpMapSet && ins.C != 0 {
+				var mapStored PtsSet
+				_ = mapStored.UnionFrom(&m.ValPts[ins.C])
+				propagateReachable(m, &mapStored)
+				for a := u32(1); a < m.AllocCount; a++ {
+					if mapStored.Has(a) {
+						m.Allocs[a].Flags |= AFEscapesMap | AFNonLIFO
+					}
+				}
+			}
+			if isGoBlk {
+				if ins.Op == OpSymLoad || ins.Op == OpSymStore || ins.Op == OpLoad || ins.Op == OpStore {
+					var v u32 = ins.A
+					if ins.Op == OpSymLoad { v = ins.Dst } else if ins.Op == OpSymStore { v = ins.B }
+					if v != 0 {
+						for a := u32(1); a < m.AllocCount; a++ {
+							if m.ValPts[v].Has(a) {
+								m.Allocs[a].Flags |= AFEscapesGo | AFNonLIFO
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 4d. Alias / Uniqueness counting (Inferred Linearity!):
+	// Count distinct variable symbols (SymToVal) and distinct container FieldPts
+	// that can point to each alloc site `a`.
+	var aliasCnt [MaxAllocs]u32
+	var ownerSym [MaxAllocs]u32
+	for s := u32(1); s < env.SymCount; s++ {
+		if env.Syms[s].Kind != gotype.SymVar && env.Syms[s].Kind != gotype.SymParam {
+			continue
+		}
+		sv := m.SymToVal[s]
+		if sv == 0 {
+			continue
+		}
+		for a := u32(1); a < m.AllocCount; a++ {
+			if m.ValPts[sv].Has(a) {
+				aliasCnt[a]++
+				if ownerSym[a] == 0 {
+					ownerSym[a] = s
+				}
+			}
+		}
+	}
+	for c := u32(1); c < m.AllocCount; c++ {
+		if m.FieldPts[c].IsEmpty() {
+			continue
+		}
+		for a := u32(1); a < m.AllocCount; a++ {
+			if m.FieldPts[c].Has(a) {
+				aliasCnt[a]++
+			}
+		}
+	}
+
+	// 4e. Assign final 5-Tier Memory Classification (Variant B) and sync back to TypeEnv!
+	for a := u32(1); a < m.AllocCount; a++ {
+		fl := m.Allocs[a].Flags
+		ac := aliasCnt[a]
+		if ac > 255 { ac = 255 }
+		m.Allocs[a].AliasCount = u8(ac)
+		m.Allocs[a].DropSym = ownerSym[a]
+
+		// Unique/Linear iff at most 1 owner and not shared across goroutines
+		isUnique := ac <= 1 && (fl&AFEscapesGo) == 0 && (fl&AFEscapesGlob) == 0
+		if isUnique {
+			m.Allocs[a].Flags |= AFUniqueLinear
+		}
+
+		// Check if alloc lives in a non-LIFO way (global, map, caller param mutation, goroutine)
+		isNonLIFO := (fl & AFNonLIFO) != 0
+		escapesRet := (fl & AFEscapesRet) != 0
+		isCyclic := (fl & AFCyclic) != 0
+
+		var tier u8 = gotype.Tier0Stack
+		if isNonLIFO {
+			m.Allocs[a].Flags |= AFNeedsHeap
+			if isCyclic {
+				tier = gotype.Tier3Cycle
+				m.Tier3CycleCount++
+			} else if isUnique {
+				// Inferred Linear (Unique owner) non-LIFO -> BiBOP deterministic free, ZERO RC!
+				tier = gotype.Tier2Linear
+				m.Tier2LinearCount++
+			} else {
+				// Shared non-LIFO acyclic -> BiBOP 16 KiB slab + O(1) interior-pointer RC!
+				tier = gotype.Tier2RC
+				m.Tier2RCCount++
+			}
+		} else if escapesRet || m.Allocs[a].IsMapOrSlice {
+			tier = gotype.Tier1Region
+			m.Tier1Count++
+		} else {
+			tier = gotype.Tier0Stack
+			m.Tier0Count++
+		}
+		m.Allocs[a].Tier = tier
+
+		// Sync refined tier back into TypeEnv for codegen & audit
+		astN := m.Allocs[a].AstNode
+		if astN != 0 && usize(astN) < len(env.NodeAllocTier) {
+			env.NodeAllocTier[astN] = tier
+		}
+		for ei := u32(0); ei < env.AllocCount; ei++ {
+			if env.Allocs[ei].NodeID == astN {
+				env.Allocs[ei].Tier = tier
+			}
+		}
+	}
+}

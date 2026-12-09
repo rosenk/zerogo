@@ -87,8 +87,9 @@ const (
 	// ZeroGo Memory Engine Allocation Tiers
 	Tier0Stack  u8 = 0 // Proven non-escaping -> stack frame / caller slot (0 heap, 0 RC)
 	Tier1Region u8 = 1 // Escapes callee into enclosing scope -> O(1) lexical bump region
-	Tier2RC     u8 = 2 // Cross-scope acyclic -> Perceus/Lobster ownership RC
-	Tier3Cycle  u8 = 3 // Cross-scope cyclic type -> deterministic local ORC
+	Tier2RC     u8 = 2 // Shared (aliased) non-LIFO acyclic -> BiBOP 16 KiB slab + O(1) interior-pointer RC
+	Tier3Cycle  u8 = 3 // Shared non-LIFO cyclic type -> deterministic local ORC / escaping-cycle warning
+	Tier2Linear u8 = 4 // Inferred Linear (unique owner) non-LIFO -> BiBOP deterministic last-use free (ZERO RC!)
 
 	// Inferred Capability Bitmask (for `zerogo audit`)
 	CapPure    u32 = 0

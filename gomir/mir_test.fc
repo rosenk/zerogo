@@ -1,0 +1,162 @@
+package gomir_test with Globals
+
+import (
+	"std/testing"
+	"github.com/zerogo-lang/zerogo/gopool"
+	"github.com/zerogo-lang/zerogo/golex"
+	"github.com/zerogo-lang/zerogo/goast"
+	"github.com/zerogo-lang/zerogo/gotype"
+	"github.com/zerogo-lang/zerogo/gomir"
+)
+
+var tp gopool.Pool
+var ts golex.TokenStream
+var tr goast.Tree
+var te gotype.TypeEnv
+var tm gomir.Program
+
+func analyzeSrc(src string, opts gomir.AnalyzeOpts) {
+	tp.Reset()
+	tr.Reset()
+	te.Reset()
+	tm.Reset()
+	fid, _ := tp.AddFile(const []byte("test.go"), const []byte(src))
+	golex.Lex(&tp, fid, &ts)
+	root := goast.ParseFile(&tp, &ts, &tr, fid)
+	files := [1]u32{root}
+	gotype.CheckPackage(&tp, &tr, &te, files[:])
+	gomir.LowerPackage(&tp, &tr, &te, &tm, files[:])
+	gomir.SolveAndersen(&te, &tm)
+	gomir.RunLinearAndChecks(&tp, &te, &tm, opts)
+}
+
+func TestAndersenPerCallSiteDevirtAnd5Tiers(t *testing.T) {
+	src := `package main
+type Shape interface { Area() int }
+type Rect struct { W int }
+func (r *Rect) Area() int { return r.W }
+type Circle struct { R int }
+func (c *Circle) Area() int { return c.R }
+
+type Node struct { Val int; Next *Node }
+var gShared *Rect
+var gCycle *Node
+
+func makeRect() *Rect {
+	return &Rect{W: 9}
+}
+
+func main() {
+	// Tier 0 (Stack): never escapes
+	local := &Rect{W: 2}
+	_ = local.Area()
+
+	// Per-call-site devirtualization: Shape is polymorphic globally (Rect & Circle),
+	// yet s1 ONLY ever points to *Rect -> devirtualized at s1.Area()!
+	var s1 Shape = &Rect{W: 3}
+	_ = s1.Area()
+
+	// Polymorphic call site: s2 can point to *Rect or *Circle
+	var s2 Shape = &Rect{W: 4}
+	if local.W > 1 {
+		s2 = &Circle{R: 5}
+	}
+	_ = s2.Area()
+
+	// Tier 1 (Region): returned from helper, LIFO
+	r1 := makeRect()
+	_ = r1.Area()
+
+	// Tier 2 Linear (Unique owner, 0 RC): stored in map, single owner!
+	cache := make(map[int]*Rect)
+	cache[1] = &Rect{W: 7}
+
+	// Tier 2 BiBOP-RC (Shared/aliased non-LIFO): aliased into both local and global!
+	sh := &Rect{W: 8}
+	gShared = sh
+
+	// Tier 3 Cycle (Escaping cyclic type): Node -> *Node escaping to global!
+	cy := &Node{Val: 1}
+	cy.Next = cy
+	gCycle = cy
+}
+`
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(!tp.HasErrors(), "valid Go program has 0 errors")
+	t.Assert(tm.AndersenIters >= 1, "Andersen fixed-point ran")
+	t.Assert(tm.DevirtCallSites >= 1, "Andersen devirtualized monomorphic call site s1.Area() even on polymorphic Shape")
+	t.Assert(tm.PolyCallSites >= 1, "Andersen kept polymorphic call site s2.Area() polymorphic")
+	t.Assert(tm.Tier0Count >= 1, "classified non-escaping alloc as Tier 0 Stack")
+	t.Assert(tm.Tier1Count >= 1, "classified LIFO escaping alloc as Tier 1 Region")
+	t.Assert(tm.Tier2LinearCount >= 1, "classified unique non-LIFO alloc as Tier 2 Linear (0 RC!)")
+	t.Assert(tm.Tier2RCCount >= 1, "classified shared non-LIFO acyclic alloc as Tier 2 BiBOP-RC")
+	t.Assert(tm.Tier3CycleCount >= 1, "classified escaping cyclic alloc as Tier 3 Cycle")
+
+	// Verify --no-heap mode rejects the non-LIFO allocations with [ZGO-E004]
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: true})
+	t.Assert(tm.NoHeapViolations >= 3, "--no-heap catches Tier2Linear, Tier2RC, and Tier3Cycle allocations")
+	t.Assert(tp.HasErrors(), "--no-heap emits compile error")
+}
+
+func TestPathSensitiveLeaksDoubleCloseAndAliasRace(t *testing.T) {
+	// 1. Path-sensitive leak: closed in `if` branch, leaked in `else` branch!
+	//    (Syntactic checker misses this; MIR CFG linear tracker catches it!)
+	leakSrc := `package main
+type Conn struct { fd int }
+func (c *Conn) Close() {}
+func badBranch(ok bool) {
+	c := &Conn{fd: 1}
+	if ok {
+		c.Close()
+	}
+}
+func main() { badBranch(false) }
+`
+	analyzeSrc(leakSrc, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(tm.PathLeakCount >= 1, "MIR CFG catches path-sensitive leak on else path (ZGO-E001)")
+
+	// 2. Closed on BOTH branches -> 0 leaks!
+	goodSrc := `package main
+type Conn struct { fd int }
+func (c *Conn) Close() {}
+func goodBranch(ok bool) {
+	c := &Conn{fd: 1}
+	if ok {
+		c.Close()
+	} else {
+		c.Close()
+	}
+}
+func main() { goodBranch(true) }
+`
+	analyzeSrc(goodSrc, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(!tp.HasErrors(), "closing linear resource on both CFG branches passes cleanly")
+	t.Assert(tm.PathLeakCount == 0 && tm.DoubleCloseCount == 0, "0 leaks and 0 double-close")
+
+	// 3. Double-close bug (ZGO-E005)
+	dblSrc := `package main
+type Conn struct { fd int }
+func (c *Conn) Close() {}
+func main() {
+	c := &Conn{fd: 1}
+	c.Close()
+	c.Close()
+}
+`
+	analyzeSrc(dblSrc, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(tm.DoubleCloseCount >= 1, "MIR linear tracker catches double-close (ZGO-E005)")
+
+	// 4. Indirect alias data race in goroutine (`p := &x; go func() { *p = 1 }()`)
+	raceSrc := `package main
+func main() {
+	x := 0
+	p := &x
+	go func() {
+		*p = 1
+	}()
+	_ = x
+}
+`
+	analyzeSrc(raceSrc, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(tm.AliasRaceCount >= 1, "Andersen + MIR catches indirect aliased pointer race *p = 1 in goroutine (ZGO-E003)")
+}

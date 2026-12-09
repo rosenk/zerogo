@@ -8,6 +8,7 @@ import (
 	"github.com/zerogo-lang/zerogo/golex"
 	"github.com/zerogo-lang/zerogo/goast"
 	"github.com/zerogo-lang/zerogo/gotype"
+	"github.com/zerogo-lang/zerogo/gomir"
 )
 
 const (
@@ -69,11 +70,11 @@ const (
 	RtExitZero    u32 = 0x1000A
 
 	// BSS layout:
-	// [0..8)   = regionCur (current bump pointer)
-	// [8..16)  = regionEnd (end of mapped region)
-	// [16..24) = totalRegionAllocs (for telemetry)
-	// [64..)   = user global variables
-	BssUserStart u32 = 64
+	// [0..8)    = regionCur (current bump pointer)
+	// [8..16)   = regionEnd (end of mapped region)
+	// [16..80)  = bibopHeads[8] (16 KiB BiBOP size-class slab heads)
+	// [128..)   = user global variables
+	BssUserStart u32 = 128
 )
 
 type Fixup struct {
@@ -149,15 +150,18 @@ type CodeGen struct {
 	ElidedBoundsChecks  u32
 	DevirtCallCount     u32
 	ScopedRegionFuncs   u32
+	BibopAllocCount     u32
 }
 
 // GenCtx is a lightweight stack-scoped compilation context holding pointers to
 // the frontend arenas and the CodeGen output buffers (zero dangling globals!).
 type GenCtx struct {
-	P   const *gopool.Pool
-	Tr  const *goast.Tree
-	Env const *gotype.TypeEnv
-	G   *CodeGen
+	P      const *gopool.Pool
+	Tr     const *goast.Tree
+	Env    const *gotype.TypeEnv
+	Mir    const *gomir.Program
+	HasMir bool
+	G      *CodeGen
 }
 
 func (g *CodeGen) Reset() {
@@ -174,6 +178,7 @@ func (g *CodeGen) Reset() {
 	g.ElidedBoundsChecks = 0
 	g.DevirtCallCount = 0
 	g.ScopedRegionFuncs = 0
+	g.BibopAllocCount = 0
 	for i := usize(0); i < 24; i++ {
 		g.RtOff[i] = 0
 	}
@@ -701,7 +706,15 @@ func CompileFile(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.T
 }
 
 func CompilePackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, cg *CodeGen, fileNodes const []u32) bool {
-	cx := GenCtx{P: p, Tr: tr, Env: env, G: cg}
+	return compilePackageImpl(p, tr, env, nil, false, cg, fileNodes)
+}
+
+func CompilePackageWithMIR(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, cg *CodeGen, fileNodes const []u32) bool {
+	return compilePackageImpl(p, tr, env, mir, true, cg, fileNodes)
+}
+
+func compilePackageImpl(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, hasMir bool, cg *CodeGen, fileNodes const []u32) bool {
+	cx := GenCtx{P: p, Tr: tr, Env: env, Mir: mir, HasMir: hasMir, G: cg}
 	cx.G.Reset()
 
 	// Find main.main and assign BSS offsets to global variables across all files
@@ -747,6 +760,21 @@ func CompilePackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotyp
 	}
 	if usesMaps {
 		cx.G.emitMapRuntime()
+	}
+	usesBibop := false
+	if hasMir && (mir.Tier2LinearCount > 0 || mir.Tier2RCCount > 0 || mir.Tier3CycleCount > 0) {
+		usesBibop = true
+	} else {
+		for ai := u32(0); ai < env.AllocCount; ai++ {
+			t := env.Allocs[ai].Tier
+			if t == gotype.Tier2Linear || t == gotype.Tier2RC || t == gotype.Tier3Cycle {
+				usesBibop = true
+				break
+			}
+		}
+	}
+	if usesBibop {
+		cx.G.emitBibopRuntime()
 	}
 
 	// Emit all functions and methods across all package files
@@ -1766,7 +1794,22 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			tier := cx.Env.NodeAllocTier[en]
 			subTy := cx.Env.DefaultType(cx.Env.NodeType[n.A])
 			sz := cx.Env.SizeOf(subTy)
-			if tier == gotype.Tier1Region {
+			if tier == gotype.Tier2Linear || tier == gotype.Tier2RC || tier == gotype.Tier3Cycle {
+				// Non-LIFO allocation -> 16 KiB BiBOP Slab!
+				// Tier2Linear gets initRC=0 (ZERO RC counter ops!); Tier2RC/Cycle gets initRC=1!
+				var initRC u64 = 1
+				if tier == gotype.Tier2Linear {
+					initRC = 0
+				}
+				cx.G.BibopAllocCount++
+				cx.G.movRI64(RDI, u64(sz))
+				cx.G.movRI64(RSI, initRC)
+				cx.G.callTarget(RtBibopAlloc)
+				cx.G.pushR(RAX)
+				cx.G.movRR(RDI, RAX)
+				cx.emitInitAggregate(RDI, subTy, n.A)
+				cx.G.popR(RAX)
+			} else if tier == gotype.Tier1Region {
 				// Escaping `&x` or `&Point{...}`: allocate in O(1) Tier-1 Region!
 				cx.G.movRI64(RDI, u64(sz))
 				cx.G.callTarget(RtRegionAlloc)
@@ -2168,10 +2211,18 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			pTy := cx.Env.NodeType[en]
 			elemTy := cx.Env.Types[cx.Env.Under(pTy)].A
 			sz := cx.Env.SizeOf(elemTy)
-			if cx.Env.NodeAllocTier[en] == gotype.Tier0Stack {
+			nt := cx.Env.NodeAllocTier[en]
+			if nt == gotype.Tier0Stack {
 				off := cx.G.allocLocal(sz)
 				cx.G.zeroFrameSlot(off, sz)
 				cx.G.lea(RAX, RBP, off)
+			} else if nt == gotype.Tier2Linear || nt == gotype.Tier2RC || nt == gotype.Tier3Cycle {
+				var initRC u64 = 1
+				if nt == gotype.Tier2Linear { initRC = 0 }
+				cx.G.BibopAllocCount++
+				cx.G.movRI64(RDI, u64(sz))
+				cx.G.movRI64(RSI, initRC)
+				cx.G.callTarget(RtBibopAlloc)
 			} else {
 				cx.G.movRI64(RDI, u64(sz))
 				cx.G.callTarget(RtRegionAlloc)
@@ -2332,7 +2383,16 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 				cx.G.store64(RSP, poff, RAX)
 			}
 		}
-		if nImpl == 1 {
+		// Check Andersen per-call-site devirtualization FIRST (devirtualizes monomorphic
+		// call sites even on globally polymorphic interfaces like Shape!)
+		var andersenDevirt u32 = 0
+		if cx.HasMir && usize(en) < len(cx.Mir.NodeDevirtSym) {
+			andersenDevirt = cx.Mir.NodeDevirtSym[en]
+		}
+		if andersenDevirt != 0 {
+			cx.G.DevirtCallCount++
+			cx.G.callTarget(andersenDevirt)
+		} else if nImpl == 1 {
 			// MONOMORPHIC DEVIRTUALIZATION: direct static call, ZERO indirect branch!
 			msym := cx.Env.LookupMethod(impls[0], methName)
 			if msym != 0 {

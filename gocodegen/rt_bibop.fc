@@ -1,0 +1,261 @@
+// BiBOP (Big Bag of Pages) 16 KiB Slab + O(1) Interior-Pointer Zero-GC Runtime.
+// Emitted directly as x86-64 machine code ONLY when the program contains
+// non-LIFO allocations (Tier2Linear / Tier2RC / Tier3Cycle).
+//
+// Page Layout (16,384 bytes, 16 KiB aligned so `page = ptr & ~0x3FFF`):
+//   [0..8)      magic      = 0x4249424F5031364B ("BIBOP16K")
+//   [8..16)     objSize    = 16 << classIdx (16, 32, 64, 128, 256, 512, 1024, 2048)
+//   [16..24)    shift      = 4 + classIdx   (4..11)
+//   [24..32)    freeHead   = intrusive O(1) free-list head inside this page
+//   [32..40)    liveCount  = number of live slots
+//   [40..48)    nextPage   = next slab in this size class
+//   [64..1024)  rc[960]    = u8 refcount per slot (15360/16 = 960 max slots!)
+//   [1024..16384) data     = fixed-size object slots (ZERO per-object header!)
+//
+// BSS Layout:
+//   [0..8)   regionCur
+//   [8..16)  regionEnd
+//   [16..80) bibopHeads[8] (active page pointer per size class 0..7)
+package gocodegen pure
+
+const (
+	RtBibopAlloc u32 = 0x10011
+	RtBibopFree  u32 = 0x10012
+	RtBibopRCInc u32 = 0x10013
+	RtBibopRCDec u32 = 0x10014
+
+	BibopMagic     u64 = 0x4249424F5031364B // "BIBOP16K"
+	BibopPageSize  u64 = 16384
+	BibopHdrSize   u64 = 1024
+	BibopDataBytes u64 = 15360
+	BibopHeadsBss  u32 = 16
+)
+
+func (g *CodeGen) emitBibopRuntime() {
+	// 1. _zg_bibop_alloc(rdi=sizeBytes, rsi=initRC) -> rax=zeroed slot ptr
+	g.RtOff[RtBibopAlloc-RtStart] = u32(g.CodeLen)
+	baOff := u32(g.CodeLen)
+	g.pushR(RBP); g.movRR(RBP, RSP)
+	g.subRI(RSP, 64)
+	g.store64(RBP, -8, RDI)  // sizeBytes
+	g.store64(RBP, -16, RSI) // initRC
+
+	// Compute classIdx c in 0..7 such that (16 << c) >= sizeBytes
+	g.movRI64(RCX, 0)  // c = 0
+	g.movRI64(R8, 16)  // objSize = 16
+	clsLoop := g.newLabel()
+	clsDone := g.newLabel()
+	g.bindLabel(clsLoop)
+	g.cmpRR(R8, RDI)
+	g.jccLabel(CCAe, clsDone)
+	g.cmpRI(RCX, 7)
+	g.jccLabel(CCAe, clsDone)
+	g.addRR(R8, R8)
+	g.addRI(RCX, 1)
+	g.jmpLabel(clsLoop)
+	g.bindLabel(clsDone)
+	g.store64(RBP, -24, RCX) // classIdx
+	g.store64(RBP, -32, R8)  // objSize
+
+	// page = bibopHeads[classIdx]
+	g.movBssAddr(R9, BibopHeadsBss)
+	g.movRR(R10, RCX)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE2); g.emit1(3) // shl r10, 3
+	g.addRR(R9, R10)
+	g.store64(RBP, -40, R9)  // &bibopHeads[classIdx]
+	g.load64(R11, R9, 0)     // page
+	hasSlot := g.newLabel()
+	g.testRR(R11, R11)
+	needPage := g.newLabel()
+	g.jccLabel(CCEq, needPage)
+	g.load64(RAX, R11, 24)   // page.freeHead
+	g.testRR(RAX, RAX)
+	g.jccLabel(CCNe, hasSlot)
+
+	// Allocate new 16 KiB-aligned page via SYS_mmap(0, 32768, RW, PRIV|ANON, -1, 0)
+	g.bindLabel(needPage)
+	g.movRI64(RAX, 9)
+	g.movRI64(RDI, 0)
+	g.movRI64(RSI, 32768)
+	g.movRI64(RDX, 3)
+	g.movRI64(R10, 0x22)
+	g.movRI64(R8, 0xFFFFFFFFFFFFFFFF)
+	g.movRI64(R9, 0)
+	g.syscall()
+	// Align up to 16 KiB boundary: page = (rax + 0x3FFF) & ~0x3FFF
+	g.addRI(RAX, 0x3FFF)
+	g.movRI64(RCX, 0xFFFFFFFFFFFFC000)
+	g.andRR(RAX, RCX)
+	g.movRR(R11, RAX) // new page
+
+	// Initialize page header
+	g.movRI64(RCX, BibopMagic)
+	g.store64(R11, 0, RCX)   // magic
+	g.load64(R8, RBP, -32)   // objSize
+	g.store64(R11, 8, R8)    // objSize
+	g.load64(RCX, RBP, -24)  // classIdx
+	g.addRI(RCX, 4)          // shift = 4 + classIdx
+	g.store64(R11, 16, RCX)  // shift
+	g.movRI64(RCX, 0)
+	g.store64(R11, 32, RCX)  // liveCount = 0
+	g.load64(R9, RBP, -40)   // &bibopHeads[classIdx]
+	g.load64(RCX, R9, 0)     // oldHead
+	g.store64(R11, 40, RCX)  // nextPage = oldHead
+	g.store64(R9, 0, R11)    // bibopHeads[classIdx] = new page
+
+	// Thread intrusive free-list over [page+1024 .. page+16384) with stride objSize
+	g.lea(RDI, R11, i32(BibopHdrSize)) // curSlot = page + 1024
+	g.store64(R11, 24, RDI)            // freeHead = first slot
+	g.lea(RSI, R11, i32(BibopPageSize))
+	g.subRR(RSI, R8)                   // lastSlot = page + 16384 - objSize
+	flLoop := g.newLabel()
+	flDone := g.newLabel()
+	g.bindLabel(flLoop)
+	g.cmpRR(RDI, RSI)
+	g.jccLabel(CCAe, flDone)
+	g.movRR(RDX, RDI)
+	g.addRR(RDX, R8)         // nextSlot = curSlot + objSize
+	g.store64(RDI, 0, RDX)   // *curSlot = nextSlot
+	g.movRR(RDI, RDX)
+	g.jmpLabel(flLoop)
+	g.bindLabel(flDone)
+	g.movRI64(RDX, 0)
+	g.store64(RDI, 0, RDX)   // lastSlot->next = nil
+
+	// Pop free slot from page (R11 = page)
+	g.bindLabel(hasSlot)
+	g.load64(RAX, R11, 24)   // slot = page.freeHead
+	g.load64(RCX, RAX, 0)    // next = *slot
+	g.store64(R11, 24, RCX)  // page.freeHead = next
+	g.load64(RCX, R11, 32)
+	g.addRI(RCX, 1)
+	g.store64(R11, 32, RCX)  // page.liveCount++
+	g.store64(RBP, -48, RAX) // save slot ptr
+	g.store64(RBP, -56, R11) // save page ptr
+
+	// Zero-fill slot (objSize >> 3 qwords) for Go zero-value safety
+	g.load64(RCX, RBP, -32)  // objSize
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE9); g.emit1(3) // shr rcx, 3
+	g.movRR(RDI, RAX)
+	g.movRI64(RAX, 0)
+	g.emit1(0xFC); g.emit1(0xF3); g.emit1(0x48); g.emit1(0xAB) // cld; rep stosq
+
+	// Store rc[idx] = u8(initRC) where idx = (slot - page - 1024) >> shift
+	g.load64(RAX, RBP, -48)  // slot
+	g.load64(R11, RBP, -56)  // page
+	g.movRR(RDX, RAX)
+	g.subRR(RDX, R11)
+	g.subRI(RDX, i32(BibopHdrSize))
+	g.load64(RCX, R11, 16)   // shift (cl)
+	g.shrCL(RDX)             // rdx = idx
+	g.load64(R8, RBP, -16)   // initRC
+	g.addRR(RDX, R11)
+	g.store8(RDX, 64, R8)    // page.rc[idx] = initRC
+
+	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
+	g.recordFuncRec(RtBibopAlloc, baOff, u32(g.CodeLen), const []byte("runtime.bibop_alloc"), 0, 0)
+
+	// 2. _zg_bibop_free(rdi=anyPtr): O(1) interior-pointer safe free for Tier2Linear (ZERO RC!)
+	g.RtOff[RtBibopFree-RtStart] = u32(g.CodeLen)
+	bfOff := u32(g.CodeLen)
+	bfDone := g.newLabel()
+	g.testRR(RDI, RDI)
+	g.jccLabel(CCEq, bfDone)
+	g.movRR(R8, RDI)
+	g.movRI64(RCX, 0xFFFFFFFFFFFFC000)
+	g.andRR(R8, RCX)         // page = ptr & ~0x3FFF
+	g.load64(RAX, R8, 0)
+	g.movRI64(RCX, BibopMagic)
+	g.cmpRR(RAX, RCX)
+	g.jccLabel(CCNe, bfDone) // not a BiBOP page (e.g. stack/region/rodata) -> safe no-op!
+	// slot = page + 1024 + (((ptr - page - 1024) >> shift) << shift)
+	g.movRR(RDX, RDI)
+	g.subRR(RDX, R8)
+	g.subRI(RDX, i32(BibopHdrSize))
+	g.load64(RCX, R8, 16)    // shift
+	g.shrCL(RDX)
+	g.shlCL(RDX)
+	g.addRR(RDX, R8)
+	g.addRI(RDX, i32(BibopHdrSize)) // rdx = aligned slot base!
+	// Push slot onto page.freeHead
+	g.load64(RAX, R8, 24)
+	g.store64(RDX, 0, RAX)
+	g.store64(R8, 24, RDX)
+	g.load64(RAX, R8, 32)
+	g.subRI(RAX, 1)
+	g.store64(R8, 32, RAX)
+	g.bindLabel(bfDone)
+	g.ret()
+	g.recordFuncRec(RtBibopFree, bfOff, u32(g.CodeLen), const []byte("runtime.bibop_free"), 0, 0)
+
+	// 3. _zg_bibop_rc_inc(rdi=anyPtr): O(1) interior-pointer RC increment!
+	g.RtOff[RtBibopRCInc-RtStart] = u32(g.CodeLen)
+	biOff := u32(g.CodeLen)
+	biDone := g.newLabel()
+	g.testRR(RDI, RDI)
+	g.jccLabel(CCEq, biDone)
+	g.movRR(R8, RDI)
+	g.movRI64(RCX, 0xFFFFFFFFFFFFC000)
+	g.andRR(R8, RCX)
+	g.load64(RAX, R8, 0)
+	g.movRI64(RCX, BibopMagic)
+	g.cmpRR(RAX, RCX)
+	g.jccLabel(CCNe, biDone)
+	g.movRR(RDX, RDI)
+	g.subRR(RDX, R8)
+	g.subRI(RDX, i32(BibopHdrSize))
+	g.load64(RCX, R8, 16)
+	g.shrCL(RDX)
+	g.addRR(RDX, R8)
+	g.loadU8(RAX, RDX, 64)
+	g.cmpRI(RAX, 255)
+	g.jccLabel(CCAe, biDone)
+	g.addRI(RAX, 1)
+	g.store8(RDX, 64, RAX)
+	g.bindLabel(biDone)
+	g.ret()
+	g.recordFuncRec(RtBibopRCInc, biOff, u32(g.CodeLen), const []byte("runtime.bibop_rc_inc"), 0, 0)
+
+	// 4. _zg_bibop_rc_dec(rdi=anyPtr): O(1) interior-pointer RC decrement + free on 0!
+	g.RtOff[RtBibopRCDec-RtStart] = u32(g.CodeLen)
+	bdOff := u32(g.CodeLen)
+	bdDone := g.newLabel()
+	g.testRR(RDI, RDI)
+	g.jccLabel(CCEq, bdDone)
+	g.movRR(R8, RDI)
+	g.movRI64(RCX, 0xFFFFFFFFFFFFC000)
+	g.andRR(R8, RCX)
+	g.load64(RAX, R8, 0)
+	g.movRI64(RCX, BibopMagic)
+	g.cmpRR(RAX, RCX)
+	g.jccLabel(CCNe, bdDone)
+	g.movRR(RDX, RDI)
+	g.subRR(RDX, R8)
+	g.subRI(RDX, i32(BibopHdrSize))
+	g.load64(RCX, R8, 16)
+	g.shrCL(RDX)             // rdx = idx
+	g.movRR(R9, RDX)
+	g.addRR(R9, R8)          // r9 = page + idx
+	g.loadU8(RAX, R9, 64)
+	g.testRR(RAX, RAX)
+	g.jccLabel(CCEq, bdDone)
+	g.cmpRI(RAX, 255)
+	g.jccLabel(CCAe, bdDone)
+	g.subRI(RAX, 1)
+	g.store8(R9, 64, RAX)
+	g.testRR(RAX, RAX)
+	g.jccLabel(CCNe, bdDone)
+	// rc reached 0 -> reclaim slot into page.freeHead!
+	g.shlCL(RDX)
+	g.addRR(RDX, R8)
+	g.addRI(RDX, i32(BibopHdrSize))
+	g.load64(RAX, R8, 24)
+	g.store64(RDX, 0, RAX)
+	g.store64(R8, 24, RDX)
+	g.load64(RAX, R8, 32)
+	g.subRI(RAX, 1)
+	g.store64(R8, 32, RAX)
+	g.bindLabel(bdDone)
+	g.ret()
+	g.recordFuncRec(RtBibopRCDec, bdOff, u32(g.CodeLen), const []byte("runtime.bibop_rc_dec"), 0, 0)
+}
