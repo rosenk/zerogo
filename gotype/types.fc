@@ -12,9 +12,10 @@ const (
 	MaxTypes    usize = 4096
 	MaxFields   usize = 4096
 	MaxTypeList usize = 4096
-	MaxSyms     usize = 4096
-	MaxMethods  usize = 2048
-	MaxAllocs   usize = 2048
+	MaxSyms      usize = 4096
+	MaxMethods   usize = 2048
+	MaxAllocs    usize = 2048
+	MaxIfaceImpl usize = 1024
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -32,6 +33,8 @@ const (
 	TKUntypedStr u8 = 12
 	TKUntypedNil u8 = 13
 	TKVoid       u8 = 14
+	TKIface      u8 = 15 // MethStart = A (in Fields), MethCount = B (16 bytes: {typeID, dataPtr})
+	TKMap        u8 = 16 // KeyTy = A, ValTy = B (8 bytes: *SwissMap)
 
 	// Predeclared TypeIDs
 	TYInvalid    u32 = 0
@@ -54,6 +57,7 @@ const (
 	TYUntypedStr u32 = 17
 	TYUntypedNil u32 = 18
 	TYVoid       u32 = 19
+	TYAny        u32 = 20
 
 	// Symbol kinds
 	SymNone    u8 = 0
@@ -76,6 +80,9 @@ const (
 	BiPanic   u8 = 7
 	BiPrintln u8 = 8
 	BiPrint   u8 = 9
+	BiDelete  u8 = 10
+	BiRecover u8 = 11
+	BiClear   u8 = 12
 
 	// ZeroGo Memory Engine Allocation Tiers
 	Tier0Stack  u8 = 0 // Proven non-escaping -> stack frame / caller slot (0 heap, 0 RC)
@@ -135,6 +142,11 @@ type AllocSite struct {
 	FuncSym  u32
 }
 
+type IfaceImpl struct {
+	IfaceTy    u32 // Under(interface TypeID)
+	ConcreteTy u32
+}
+
 type TypeEnv struct {
 	Types     [MaxTypes]Type
 	TypeCount u32
@@ -154,13 +166,21 @@ type TypeEnv struct {
 	NodeIsConst      [goast.MaxNodes]bool
 	NodeBoundsProven [goast.MaxNodes]bool
 	NodeAllocTier    [goast.MaxNodes]u8
+	NodeIfaceMeth    [goast.MaxNodes]u32 // interface method name StrID for dynamic/devirt call
 
 	Allocs     [MaxAllocs]AllocSite
 	AllocCount u32
 
+	IfaceImpls     [MaxIfaceImpl]IfaceImpl
+	IfaceImplCount u32
+
 	PkgCapMask     u32
 	ProvenBCECount u32
 	TotalIdxCount  u32
+	StrictMode     bool
+	LeakCount      u32
+	RaceCount      u32
+	StaticOOBCount u32
 }
 
 func alignUp(v u32, a u32) u32 {
@@ -171,15 +191,19 @@ func alignUp(v u32, a u32) u32 {
 }
 
 func (e *TypeEnv) Reset() {
-	e.TypeCount = 20
+	e.TypeCount = 21
 	e.FieldCount = 0
 	e.TypeListCount = 0
 	e.SymCount = 1 // Sym 0 = invalid
 	e.Syms[0] = Sym{}
 	e.AllocCount = 0
+	e.IfaceImplCount = 0
 	e.PkgCapMask = 0
 	e.ProvenBCECount = 0
 	e.TotalIdxCount = 0
+	e.LeakCount = 0
+	e.RaceCount = 0
+	e.StaticOOBCount = 0
 
 	e.Types[TYInvalid] = Type{Kind: TKInvalid}
 	e.Types[TYBool] = Type{Kind: TKBool, Size: 1, Align: 1}
@@ -201,6 +225,7 @@ func (e *TypeEnv) Reset() {
 	e.Types[TYUntypedStr] = Type{Kind: TKUntypedStr, Size: 16, Align: 8}
 	e.Types[TYUntypedNil] = Type{Kind: TKUntypedNil, Size: 8, Align: 8}
 	e.Types[TYVoid] = Type{Kind: TKVoid, Size: 0, Align: 1}
+	e.Types[TYAny] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
 
 	for i := usize(0); i < goast.MaxNodes; i++ {
 		e.NodeType[i] = 0
@@ -209,6 +234,7 @@ func (e *TypeEnv) Reset() {
 		e.NodeIsConst[i] = false
 		e.NodeBoundsProven[i] = false
 		e.NodeAllocTier[i] = 0
+		e.NodeIfaceMeth[i] = 0
 	}
 }
 
@@ -304,6 +330,81 @@ func (e *TypeEnv) MakeArray(elem u32, count u32) u32 {
 	eal := e.AlignOf(elem)
 	stride := alignUp(esz, eal)
 	return e.AddType(Type{Kind: TKArray, Size: stride * count, Align: u16(eal), A: elem, B: count})
+}
+
+func (e *TypeEnv) MakeMap(key u32, val u32) u32 {
+	for i := u32(21); i < e.TypeCount; i++ {
+		if e.Types[i].Kind == TKMap && e.Types[i].A == key && e.Types[i].B == val {
+			return i
+		}
+	}
+	return e.AddType(Type{Kind: TKMap, Size: 8, Align: 8, A: key, B: val})
+}
+
+func (e const *TypeEnv) IsIface(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKIface
+}
+
+func (e const *TypeEnv) LookupIfaceMethod(ifaceTy u32, nameStr u32) (u32, bool) {
+	u := e.Under(ifaceTy)
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKIface {
+		return 0, false
+	}
+	ms := e.Types[u].A
+	mc := e.Types[u].B
+	for i := u32(0); i < mc; i++ {
+		if e.Fields[ms+i].Name == nameStr {
+			return e.Fields[ms+i].TypeID, true
+		}
+	}
+	return 0, false
+}
+
+func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {
+	u := e.Under(ifaceTy)
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKIface {
+		return false
+	}
+	ms := e.Types[u].A
+	mc := e.Types[u].B
+	for i := u32(0); i < mc; i++ {
+		if e.LookupMethod(concreteTy, e.Fields[ms+i].Name) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *TypeEnv) RecordIfaceImpl(ifaceTy u32, concreteTy u32) {
+	ui := e.Under(ifaceTy)
+	if ui == 0 || concreteTy == 0 || e.IsIface(concreteTy) || concreteTy == TYUntypedNil {
+		return
+	}
+	ct := e.DefaultType(concreteTy)
+	for i := u32(0); i < e.IfaceImplCount; i++ {
+		if e.IfaceImpls[i].IfaceTy == ui && e.IfaceImpls[i].ConcreteTy == ct {
+			return
+		}
+	}
+	if usize(e.IfaceImplCount) < MaxIfaceImpl {
+		e.IfaceImpls[e.IfaceImplCount] = IfaceImpl{IfaceTy: ui, ConcreteTy: ct}
+		e.IfaceImplCount++
+	}
+}
+
+// GetIfaceImpls writes all concrete types observed flowing into `ifaceTy` into `out`.
+// If count == 1, ZeroGo devirtualizes calls on `ifaceTy` into direct static calls!
+func (e const *TypeEnv) GetIfaceImpls(ifaceTy u32, out []u32) usize {
+	ui := e.Under(ifaceTy)
+	cnt := usize(0)
+	for i := u32(0); i < e.IfaceImplCount && cnt < len(out); i++ {
+		if e.IfaceImpls[i].IfaceTy == ui {
+			out[cnt] = e.IfaceImpls[i].ConcreteTy
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func (e *TypeEnv) PushTypeList(ids const []u32) (u32, u32) {
@@ -502,6 +603,7 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYUint32 { return copy(dst, const []byte("uint32")) }
 	if tid == TYUint64 { return copy(dst, const []byte("uint64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
+	if tid == TYAny { return copy(dst, const []byte("any")) }
 	t := e.Types[tid]
 	if t.Kind == TKNamed {
 		return copy(dst, p.StrSlice(t.A))
@@ -509,19 +611,38 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	if t.Kind == TKPtr {
 		n := copy(dst, const []byte("*"))
 		if n < len(dst) {
-			return n + copy(dst[n:], p.StrSlice(e.Types[t.A].A))
+			return n + e.formatElem(p, t.A, dst[n:])
 		}
 		return n
 	}
 	if t.Kind == TKSlice {
 		n := copy(dst, const []byte("[]"))
-		if n < len(dst) && t.A == TYInt {
-			return n + copy(dst[n:], const []byte("int"))
-		}
-		if n < len(dst) && t.A == TYUint8 {
-			return n + copy(dst[n:], const []byte("byte"))
+		if n < len(dst) {
+			return n + e.formatElem(p, t.A, dst[n:])
 		}
 		return n
 	}
+	if t.Kind == TKMap {
+		n := copy(dst, const []byte("map["))
+		if n < len(dst) { n += e.formatElem(p, t.A, dst[n:]) }
+		if n < len(dst) { n += copy(dst[n:], const []byte("]")) }
+		if n < len(dst) { n += e.formatElem(p, t.B, dst[n:]) }
+		return n
+	}
+	if t.Kind == TKIface {
+		return copy(dst, const []byte("interface{}"))
+	}
 	return copy(dst, const []byte("type"))
+}
+
+func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) usize {
+	if tid == TYBool { return copy(dst, const []byte("bool")) }
+	if tid == TYInt { return copy(dst, const []byte("int")) }
+	if tid == TYUint8 { return copy(dst, const []byte("byte")) }
+	if tid == TYString { return copy(dst, const []byte("string")) }
+	if tid == TYAny { return copy(dst, const []byte("any")) }
+	if tid > 0 && tid < e.TypeCount && e.Types[tid].Kind == TKNamed {
+		return copy(dst, p.StrSlice(e.Types[tid].A))
+	}
+	return copy(dst, const []byte("T"))
 }

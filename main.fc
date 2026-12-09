@@ -21,6 +21,9 @@ var gTree goast.Tree
 var gEnv gotype.TypeEnv
 var gCG gocodegen.CodeGen
 var gReadBuf [262144]byte
+var gDirBuf [32768]byte
+var gFileRoots [64]u32
+var gFileRootCnt usize
 
 func printDiags(io Stdio) {
 	var line [512]byte
@@ -56,49 +59,108 @@ func formatCaps(mask u32, dst []byte) usize {
 	return p
 }
 
-func loadAndCheck(io Stdio, fs FS, path string) (u32, bool) {
-	gPool.Reset()
-	gTree.Reset()
-	gEnv.Reset()
+func endsWith(b const []byte, suf string) bool {
+	sb := const []byte(suf)
+	if len(b) < len(sb) {
+		return false
+	}
+	off := len(b) - len(sb)
+	for i := usize(0); i < len(sb); i++ {
+		if b[off+i] != sb[i] {
+			return false
+		}
+	}
+	return true
+}
 
+func loadOneFile(io Stdio, fs FS, path string) bool {
 	n, err := fs.ReadFileInto(path, gReadBuf[:])
 	if err != nil {
 		var eb [256]byte
 		en := formatTo(eb[:], "zerogo: cannot read '%s'\n", path)
 		_ = io.WriteStderr(eb[:en])
-		return 0, false
+		return false
 	}
 	fid, ok := gPool.AddFile(const []byte(path), gReadBuf[:n])
 	if !ok {
 		_ = io.WriteStderr(const []byte("zerogo: source file too large\n"))
-		return 0, false
+		return false
 	}
 	golex.Lex(&gPool, fid, &gToks)
 	if gPool.HasErrors() {
 		printDiags(io)
-		return 0, false
+		return false
 	}
 	root := goast.ParseFile(&gPool, &gToks, &gTree, fid)
 	if gPool.HasErrors() {
 		printDiags(io)
-		return 0, false
+		return false
 	}
-	gotype.CheckFile(&gPool, &gTree, &gEnv, root)
+	if gFileRootCnt < len(gFileRoots) {
+		gFileRoots[gFileRootCnt] = root
+		gFileRootCnt++
+	}
+	return true
+}
+
+func loadAndCheck(io Stdio, fs FS, path string) bool {
+	gPool.Reset()
+	gTree.Reset()
+	gEnv.Reset()
+	gFileRootCnt = 0
+
+	if fs.IsDir(path) {
+		dn := fs.ListDir(path, gDirBuf[:])
+		// Collect sorted/filtered *.go files (excluding *_test.go)
+		var start usize = 0
+		var pbuf [512]byte
+		pb := const []byte(path)
+		for i := usize(0); i <= dn; i++ {
+			if i == dn || gDirBuf[i] == '\n' {
+				if i > start {
+					ent := gDirBuf[start:i]
+					if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
+						p := copy(pbuf[:], pb)
+						if p > 0 && pbuf[p-1] != '/' {
+							pbuf[p] = '/'
+							p++
+						}
+						p += copy(pbuf[p:], ent)
+						if !loadOneFile(io, fs, string(pbuf[:p])) {
+							return false
+						}
+					}
+				}
+				start = i + 1
+			}
+		}
+		if gFileRootCnt == 0 {
+			var eb [256]byte
+			en := formatTo(eb[:], "zerogo: no .go files found in '%s'\n", path)
+			_ = io.WriteStderr(eb[:en])
+			return false
+		}
+	} else {
+		if !loadOneFile(io, fs, path) {
+			return false
+		}
+	}
+
+	gotype.CheckPackage(&gPool, &gTree, &gEnv, gFileRoots[:gFileRootCnt])
 	if gPool.HasErrors() {
 		printDiags(io)
-		return 0, false
+		return false
 	}
-	return root, true
+	return true
 }
 
 func runAudit(io Stdio, fs FS, path string) error {
-	_, ok := loadAndCheck(io, fs, path)
-	if !ok {
+	if !loadAndCheck(io, fs, path) {
 		return ErrIO
 	}
 	var buf [512]byte
 	var capBuf [128]byte
-	n := formatTo(buf[:], "=== ZeroGo Static Audit: %s ===\n", path)
+	n := formatTo(buf[:], "=== ZeroGo Static Audit: %s (%d file(s)) ===\n", path, u64(gFileRootCnt))
 	_ = io.WriteStdout(buf[:n])
 
 	cn := formatCaps(gEnv.PkgCapMask, capBuf[:])
@@ -110,20 +172,46 @@ func runAudit(io Stdio, fs FS, path string) error {
 		s := gEnv.Syms[i]
 		if s.Kind == gotype.SymFunc {
 			fc := formatCaps(s.CapMask, capBuf[:])
-			n = formatTo(buf[:], "  func %-18s -> [%s]\n", string(gPool.StrSlice(s.Name)), string(capBuf[:fc]))
+			n = formatTo(buf[:], "  func %-20s -> [%s]\n", string(gPool.StrSlice(s.Name)), string(capBuf[:fc]))
 			_ = io.WriteStdout(buf[:n])
 		}
+	}
+
+	_ = io.WriteStdout(const []byte("\nWhole-Program Interface Devirtualization:\n"))
+	ifaceFound := false
+	for i := u32(1); i < gEnv.SymCount; i++ {
+		s := gEnv.Syms[i]
+		if s.Kind == gotype.SymType && s.DeclNode != 0 && gEnv.IsIface(s.TypeID) {
+			ifaceFound = true
+			var impls [32]u32
+			cnt := gEnv.GetIfaceImpls(s.TypeID, impls[:])
+			if cnt == 0 {
+				n = formatTo(buf[:], "  interface %-15s -> UNUSED (0 concrete impls)\n", string(gPool.StrSlice(s.Name)))
+			} else if cnt == 1 {
+				var tb [64]byte
+				tl := gEnv.FormatType(&gPool, impls[0], tb[:])
+				n = formatTo(buf[:], "  interface %-15s -> DEVIRTUALIZED (monomorphic: %s -> direct static call, 0 vtable)\n",
+					string(gPool.StrSlice(s.Name)), string(tb[:tl]))
+			} else {
+				n = formatTo(buf[:], "  interface %-15s -> POLYMORPHIC (%d concrete impls -> inline type-ID dispatch, 0 vtable)\n",
+					string(gPool.StrSlice(s.Name)), u64(cnt))
+			}
+			_ = io.WriteStdout(buf[:n])
+		}
+	}
+	if !ifaceFound {
+		_ = io.WriteStdout(const []byte("  (none)\n"))
 	}
 
 	_ = io.WriteStdout(const []byte("\nStatic Type Acyclicity Proofs (Datalog Type-Graph SCC):\n"))
 	for i := u32(1); i < gEnv.SymCount; i++ {
 		s := gEnv.Syms[i]
-		if s.Kind == gotype.SymType && s.DeclNode != 0 {
+		if s.Kind == gotype.SymType && s.DeclNode != 0 && !gEnv.IsIface(s.TypeID) {
 			cyc := "ACYCLIC (zero cycle-collector overhead)"
 			if gEnv.IsCyclicType(s.TypeID) {
 				cyc = "CYCLIC  (requires Tier-1 region or Tier-3 local ORC)"
 			}
-			n = formatTo(buf[:], "  type %-18s -> %s\n", string(gPool.StrSlice(s.Name)), cyc)
+			n = formatTo(buf[:], "  type %-20s -> %s\n", string(gPool.StrSlice(s.Name)), cyc)
 			_ = io.WriteStdout(buf[:n])
 		}
 	}
@@ -160,12 +248,14 @@ func runAudit(io Stdio, fs FS, path string) error {
 	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
 		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))
 	_ = io.WriteStdout(buf[:n])
+	n = formatTo(buf[:], "Strict Bug Audit: unclosed-resources(ZGO-E001)=%d static-OOB(ZGO-E002)=%d data-races(ZGO-E003)=%d\n",
+		u64(gEnv.LeakCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount))
+	_ = io.WriteStdout(buf[:n])
 	return nil
 }
 
-func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, emitDbg bool) error {
-	root, ok := loadAndCheck(io, fs, srcPath)
-	if !ok {
+func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, emitDbg bool, verbose bool) error {
+	if !loadAndCheck(io, fs, srcPath) {
 		return ErrIO
 	}
 	gCG.EmitDebug = emitDbg
@@ -175,7 +265,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 			gCG.CompDirLen = wn
 		}
 	}
-	if !gocodegen.CompileFile(&gPool, &gTree, &gEnv, &gCG, root) {
+	if !gocodegen.CompilePackage(&gPool, &gTree, &gEnv, &gCG, gFileRoots[:gFileRootCnt]) {
 		_ = io.WriteStderr(const []byte("zerogo: package main has no func main()\n"))
 		return ErrIO
 	}
@@ -187,35 +277,45 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 	fs.WriteFile(outPath, gCG.ElfBuf[:gCG.ElfLen])?
 	osCap := os.Root(sys)
 	_ = osCap.Chmod(outPath, 0o755)
+	if verbose {
+		var buf [256]byte
+		n := formatTo(buf[:], "zerogo: built %s (%d bytes, %d file(s), devirt=%d, scoped-regions=%d, bce-elided=%d/%d)\n",
+			outPath, u64(gCG.ElfLen), u64(gFileRootCnt), u64(gCG.DevirtCallCount), u64(gCG.ScopedRegionFuncs),
+			u64(gCG.ElidedBoundsChecks), u64(gCG.ElidedBoundsChecks+gCG.EmittedBoundsChecks))
+		_ = io.WriteStdout(buf[:n])
+	}
 	return nil
 }
 
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.1.0 — zero-GC native Go compiler (powered by FinCore)\nUsage:\n  zerogo build [-g] [-o <out>] <file.go>\n  zerogo audit <file.go>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.2.0 — zero-GC native Go compiler (powered by FinCore)\nUsage:\n  zerogo build [-g] [-v] [-o <out>] <file.go|pkg-dir>\n  zerogo audit <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.1.0 (zero-GC, zero-toolchain native Go compiler, built with FinCore v0.52.1)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.2.0 (zero-GC, zero-toolchain native Go compiler, built with FinCore v0.52.2)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "audit") {
 		if argc < 3 {
-			_ = io.WriteStderr(const []byte("zerogo audit: missing <file.go>\n"))
+			_ = io.WriteStderr(const []byte("zerogo audit: missing <file.go|pkg-dir>\n"))
 			return ErrIO
 		}
 		return runAudit(io, fs, env.Arg(2))
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "build") {
 		emitDbg := false
+		verbose := false
 		outPath := "a.out"
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := env.Arg(i)
 			if gopool.BytesEqStr(const []byte(a), "-g") {
 				emitDbg = true
+			} else if gopool.BytesEqStr(const []byte(a), "-v") {
+				verbose = true
 			} else if gopool.BytesEqStr(const []byte(a), "-o") && i+1 < argc {
 				i++
 				outPath = env.Arg(i)
@@ -224,10 +324,10 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			}
 		}
 		if len(srcPath) == 0 {
-			_ = io.WriteStderr(const []byte("zerogo build: missing <file.go>\n"))
+			_ = io.WriteStderr(const []byte("zerogo build: missing <file.go|pkg-dir>\n"))
 			return ErrIO
 		}
-		return runBuild(io, fs, env, sys, srcPath, outPath, emitDbg)
+		return runBuild(io, fs, env, sys, srcPath, outPath, emitDbg, verbose)
 	}
 	_ = io.WriteStderr(const []byte("zerogo: unknown command (use build, audit, version)\n"))
 	return ErrIO

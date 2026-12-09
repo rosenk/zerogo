@@ -114,7 +114,7 @@ type CodeGen struct {
 	FuncOff    [gotype.MaxSyms]u32
 	FuncRecs   [MaxFuncs]FuncRecord
 	FuncCount  usize
-	RtOff      [16]u32
+	RtOff      [24]u32
 	FuncNames  [16384]byte
 	FuncNameLn usize
 
@@ -147,6 +147,8 @@ type CodeGen struct {
 	// Stats
 	EmittedBoundsChecks u32
 	ElidedBoundsChecks  u32
+	DevirtCallCount     u32
+	ScopedRegionFuncs   u32
 }
 
 // GenCtx is a lightweight stack-scoped compilation context holding pointers to
@@ -170,7 +172,9 @@ func (g *CodeGen) Reset() {
 	g.ElfLen = 0
 	g.EmittedBoundsChecks = 0
 	g.ElidedBoundsChecks = 0
-	for i := usize(0); i < 16; i++ {
+	g.DevirtCallCount = 0
+	g.ScopedRegionFuncs = 0
+	for i := usize(0); i < 24; i++ {
 		g.RtOff[i] = 0
 	}
 	for i := usize(0); i < gotype.MaxSyms; i++ {
@@ -616,11 +620,18 @@ func (g *CodeGen) emitRuntime(mainSym u32) {
 	g.addRI(RDI, 7)
 	g.emit1(0x48); g.emit1(0x83); g.emit1(0xE7); g.emit1(0xF8) // and rdi, -8
 	g.movBssAddr(R8, 0)
-	g.load64(RAX, R8, 0) // cur
-	g.movRR(RCX, RAX)
+	g.load64(R9, R8, 0)  // r9 = cur (saved return ptr)
+	g.movRR(RCX, R9)
 	g.addRR(RCX, RDI)
 	g.store64(R8, 0, RCX) // regionCur += alignedBytes
-	g.ret()               // Linux anonymous mmap pages start zero-filled!
+	// Zero-fill allocated qwords via `rep stosq` (preserves Go zero-value safety across O(1) region rewinds!)
+	g.movRR(RCX, RDI)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE9); g.emit1(3) // shr rcx, 3 (qword count)
+	g.movRR(RDI, R9)
+	g.movRI64(RAX, 0)
+	g.emit1(0xFC); g.emit1(0xF3); g.emit1(0x48); g.emit1(0xAB) // cld; rep stosq
+	g.movRR(RAX, R9)
+	g.ret()
 	g.recordFuncRec(RtRegionAlloc, raOff, u32(g.CodeLen), const []byte("runtime.region_alloc"), 0, 0)
 
 	// 7. _zg_panic_bounds(): write msg to stderr and exit(2)
@@ -685,31 +696,40 @@ func (g *CodeGen) recordFuncRec(sym u32, startOff u32, endOff u32, name const []
 // Compile full Go file AST -> x86-64 machine code
 
 func CompileFile(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, cg *CodeGen, fileNode u32) bool {
+	files := [1]u32{fileNode}
+	return CompilePackage(p, tr, env, cg, files[:])
+}
+
+func CompilePackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, cg *CodeGen, fileNodes const []u32) bool {
 	cx := GenCtx{P: p, Tr: tr, Env: env, G: cg}
 	cx.G.Reset()
 
-	fn := tr.Nodes[fileNode]
-	// Find main.main and assign BSS offsets to global variables
+	// Find main.main and assign BSS offsets to global variables across all files
 	var mainSym u32 = 0
-	mainName := p.StrSlice(fn.Name)
-	_ = mainName
-	for i := u32(0); i < fn.B; i++ {
-		nid := tr.List[fn.A+i]
-		nd := tr.Nodes[nid]
-		if nd.Kind == goast.NKVarDecl {
-			sid := env.NodeSym[nid]
-			if sid != 0 {
-				sz := env.SizeOf(env.Syms[sid].TypeID)
-				if sz < 8 { sz = 8 }
-				cx.G.BssLen = (cx.G.BssLen + 7) & ^u32(7)
-				cx.G.SymOff[sid] = i32(cx.G.BssLen)
-				cx.G.SymIsGlob[sid] = true
-				cx.G.BssLen += sz
-			}
-		} else if nd.Kind == goast.NKFuncDecl {
-			sid := env.NodeSym[nid]
-			if sid != 0 && (env.Syms[sid].Flags&8) == 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), "main") {
-				mainSym = sid
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fileNode := fileNodes[fi]
+		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fileNode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 {
+					sz := env.SizeOf(env.Syms[sid].TypeID)
+					if sz < 8 { sz = 8 }
+					cx.G.BssLen = (cx.G.BssLen + 7) & ^u32(7)
+					cx.G.SymOff[sid] = i32(cx.G.BssLen)
+					cx.G.SymIsGlob[sid] = true
+					cx.G.BssLen += sz
+				}
+			} else if nd.Kind == goast.NKFuncDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 && (env.Syms[sid].Flags&8) == 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), "main") {
+					mainSym = sid
+				}
 			}
 		}
 	}
@@ -718,12 +738,29 @@ func CompileFile(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.T
 	}
 
 	cx.G.emitRuntime(mainSym)
+	usesMaps := false
+	for ti := u32(1); ti < env.TypeCount; ti++ {
+		if env.Types[ti].Kind == gotype.TKMap {
+			usesMaps = true
+			break
+		}
+	}
+	if usesMaps {
+		cx.G.emitMapRuntime()
+	}
 
-	// Emit all functions and methods
-	for i := u32(0); i < fn.B; i++ {
-		nid := tr.List[fn.A+i]
-		if tr.Nodes[nid].Kind == goast.NKFuncDecl && tr.Nodes[nid].C != 0 {
-			cx.emitFunc(nid)
+	// Emit all functions and methods across all package files
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fileNode := fileNodes[fi]
+		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fileNode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			if tr.Nodes[nid].Kind == goast.NKFuncDecl && tr.Nodes[nid].C != 0 {
+				cx.emitFunc(nid)
+			}
 		}
 	}
 	return true
@@ -793,6 +830,53 @@ func (cx *GenCtx) emitFunc(fnNode u32) {
 		}
 	}
 
+	// Scoped Tier-1 Region reclamation: if this non-main function allocates Tier-1
+	// memory AND returns only void/scalars (no pointers/slices/maps/strings/interfaces),
+	// save `regionCur` on entry and rewind `regionCur` in O(1) before returning!
+	isScopedRegion := false
+	if !gopool.BytesEqStr(cx.P.StrSlice(nd.Name), "main") {
+		hasRegAlloc := false
+		for ai := u32(0); ai < cx.Env.AllocCount; ai++ {
+			if cx.Env.Allocs[ai].FuncSym == fsym && cx.Env.Allocs[ai].Tier == gotype.Tier1Region {
+				hasRegAlloc = true
+				break
+			}
+		}
+		if hasRegAlloc {
+			allScalarRet := true
+			for ri := u32(0); ri < sigT.D; ri++ {
+				rt := cx.Env.Under(cx.Env.TypeList[sigT.C+ri])
+				rk := cx.Env.Types[rt].Kind
+				if rk != gotype.TKInt && rk != gotype.TKBool && rk != gotype.TKFloat {
+					allScalarRet = false
+					break
+				}
+			}
+			// Also skip if any parameter is a pointer/slice/map that the callee could mutate with region ptrs
+			if allScalarRet {
+				for pi := u32(0); pi < sigT.B; pi++ {
+					pt := cx.Env.Under(cx.Env.TypeList[sigT.A+pi])
+					pk := cx.Env.Types[pt].Kind
+					if pk == gotype.TKPtr || pk == gotype.TKMap || pk == gotype.TKSlice {
+						allScalarRet = false
+						break
+					}
+				}
+			}
+			if allScalarRet && nd.A == 0 {
+				isScopedRegion = true
+				cx.G.ScopedRegionFuncs++
+			}
+		}
+	}
+	var regSaveOff i32 = 0
+	if isScopedRegion {
+		regSaveOff = cx.G.allocLocal(8)
+		cx.G.movBssAddr(R8, 0)
+		cx.G.load64(RAX, R8, 0)
+		cx.G.store64(RBP, regSaveOff, RAX)
+	}
+
 	// Emit body
 	cx.emitBlock(nd.C)
 
@@ -801,6 +885,11 @@ func (cx *GenCtx) emitFunc(fnNode u32) {
 
 	// Epilogue
 	cx.G.bindLabel(cx.G.curRetLabel)
+	if isScopedRegion {
+		cx.G.movBssAddr(R8, 0)
+		cx.G.load64(R9, RBP, regSaveOff)
+		cx.G.store64(R8, 0, R9)
+	}
 	cx.G.movRR(RSP, RBP)
 	cx.G.popR(RBP)
 	cx.G.ret()
@@ -948,11 +1037,15 @@ func (cx *GenCtx) emitStmt(sn u32) decreases(MaxGenDepth - cx.G.depth) {
 		} else if n.B >= 1 && n.D >= 1 {
 			lhsID := cx.Tr.List[n.A]
 			rhsID := cx.Tr.List[n.C]
-			if cx.Tr.Nodes[lhsID].Kind == goast.NKIdent && gopool.BytesEqStr(cx.P.StrSlice(cx.Tr.Nodes[lhsID].Name), "_") {
+			ln := cx.Tr.Nodes[lhsID]
+			if ln.Kind == goast.NKIdent && gopool.BytesEqStr(cx.P.StrSlice(ln.Name), "_") {
 				cx.emitExpr(rhsID)
+			} else if ln.Kind == goast.NKIndex && cx.Env.Types[cx.Env.Under(cx.Env.DefaultType(cx.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
+				// Map assignment `m[k] = v` or `m[k] += d`
+				cx.emitMapAssign(lhsID, n.Op, rhsID)
 			} else if n.Op == golex.TokAssign {
 				ty := cx.Env.DefaultType(cx.Env.NodeType[lhsID])
-				if cx.Tr.Nodes[lhsID].Kind == goast.NKIdent && cx.Env.NodeSym[lhsID] != 0 && !cx.G.SymIsGlob[cx.Env.NodeSym[lhsID]] {
+				if ln.Kind == goast.NKIdent && cx.Env.NodeSym[lhsID] != 0 && !cx.G.SymIsGlob[cx.Env.NodeSym[lhsID]] {
 					cx.emitStoreToSlot(cx.G.SymOff[cx.Env.NodeSym[lhsID]], ty, rhsID)
 				} else {
 					cx.emitAssignToLValue(lhsID, ty, rhsID)
@@ -971,12 +1064,17 @@ func (cx *GenCtx) emitStmt(sn u32) decreases(MaxGenDepth - cx.G.depth) {
 			}
 		}
 	} else if n.Kind == goast.NKIncDec {
-		cx.emitLValueAddr(n.A)
-		cx.G.movRR(R8, RAX)
-		ty := cx.Env.DefaultType(cx.Env.NodeType[n.A])
-		cx.loadScalar(RAX, R8, 0, ty)
-		if n.Op == golex.TokInc { cx.G.addRI(RAX, 1) } else { cx.G.subRI(RAX, 1) }
-		cx.storeScalar(R8, 0, RAX, ty)
+		an := cx.Tr.Nodes[n.A]
+		if an.Kind == goast.NKIndex && cx.Env.Types[cx.Env.Under(cx.Env.DefaultType(cx.Env.NodeType[an.A]))].Kind == gotype.TKMap {
+			cx.emitMapIncDec(n.A, n.Op == golex.TokInc)
+		} else {
+			cx.emitLValueAddr(n.A)
+			cx.G.movRR(R8, RAX)
+			ty := cx.Env.DefaultType(cx.Env.NodeType[n.A])
+			cx.loadScalar(RAX, R8, 0, ty)
+			if n.Op == golex.TokInc { cx.G.addRI(RAX, 1) } else { cx.G.subRI(RAX, 1) }
+			cx.storeScalar(R8, 0, RAX, ty)
+		}
 	} else if n.Kind == goast.NKExprStmt {
 		cx.emitExpr(n.A)
 	} else if n.Kind == goast.NKDefer {
@@ -987,12 +1085,15 @@ func (cx *GenCtx) emitStmt(sn u32) decreases(MaxGenDepth - cx.G.depth) {
 	} else if n.Kind == goast.NKReturn {
 		if n.B == 1 {
 			r0 := cx.Tr.List[n.A]
-			rty := cx.Env.DefaultType(cx.Env.NodeType[r0])
-			u := cx.Env.Under(rty)
-			if cx.Env.IsString(rty) {
-				cx.emitExpr(r0) // rax=ptr, rdx=len
-			} else if u != 0 && cx.Env.Types[u].Kind == gotype.TKSlice {
-				cx.emitExpr(r0) // rax=ptr, rdx=len, rcx=cap
+			var sigRetTy u32 = 0
+			if cx.G.curFnSym != 0 {
+				ft := cx.Env.Types[cx.Env.Syms[cx.G.curFnSym].TypeID]
+				if ft.D >= 1 {
+					sigRetTy = cx.Env.TypeList[ft.C]
+				}
+			}
+			if sigRetTy != 0 && cx.Env.IsIface(sigRetTy) {
+				cx.emitBoxToIface(r0)
 			} else {
 				cx.emitExpr(r0)
 			}
@@ -1074,13 +1175,17 @@ func (cx *GenCtx) emitForRange(sn u32) decreases(MaxGenDepth - cx.G.depth) {
 	isStrRange := cx.Env.IsString(iterTy)
 	isSliceRange := uIter != 0 && cx.Env.Types[uIter].Kind == gotype.TKSlice
 	isArrRange := uIter != 0 && cx.Env.Types[uIter].Kind == gotype.TKArray
+	isMapRange := uIter != 0 && cx.Env.Types[uIter].Kind == gotype.TKMap
 
 	// Evaluate iterable once into temp slots
 	ptrOff := cx.G.allocLocal(8)
+	ctrlOff := cx.G.allocLocal(8)
 	lenOff := cx.G.allocLocal(8)
 	idxOff := cx.G.allocLocal(8)
 	var elemSz u32 = 8
 	var elemTy u32 = gotype.TYInt
+	var keyTy u32 = gotype.TYInt
+	var keySz u32 = 8
 
 	if isIntRange {
 		cx.emitExpr(n.C)
@@ -1104,12 +1209,31 @@ func (cx *GenCtx) emitForRange(sn u32) decreases(MaxGenDepth - cx.G.depth) {
 		cx.G.store64(RBP, lenOff, RAX)
 		elemTy = cx.Env.Types[uIter].A
 		elemSz = cx.Env.SizeOf(elemTy)
+	} else if isMapRange {
+		keyTy = cx.Env.Types[uIter].A
+		keySz = cx.Env.SizeOf(keyTy)
+		elemTy = cx.Env.Types[uIter].B
+		elemSz = cx.Env.SizeOf(elemTy)
+		cx.emitExpr(n.C) // rax = *Map
+		nilLbl := cx.G.newLabel()
+		doneInitLbl := cx.G.newLabel()
+		cx.G.testRR(RAX, RAX)
+		cx.G.jccLabel(CCEq, nilLbl)
+		cx.G.load64(RCX, RAX, 0) // entries *Entry
+		cx.G.store64(RBP, ptrOff, RCX)
+		cx.G.load64(RCX, RAX, 8) // cap
+		cx.G.store64(RBP, lenOff, RCX)
+		cx.G.jmpLabel(doneInitLbl)
+		cx.G.bindLabel(nilLbl)
+		cx.G.movRI64(RCX, 0)
+		cx.G.store64(RBP, lenOff, RCX)
+		cx.G.bindLabel(doneInitLbl)
 	}
 
 	// Allocate key/val local slots if needed
 	var kSym u32 = 0
 	if n.A != 0 { kSym = cx.Env.NodeSym[n.A] }
-	if kSym != 0 && cx.G.SymOff[kSym] == 0 { cx.G.SymOff[kSym] = cx.G.allocLocal(8) }
+	if kSym != 0 && cx.G.SymOff[kSym] == 0 { cx.G.SymOff[kSym] = cx.G.allocLocal(keySz) }
 	var vSym u32 = 0
 	if n.B != 0 { vSym = cx.Env.NodeSym[n.B] }
 	if vSym != 0 && cx.G.SymOff[vSym] == 0 { cx.G.SymOff[vSym] = cx.G.allocLocal(elemSz) }
@@ -1131,20 +1255,43 @@ func (cx *GenCtx) emitForRange(sn u32) decreases(MaxGenDepth - cx.G.depth) {
 	cx.G.cmpRR(RAX, RCX)
 	cx.G.jccLabel(CCGe, endLbl)
 
-	if kSym != 0 {
-		cx.G.store64(RBP, cx.G.SymOff[kSym], RAX)
-	}
-	if vSym != 0 && !isIntRange {
-		cx.G.movRI64(RDX, u64(elemSz))
+	if isMapRange {
+		// entryAddr = entries + idx * 32; occupied iff [entryAddr+0] == 1
+		cx.G.movRI64(RDX, 32)
 		cx.G.imulRR(RAX, RDX)
 		cx.G.load64(RSI, RBP, ptrOff)
 		cx.G.addRR(RSI, RAX)
-		if elemSz <= 8 {
-			cx.loadScalar(RAX, RSI, 0, elemTy)
+		cx.G.load64(R8, RSI, 0)
+		cx.G.cmpRI(R8, 1)
+		cx.G.jccLabel(CCNe, postLbl)
+		if kSym != 0 {
+			cx.G.load64(RAX, RSI, 8)
+			cx.G.store64(RBP, cx.G.SymOff[kSym], RAX)
+			if cx.Env.IsString(keyTy) {
+				cx.G.load64(RAX, RSI, 16)
+				cx.G.store64(RBP, cx.G.SymOff[kSym]+8, RAX)
+			}
+		}
+		if vSym != 0 {
+			cx.G.load64(RAX, RSI, 24)
 			cx.G.store64(RBP, cx.G.SymOff[vSym], RAX)
-		} else {
-			cx.G.lea(RDI, RBP, cx.G.SymOff[vSym])
-			cx.G.copyBytesReg(elemSz)
+		}
+	} else {
+		if kSym != 0 {
+			cx.G.store64(RBP, cx.G.SymOff[kSym], RAX)
+		}
+		if vSym != 0 && !isIntRange {
+			cx.G.movRI64(RDX, u64(elemSz))
+			cx.G.imulRR(RAX, RDX)
+			cx.G.load64(RSI, RBP, ptrOff)
+			cx.G.addRR(RSI, RAX)
+			if elemSz <= 8 {
+				cx.loadScalar(RAX, RSI, 0, elemTy)
+				cx.G.store64(RBP, cx.G.SymOff[vSym], RAX)
+			} else {
+				cx.G.lea(RDI, RBP, cx.G.SymOff[vSym])
+				cx.G.copyBytesReg(elemSz)
+			}
 		}
 	}
 	cx.emitBlock(n.D)
@@ -1243,10 +1390,122 @@ func (cx *GenCtx) storeScalar(base u8, disp i32, src u8, ty u32) {
 	}
 }
 
+// emitBoxToIface evaluates `valNode` and packs it into a 16-byte interface value
+// (RAX = dynamic TypeID, RDX = dataWord). Zero heap allocation for pointers/scalars!
+func (cx *GenCtx) emitBoxToIface(valNode u32) decreases(MaxGenDepth - cx.G.depth) {
+	vty := cx.Env.DefaultType(cx.Env.NodeType[valNode])
+	if cx.Env.IsIface(vty) {
+		cx.emitExpr(valNode)
+		return
+	}
+	if vty == gotype.TYUntypedNil || vty == 0 {
+		cx.G.movRI64(RAX, 0)
+		cx.G.movRI64(RDX, 0)
+		return
+	}
+	uv := cx.Env.Under(vty)
+	if cx.Env.IsString(vty) {
+		cx.emitExpr(valNode)
+		cx.G.pushR(RAX); cx.G.pushR(RDX)
+		cx.G.movRI64(RDI, 16)
+		cx.G.callTarget(RtRegionAlloc)
+		cx.G.popR(RDX); cx.G.popR(RCX)
+		cx.G.store64(RAX, 0, RCX)
+		cx.G.store64(RAX, 8, RDX)
+		cx.G.movRR(RDX, RAX)
+		cx.G.movRI64(RAX, u64(vty))
+		return
+	}
+	if uv != 0 && (cx.Env.Types[uv].Kind == gotype.TKStruct || cx.Env.Types[uv].Kind == gotype.TKArray) {
+		sz := cx.Env.SizeOf(vty)
+		cx.G.movRI64(RDI, u64(sz))
+		cx.G.callTarget(RtRegionAlloc)
+		cx.G.pushR(RAX)
+		cx.G.movRR(RDI, RAX)
+		cx.emitInitAggregate(RDI, vty, valNode)
+		cx.G.popR(RDX)
+		cx.G.movRI64(RAX, u64(vty))
+		return
+	}
+	cx.emitExpr(valNode)
+	cx.G.movRR(RDX, RAX)
+	cx.G.movRI64(RAX, u64(vty))
+}
+
+func (cx *GenCtx) emitMapKey(mapNode u32, keyNode u32) decreases(MaxGenDepth - cx.G.depth) {
+	mt := cx.Env.DefaultType(cx.Env.NodeType[mapNode])
+	um := cx.Env.Under(mt)
+	isStrK := um != 0 && cx.Env.Types[um].Kind == gotype.TKMap && cx.Env.IsString(cx.Env.Types[um].A)
+	cx.emitExpr(keyNode)
+	if !isStrK {
+		cx.G.movRI64(RDX, 0)
+	}
+}
+
+func (cx *GenCtx) emitMapAssign(idxNode u32, op u8, rhsID u32) decreases(MaxGenDepth - cx.G.depth) {
+	in := cx.Tr.Nodes[idxNode]
+	mOff := cx.G.allocLocal(8)
+	kLoOff := cx.G.allocLocal(8)
+	kHiOff := cx.G.allocLocal(8)
+	cx.emitExpr(in.A)
+	cx.G.store64(RBP, mOff, RAX)
+	cx.emitMapKey(in.A, in.B)
+	cx.G.store64(RBP, kLoOff, RAX)
+	cx.G.store64(RBP, kHiOff, RDX)
+	if op == golex.TokAssign {
+		cx.emitExpr(rhsID)
+		cx.G.movRR(RCX, RAX)
+	} else {
+		// Compound op `m[k] += d`: fetch old value first, apply op, then store
+		cx.G.load64(RDI, RBP, mOff)
+		cx.G.load64(RSI, RBP, kLoOff)
+		cx.G.load64(RDX, RBP, kHiOff)
+		cx.G.callTarget(RtMapGet)
+		cx.G.pushR(RAX)
+		cx.emitExpr(rhsID)
+		cx.G.movRR(RCX, RAX)
+		cx.G.popR(RAX)
+		if op == golex.TokPlusEq { cx.G.addRR(RAX, RCX) } else if op == golex.TokMinusEq { cx.G.subRR(RAX, RCX) } else if op == golex.TokStarEq { cx.G.imulRR(RAX, RCX) } else if op == golex.TokSlashEq { cx.G.cqo(); cx.G.idivR(RCX) } else if op == golex.TokPercentEq { cx.G.cqo(); cx.G.idivR(RCX); cx.G.movRR(RAX, RDX) }
+		cx.G.movRR(RCX, RAX)
+	}
+	cx.G.load64(RDI, RBP, mOff)
+	cx.G.load64(RSI, RBP, kLoOff)
+	cx.G.load64(RDX, RBP, kHiOff)
+	cx.G.callTarget(RtMapSet)
+}
+
+func (cx *GenCtx) emitMapIncDec(idxNode u32, isInc bool) decreases(MaxGenDepth - cx.G.depth) {
+	in := cx.Tr.Nodes[idxNode]
+	mOff := cx.G.allocLocal(8)
+	kLoOff := cx.G.allocLocal(8)
+	kHiOff := cx.G.allocLocal(8)
+	cx.emitExpr(in.A)
+	cx.G.store64(RBP, mOff, RAX)
+	cx.emitMapKey(in.A, in.B)
+	cx.G.store64(RBP, kLoOff, RAX)
+	cx.G.store64(RBP, kHiOff, RDX)
+	cx.G.load64(RDI, RBP, mOff)
+	cx.G.load64(RSI, RBP, kLoOff)
+	cx.G.load64(RDX, RBP, kHiOff)
+	cx.G.callTarget(RtMapGet)
+	if isInc { cx.G.addRI(RAX, 1) } else { cx.G.subRI(RAX, 1) }
+	cx.G.movRR(RCX, RAX)
+	cx.G.load64(RDI, RBP, mOff)
+	cx.G.load64(RSI, RBP, kLoOff)
+	cx.G.load64(RDX, RBP, kHiOff)
+	cx.G.callTarget(RtMapSet)
+}
+
 func (cx *GenCtx) emitStoreToSlot(off i32, ty u32, rhsID u32) decreases(MaxGenDepth - cx.G.depth) {
 	u := cx.Env.Under(ty)
 	if cx.Env.IsString(ty) {
 		cx.emitExpr(rhsID) // rax=ptr, rdx=len
+		cx.G.store64(RBP, off, RAX)
+		cx.G.store64(RBP, off+8, RDX)
+		return
+	}
+	if cx.Env.IsIface(ty) {
+		cx.emitBoxToIface(rhsID) // rax=typeID, rdx=dataWord
 		cx.G.store64(RBP, off, RAX)
 		cx.G.store64(RBP, off+8, RDX)
 		return
@@ -1272,6 +1531,13 @@ func (cx *GenCtx) emitAssignToLValue(lhsID u32, ty u32, rhsID u32) decreases(Max
 	if cx.Env.IsString(ty) {
 		cx.emitLValueAddr(lhsID); cx.G.pushR(RAX)
 		cx.emitExpr(rhsID)
+		cx.G.popR(R8)
+		cx.G.store64(R8, 0, RAX); cx.G.store64(R8, 8, RDX)
+		return
+	}
+	if cx.Env.IsIface(ty) {
+		cx.emitLValueAddr(lhsID); cx.G.pushR(RAX)
+		cx.emitBoxToIface(rhsID)
 		cx.G.popR(R8)
 		cx.G.store64(R8, 0, RAX); cx.G.store64(R8, 8, RDX)
 		return
@@ -1475,7 +1741,7 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 		u := cx.Env.Under(ty)
 		if cx.G.SymIsGlob[sid] {
 			cx.G.movBssAddr(R8, u32(cx.G.SymOff[sid]))
-			if cx.Env.IsString(ty) {
+			if cx.Env.IsString(ty) || cx.Env.IsIface(ty) {
 				cx.G.load64(RAX, R8, 0); cx.G.load64(RDX, R8, 8)
 			} else if u != 0 && cx.Env.Types[u].Kind == gotype.TKSlice {
 				cx.G.load64(RAX, R8, 0); cx.G.load64(RDX, R8, 8); cx.G.load64(RCX, R8, 16)
@@ -1484,7 +1750,7 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			}
 		} else {
 			off := cx.G.SymOff[sid]
-			if cx.Env.IsString(ty) {
+			if cx.Env.IsString(ty) || cx.Env.IsIface(ty) {
 				cx.G.load64(RAX, RBP, off); cx.G.load64(RDX, RBP, off+8)
 			} else if u != 0 && cx.Env.Types[u].Kind == gotype.TKSlice {
 				cx.G.load64(RAX, RBP, off); cx.G.load64(RDX, RBP, off+8); cx.G.load64(RCX, RBP, off+16)
@@ -1619,7 +1885,7 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 		ty := cx.Env.DefaultType(cx.Env.NodeType[en])
 		cx.emitLValueAddr(en)
 		cx.G.movRR(R8, RAX)
-		if cx.Env.IsString(ty) {
+		if cx.Env.IsString(ty) || cx.Env.IsIface(ty) {
 			cx.G.load64(RAX, R8, 0); cx.G.load64(RDX, R8, 8)
 		} else if cx.Env.Types[cx.Env.Under(ty)].Kind == gotype.TKSlice {
 			cx.G.load64(RAX, R8, 0); cx.G.load64(RDX, R8, 8); cx.G.load64(RCX, R8, 16)
@@ -1629,9 +1895,40 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 		cx.G.depth--
 		return
 	}
+	if n.Kind == goast.NKTypeAssert {
+		tgtTy := cx.Env.DefaultType(cx.Env.NodeType[en])
+		cx.emitExpr(n.A) // rax = dynTypeID, rdx = dataWord
+		failLbl := cx.G.newLabel()
+		doneLbl := cx.G.newLabel()
+		cx.G.cmpRI(RAX, i32(tgtTy))
+		cx.G.jccLabel(CCNe, failLbl)
+		if cx.Env.IsString(tgtTy) {
+			// Boxed string ptr is in RDX
+			cx.G.load64(RAX, RDX, 0)
+			cx.G.load64(RDX, RDX, 8)
+		} else {
+			cx.G.movRR(RAX, RDX)
+			cx.G.movRI64(RDX, 1) // ok = true
+		}
+		cx.G.jmpLabel(doneLbl)
+		cx.G.bindLabel(failLbl)
+		cx.G.movRI64(RAX, 0)
+		cx.G.movRI64(RDX, 0) // ok = false
+		cx.G.bindLabel(doneLbl)
+		cx.G.depth--
+		return
+	}
 	if n.Kind == goast.NKIndex {
 		bt := cx.Env.DefaultType(cx.Env.NodeType[n.A])
-		if cx.Env.IsString(bt) {
+		ub := cx.Env.Under(bt)
+		if ub != 0 && cx.Env.Types[ub].Kind == gotype.TKMap {
+			cx.emitExpr(n.A)
+			cx.G.pushR(RAX)
+			cx.emitMapKey(n.A, n.B) // rax=kLo, rdx=kHi
+			cx.G.movRR(RSI, RAX)
+			cx.G.popR(RDI)
+			cx.G.callTarget(RtMapGet) // returns rax=val, rdx=ok
+		} else if cx.Env.IsString(bt) {
 			cx.emitExpr(n.A)
 			cx.G.pushR(RAX); cx.G.pushR(RDX)
 			cx.emitExpr(n.B)
@@ -1653,7 +1950,11 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			ty := cx.Env.DefaultType(cx.Env.NodeType[en])
 			cx.emitLValueAddr(en)
 			cx.G.movRR(R8, RAX)
-			cx.loadScalar(RAX, R8, 0, ty)
+			if cx.Env.IsString(ty) || cx.Env.IsIface(ty) {
+				cx.G.load64(RAX, R8, 0); cx.G.load64(RDX, R8, 8)
+			} else {
+				cx.loadScalar(RAX, R8, 0, ty)
+			}
 		}
 		cx.G.depth--
 		return
@@ -1714,14 +2015,54 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 				cx.G.callTarget(RtRegionAlloc)
 				cx.G.pushR(RAX)
 				for i := u32(0); i < cnt; i++ {
-					cx.emitExpr(cx.Tr.List[n.B+i])
-					cx.G.load64(R8, RSP, 0)
-					cx.storeScalar(R8, i32(i*elemSz), RAX, elemTy)
+					el := cx.Tr.List[n.B+i]
+					if cx.Env.IsIface(elemTy) {
+						cx.emitBoxToIface(el)
+						cx.G.load64(R8, RSP, 0)
+						cx.G.store64(R8, i32(i*elemSz), RAX)
+						cx.G.store64(R8, i32(i*elemSz+8), RDX)
+					} else if cx.Env.IsString(elemTy) {
+						cx.emitExpr(el)
+						cx.G.load64(R8, RSP, 0)
+						cx.G.store64(R8, i32(i*elemSz), RAX)
+						cx.G.store64(R8, i32(i*elemSz+8), RDX)
+					} else {
+						cx.emitExpr(el)
+						cx.G.load64(R8, RSP, 0)
+						cx.storeScalar(R8, i32(i*elemSz), RAX, elemTy)
+					}
 				}
 				cx.G.popR(RAX)
 				cx.G.movRI64(RDX, u64(cnt))
 				cx.G.movRI64(RCX, u64(cnt))
 			}
+		} else if u != 0 && cx.Env.Types[u].Kind == gotype.TKMap {
+			isStrK := cx.Env.IsString(cx.Env.Types[u].A)
+			var sk u64 = 0
+			if isStrK { sk = 1 }
+			cx.G.movRI64(RDI, sk)
+			cx.G.callTarget(RtMapNew)
+			mOff := cx.G.allocLocal(8)
+			kLoOff := cx.G.allocLocal(8)
+			kHiOff := cx.G.allocLocal(8)
+			cx.G.store64(RBP, mOff, RAX)
+			for i := u32(0); i < n.C; i++ {
+				el := cx.Tr.List[n.B+i]
+				kv := cx.Tr.Nodes[el]
+				if kv.Kind == goast.NKKeyVal {
+					cx.emitExpr(kv.A)
+					if !isStrK { cx.G.movRI64(RDX, 0) }
+					cx.G.store64(RBP, kLoOff, RAX)
+					cx.G.store64(RBP, kHiOff, RDX)
+					cx.emitExpr(kv.B)
+					cx.G.movRR(RCX, RAX)
+					cx.G.load64(RDI, RBP, mOff)
+					cx.G.load64(RSI, RBP, kLoOff)
+					cx.G.load64(RDX, RBP, kHiOff)
+					cx.G.callTarget(RtMapSet)
+				}
+			}
+			cx.G.load64(RAX, RBP, mOff)
 		}
 		cx.G.depth--
 		return
@@ -1754,6 +2095,13 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			ua := cx.Env.Under(at)
 			if ua != 0 && cx.Env.Types[ua].Kind == gotype.TKArray {
 				cx.G.movRI64(RAX, u64(cx.Env.Types[ua].B))
+			} else if ua != 0 && cx.Env.Types[ua].Kind == gotype.TKMap {
+				cx.emitExpr(a0)
+				nilLbl := cx.G.newLabel()
+				cx.G.testRR(RAX, RAX)
+				cx.G.jccLabel(CCEq, nilLbl)
+				cx.G.load64(RAX, RAX, 16) // Map.len at offset 16
+				cx.G.bindLabel(nilLbl)
 			} else {
 				cx.emitExpr(a0)
 				cx.G.movRR(RAX, RDX) // len is in RDX for both string and slice!
@@ -1772,9 +2120,20 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			}
 			return
 		}
-		if bi == gotype.BiMake && n.C >= 2 {
-			slTy := cx.Env.NodeType[en]
-			elemTy := cx.Env.Types[cx.Env.Under(slTy)].A
+		if bi == gotype.BiMake && n.C >= 1 {
+			mkTy := cx.Env.NodeType[en]
+			um := cx.Env.Under(mkTy)
+			if um != 0 && cx.Env.Types[um].Kind == gotype.TKMap {
+				var sk u64 = 0
+				if cx.Env.IsString(cx.Env.Types[um].A) { sk = 1 }
+				cx.G.movRI64(RDI, sk)
+				cx.G.callTarget(RtMapNew)
+				return
+			}
+			if n.C < 2 {
+				return
+			}
+			elemTy := cx.Env.Types[um].A
 			elemSz := cx.Env.SizeOf(elemTy)
 			lOff := cx.G.allocLocal(8)
 			cOff := cx.G.allocLocal(8)
@@ -1792,6 +2151,17 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			cx.G.callTarget(RtRegionAlloc)
 			cx.G.load64(RDX, RBP, lOff)
 			cx.G.load64(RCX, RBP, cOff)
+			return
+		}
+		if bi == gotype.BiDelete && n.C == 2 {
+			mNode := cx.Tr.List[n.B]
+			kNode := cx.Tr.List[n.B+1]
+			cx.emitExpr(mNode)
+			cx.G.pushR(RAX)
+			cx.emitMapKey(mNode, kNode)
+			cx.G.movRR(RSI, RAX)
+			cx.G.popR(RDI)
+			cx.G.callTarget(RtMapDelete)
 			return
 		}
 		if bi == gotype.BiNew && n.C == 1 {
@@ -1847,13 +2217,34 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 				cx.G.store64(RBP, pOff, R9)
 				cx.G.bindLabel(okLbl)
 				// Store new element at ptr + len*elemSz
-				cx.emitExpr(cx.Tr.List[n.B+k])
-				cx.G.load64(R8, RBP, lOff)
-				cx.G.movRI64(R9, u64(elemSz))
-				cx.G.imulRR(R8, R9)
-				cx.G.load64(R10, RBP, pOff)
-				cx.G.addRR(R10, R8)
-				cx.storeScalar(R10, 0, RAX, elemTy)
+				elNode := cx.Tr.List[n.B+k]
+				if cx.Env.IsIface(elemTy) {
+					cx.emitBoxToIface(elNode)
+					cx.G.load64(R8, RBP, lOff)
+					cx.G.movRI64(R9, u64(elemSz))
+					cx.G.imulRR(R8, R9)
+					cx.G.load64(R10, RBP, pOff)
+					cx.G.addRR(R10, R8)
+					cx.G.store64(R10, 0, RAX)
+					cx.G.store64(R10, 8, RDX)
+				} else if cx.Env.IsString(elemTy) {
+					cx.emitExpr(elNode)
+					cx.G.load64(R8, RBP, lOff)
+					cx.G.movRI64(R9, u64(elemSz))
+					cx.G.imulRR(R8, R9)
+					cx.G.load64(R10, RBP, pOff)
+					cx.G.addRR(R10, R8)
+					cx.G.store64(R10, 0, RAX)
+					cx.G.store64(R10, 8, RDX)
+				} else {
+					cx.emitExpr(elNode)
+					cx.G.load64(R8, RBP, lOff)
+					cx.G.movRI64(R9, u64(elemSz))
+					cx.G.imulRR(R8, R9)
+					cx.G.load64(R10, RBP, pOff)
+					cx.G.addRR(R10, R8)
+					cx.storeScalar(R10, 0, RAX, elemTy)
+				}
 				cx.G.load64(R8, RBP, lOff)
 				cx.G.addRI(R8, 1)
 				cx.G.store64(RBP, lOff, R8)
@@ -1886,6 +2277,87 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 				return
 			}
 		}
+		return
+	}
+
+	// 3b. Interface method call: Whole-Program Devirtualization (1 impl -> direct call!)
+	// or Inline Type-ID Polymorphic Dispatch (N impls -> direct branch table, ZERO vtable!)
+	if callee.Kind == goast.NKSelector && cx.Env.NodeIfaceMeth[n.A] != 0 {
+		methName := cx.Env.NodeIfaceMeth[n.A]
+		ifaceTy := cx.Env.DefaultType(cx.Env.NodeType[callee.A])
+		var impls [32]u32
+		nImpl := cx.Env.GetIfaceImpls(ifaceTy, impls[:])
+		if nImpl == 0 {
+			return
+		}
+		// Evaluate interface value (RAX=typeID, RDX=dataWord)
+		tidOff := cx.G.allocLocal(8)
+		datOff := cx.G.allocLocal(8)
+		cx.emitExpr(callee.A)
+		cx.G.store64(RBP, tidOff, RAX)
+		cx.G.store64(RBP, datOff, RDX)
+
+		// Compute outgoing arg layout (receiver slot = 8 bytes for ptr/scalar; args follow)
+		mSig := cx.Env.Types[cx.Env.NodeType[n.A]]
+		var argOffs [33]i32
+		var argTys [33]u32
+		var totalArg i32 = 8
+		argOffs[0] = 0
+		aIdx := usize(1)
+		for i := u32(0); i < mSig.B && aIdx < 33; i++ {
+			pty := cx.Env.TypeList[mSig.A+i]
+			psz := (cx.Env.SizeOf(pty) + 7) & ^u32(7)
+			if psz < 8 { psz = 8 }
+			argOffs[aIdx] = totalArg
+			argTys[aIdx] = pty
+			totalArg += i32(psz)
+			aIdx++
+		}
+		outBytes := (totalArg + 15) & ^i32(15)
+		cx.G.subRI(RSP, outBytes)
+		cx.G.load64(RAX, RBP, datOff)
+		cx.G.store64(RSP, 0, RAX)
+		for i := u32(0); i < n.C && usize(i+1) < aIdx; i++ {
+			aNode := cx.Tr.List[n.B+i]
+			pty := argTys[i+1]
+			poff := argOffs[i+1]
+			if cx.Env.IsString(pty) {
+				cx.emitExpr(aNode)
+				cx.G.store64(RSP, poff, RAX); cx.G.store64(RSP, poff+8, RDX)
+			} else if cx.Env.IsIface(pty) {
+				cx.emitBoxToIface(aNode)
+				cx.G.store64(RSP, poff, RAX); cx.G.store64(RSP, poff+8, RDX)
+			} else {
+				cx.emitExpr(aNode)
+				cx.G.store64(RSP, poff, RAX)
+			}
+		}
+		if nImpl == 1 {
+			// MONOMORPHIC DEVIRTUALIZATION: direct static call, ZERO indirect branch!
+			msym := cx.Env.LookupMethod(impls[0], methName)
+			if msym != 0 {
+				cx.G.DevirtCallCount++
+				cx.G.callTarget(msym)
+			}
+		} else {
+			// POLYMORPHIC INLINE TYPE-ID DISPATCH (direct calls, CPU branch-predictor friendly!)
+			doneLbl := cx.G.newLabel()
+			for k := usize(0); k < nImpl; k++ {
+				msym := cx.Env.LookupMethod(impls[k], methName)
+				if msym == 0 {
+					continue
+				}
+				nextLbl := cx.G.newLabel()
+				cx.G.load64(R11, RBP, tidOff)
+				cx.G.cmpRI(R11, i32(impls[k]))
+				cx.G.jccLabel(CCNe, nextLbl)
+				cx.G.callTarget(msym)
+				cx.G.jmpLabel(doneLbl)
+				cx.G.bindLabel(nextLbl)
+			}
+			cx.G.bindLabel(doneLbl)
+		}
+		cx.G.addRI(RSP, outBytes)
 		return
 	}
 
@@ -1958,6 +2430,10 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 			u := cx.Env.Under(pty)
 			if cx.Env.IsString(pty) {
 				cx.emitExpr(aNode)
+				cx.G.store64(RSP, poff, RAX)
+				cx.G.store64(RSP, poff+8, RDX)
+			} else if cx.Env.IsIface(pty) {
+				cx.emitBoxToIface(aNode)
 				cx.G.store64(RSP, poff, RAX)
 				cx.G.store64(RSP, poff+8, RDX)
 			} else if u != 0 && cx.Env.Types[u].Kind == gotype.TKSlice {

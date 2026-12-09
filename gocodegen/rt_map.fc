@@ -1,0 +1,380 @@
+// Zero-GC Open-Addressing Hash Map Runtime (emitted directly as x86-64 machine code).
+// Supports both integer keys (`map[int]V`) and string keys (`map[string]V`) with
+// O(1) lookup/insert/delete, `len(m)`, `for k, v := range m`, and zero tracing GC!
+package gocodegen pure
+
+const (
+	RtMapNew    u32 = 0x1000B
+	RtMapGet    u32 = 0x1000C
+	RtMapSet    u32 = 0x1000D
+	RtMapDelete u32 = 0x1000E
+	RtMapHash   u32 = 0x1000F
+	RtMapGrow   u32 = 0x10010
+)
+
+// Map Header (32 bytes in Tier-1 Region):
+//   [0..8)   entries *Entry  (cap * 32 bytes)
+//   [8..16)  cap             (power of 2; initial 256)
+//   [16..24) count           (live entries; `len(m)` reads [m+16])
+//   [24..32) isStrKey        (0=int64, 1=string)
+//
+// Entry (32 bytes):
+//   [0..8)   state           (0=empty, 1=occupied, 2=tombstone)
+//   [8..16)  key             (int64 or string ptr)
+//   [16..24) keyLen          (0 or string len)
+//   [24..32) val             (64-bit value)
+
+func (g *CodeGen) emitMapRuntime() {
+	// 1. _zg_map_hash(rdi=key, rsi=keyLen, rdx=isStrKey) -> rax=hash
+	g.RtOff[RtMapHash-RtStart] = u32(g.CodeLen)
+	mhOff := u32(g.CodeLen)
+	g.testRR(RDX, RDX)
+	strHashLbl := g.newLabel()
+	g.jccLabel(CCNe, strHashLbl)
+	// Integer hash: rax = (rdi * 0x9E3779B97F4A7C15) ^ (rdi >> 16)
+	g.movRR(RAX, RDI)
+	g.movRI64(RCX, 0x9E3779B97F4A7C15)
+	g.imulRR(RAX, RCX)
+	g.movRR(RCX, RAX)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE9); g.emit1(32) // shr rcx, 32
+	g.xorRR(RAX, RCX)
+	g.ret()
+	// String FNV-1a hash: rdi=ptr, rsi=len
+	g.bindLabel(strHashLbl)
+	g.movRI64(RAX, 14695981039346656037)
+	g.movRI64(R8, 1099511628211)
+	g.movRI64(RCX, 0)
+	sLoop := g.newLabel()
+	sDone := g.newLabel()
+	g.bindLabel(sLoop)
+	g.cmpRR(RCX, RSI)
+	g.jccLabel(CCAe, sDone)
+	g.movRR(R9, RDI)
+	g.addRR(R9, RCX)
+	g.loadU8(R10, R9, 0)
+	g.xorRR(RAX, R10)
+	g.imulRR(RAX, R8)
+	g.addRI(RCX, 1)
+	g.jmpLabel(sLoop)
+	g.bindLabel(sDone)
+	g.ret()
+	g.recordFuncRec(RtMapHash, mhOff, u32(g.CodeLen), const []byte("runtime.map_hash"), 0, 0)
+
+	// 2. _zg_map_new(rdi=isStrKey) -> rax=*Map
+	g.RtOff[RtMapNew-RtStart] = u32(g.CodeLen)
+	mnOff := u32(g.CodeLen)
+	g.pushR(RBP); g.movRR(RBP, RSP)
+	g.pushR(RDI) // -8(rbp) = isStrKey
+	g.movRI64(RDI, 32)
+	g.callTarget(RtRegionAlloc)
+	g.pushR(RAX) // -16(rbp) = map header
+	// Allocate 16 * 32 = 512 bytes of zeroed entries (auto-grows 2x on load >= 50%)
+	g.movRI64(RDI, 16*32)
+	g.callTarget(RtRegionAlloc)
+	g.load64(R8, RBP, -16) // header
+	g.store64(R8, 0, RAX)  // entries
+	g.movRI64(RCX, 16)
+	g.store64(R8, 8, RCX)  // cap = 16
+	g.movRI64(RCX, 0)
+	g.store64(R8, 16, RCX) // count = 0
+	g.load64(RCX, RBP, -8)
+	g.store64(R8, 24, RCX) // isStrKey
+	g.movRR(RAX, R8)
+	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
+	g.recordFuncRec(RtMapNew, mnOff, u32(g.CodeLen), const []byte("runtime.map_new"), 0, 0)
+
+	// 3. _zg_map_get(rdi=m, rsi=key, rdx=keyLen) -> (rax=val, rdx=ok)
+	g.RtOff[RtMapGet-RtStart] = u32(g.CodeLen)
+	mgOff := u32(g.CodeLen)
+	g.pushR(RBP); g.movRR(RBP, RSP)
+	g.pushR(RDI) // -8: m
+	g.pushR(RSI) // -16: key
+	g.pushR(RDX) // -24: keyLen
+	g.testRR(RDI, RDI)
+	mgNotFound := g.newLabel()
+	g.jccLabel(CCEq, mgNotFound)
+	// hash(key, keyLen, m.isStrKey)
+	g.load64(R8, RDI, 24) // isStrKey
+	g.movRR(RDI, RSI)
+	g.movRR(RSI, RDX)
+	g.movRR(RDX, R8)
+	g.callTarget(RtMapHash)
+	// slot = hash & (cap - 1); probe up to cap
+	g.load64(R8, RBP, -8) // m
+	g.load64(R9, R8, 8)   // cap
+	g.movRR(R10, R9)
+	g.subRI(R10, 1)       // mask
+	g.andRR(RAX, R10)     // idx
+	g.movRI64(R11, 0)     // step
+	mgLoop := g.newLabel()
+	mgNext := g.newLabel()
+	g.bindLabel(mgLoop)
+	g.cmpRR(R11, R9)
+	g.jccLabel(CCAe, mgNotFound)
+	// entry = m.entries + idx*32
+	g.movRR(RCX, RAX)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE1); g.emit1(5) // shl rcx, 5
+	g.load64(R12, R8, 0)
+	g.addRR(R12, RCX) // entry ptr
+	g.load64(RCX, R12, 0) // state
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCEq, mgNotFound) // empty -> not found
+	g.cmpRI(RCX, 1)
+	g.jccLabel(CCNe, mgNext) // tombstone -> continue
+	// Compare entry key with query key
+	g.load64(RCX, R8, 24) // isStrKey
+	g.testRR(RCX, RCX)
+	mgStrCmp := g.newLabel()
+	mgMatched := g.newLabel()
+	g.jccLabel(CCNe, mgStrCmp)
+	// Int key compare
+	g.load64(RCX, R12, 8)
+	g.load64(RDX, RBP, -16)
+	g.cmpRR(RCX, RDX)
+	g.jccLabel(CCEq, mgMatched)
+	g.jmpLabel(mgNext)
+	// String key compare
+	g.bindLabel(mgStrCmp)
+	g.load64(RCX, R12, 16)  // entry keyLen
+	g.load64(RDX, RBP, -24) // query keyLen
+	g.cmpRR(RCX, RDX)
+	g.jccLabel(CCNe, mgNext)
+	g.load64(RDI, R12, 8)   // entry ptr
+	g.load64(RSI, RBP, -16) // query ptr
+	// repe cmpsb (rcx = len)
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCEq, mgMatched)
+	g.emit1(0xFC) // cld
+	g.emit1(0xF3); g.emit1(0xA6) // repe cmpsb
+	g.jccLabel(CCEq, mgMatched)
+	g.bindLabel(mgNext)
+	g.addRI(RAX, 1)
+	g.andRR(RAX, R10)
+	g.addRI(R11, 1)
+	g.jmpLabel(mgLoop)
+
+	g.bindLabel(mgMatched)
+	g.load64(RAX, R12, 24) // val
+	g.movRI64(RDX, 1)      // ok = true
+	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
+
+	g.bindLabel(mgNotFound)
+	g.movRI64(RAX, 0)
+	g.movRI64(RDX, 0)
+	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
+	g.recordFuncRec(RtMapGet, mgOff, u32(g.CodeLen), const []byte("runtime.map_get"), 0, 0)
+
+	// 4. _zg_map_set(rdi=m, rsi=key, rdx=keyLen, rcx=val)
+	g.RtOff[RtMapSet-RtStart] = u32(g.CodeLen)
+	msOff := u32(g.CodeLen)
+	g.pushR(RBP); g.movRR(RBP, RSP)
+	g.pushR(RDI) // -8: m
+	g.pushR(RSI) // -16: key
+	g.pushR(RDX) // -24: keyLen
+	g.pushR(RCX) // -32: val
+	g.testRR(RDI, RDI)
+	msDone := g.newLabel()
+	g.jccLabel(CCEq, msDone)
+	g.load64(R8, RDI, 24) // isStrKey
+	g.movRR(RDI, RSI)
+	g.movRR(RSI, RDX)
+	g.movRR(RDX, R8)
+	g.callTarget(RtMapHash)
+	g.load64(R8, RBP, -8) // m
+	g.load64(R9, R8, 8)   // cap
+	g.movRR(R10, R9)
+	g.subRI(R10, 1)       // mask
+	g.andRR(RAX, R10)     // idx
+	g.movRI64(R11, 0)     // step
+	g.movRI64(R13, 0)     // firstTombstone = 0
+	msLoop := g.newLabel()
+	msNext := g.newLabel()
+	msInsert := g.newLabel()
+	msUpdate := g.newLabel()
+	msStrCmp := g.newLabel()
+	g.bindLabel(msLoop)
+	g.cmpRR(R11, R9)
+	g.jccLabel(CCAe, msDone)
+	g.movRR(RCX, RAX)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE1); g.emit1(5) // shl rcx, 5
+	g.load64(R12, R8, 0)
+	g.addRR(R12, RCX) // entry ptr
+	g.load64(RCX, R12, 0) // state
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCEq, msInsert) // empty -> insert here (or at firstTombstone)
+	g.cmpRI(RCX, 2)
+	msNotTomb := g.newLabel()
+	g.jccLabel(CCNe, msNotTomb)
+	g.testRR(R13, R13)
+	g.jccLabel(CCNe, msNext)
+	g.movRR(R13, R12)
+	g.jmpLabel(msNext)
+	g.bindLabel(msNotTomb)
+	// Occupied: check if same key
+	g.load64(RCX, R8, 24)
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCNe, msStrCmp)
+	g.load64(RCX, R12, 8)
+	g.load64(RDX, RBP, -16)
+	g.cmpRR(RCX, RDX)
+	g.jccLabel(CCEq, msUpdate)
+	g.jmpLabel(msNext)
+	g.bindLabel(msStrCmp)
+	g.load64(RCX, R12, 16)
+	g.load64(RDX, RBP, -24)
+	g.cmpRR(RCX, RDX)
+	g.jccLabel(CCNe, msNext)
+	g.load64(RDI, R12, 8)
+	g.load64(RSI, RBP, -16)
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCEq, msUpdate)
+	g.emit1(0xFC); g.emit1(0xF3); g.emit1(0xA6)
+	g.jccLabel(CCEq, msUpdate)
+	g.bindLabel(msNext)
+	g.addRI(RAX, 1)
+	g.andRR(RAX, R10)
+	g.addRI(R11, 1)
+	g.jmpLabel(msLoop)
+
+	g.bindLabel(msInsert)
+	g.testRR(R13, R13)
+	msUseCur := g.newLabel()
+	g.jccLabel(CCEq, msUseCur)
+	g.movRR(R12, R13)
+	g.bindLabel(msUseCur)
+	g.movRI64(RCX, 1)
+	g.store64(R12, 0, RCX) // state = occupied
+	g.load64(RCX, RBP, -16); g.store64(R12, 8, RCX)  // key
+	g.load64(RCX, RBP, -24); g.store64(R12, 16, RCX) // keyLen
+	g.load64(RCX, RBP, -32); g.store64(R12, 24, RCX) // val
+	g.load64(RCX, R8, 16)
+	g.addRI(RCX, 1)
+	g.store64(R8, 16, RCX) // m.count++
+	// Auto-grow 2x if count*2 >= cap
+	g.addRR(RCX, RCX)
+	g.load64(RDX, R8, 8) // cap
+	g.cmpRR(RCX, RDX)
+	g.jccLabel(CCLt, msDone)
+	g.movRR(RDI, R8)
+	g.callTarget(RtMapGrow)
+	g.jmpLabel(msDone)
+
+	g.bindLabel(msUpdate)
+	g.load64(RCX, RBP, -32)
+	g.store64(R12, 24, RCX) // val = newVal
+
+	g.bindLabel(msDone)
+	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
+	g.recordFuncRec(RtMapSet, msOff, u32(g.CodeLen), const []byte("runtime.map_set"), 0, 0)
+
+	// 5. _zg_map_delete(rdi=m, rsi=key, rdx=keyLen)
+	g.RtOff[RtMapDelete-RtStart] = u32(g.CodeLen)
+	mdOff := u32(g.CodeLen)
+	g.pushR(RBP); g.movRR(RBP, RSP)
+	g.pushR(RDI); g.pushR(RSI); g.pushR(RDX)
+	mdDone := g.newLabel()
+	g.testRR(RDI, RDI)
+	g.jccLabel(CCEq, mdDone)
+	g.load64(R8, RDI, 24)
+	g.movRR(RDI, RSI); g.movRR(RSI, RDX); g.movRR(RDX, R8)
+	g.callTarget(RtMapHash)
+	g.load64(R8, RBP, -8)
+	g.load64(R9, R8, 8)
+	g.movRR(R10, R9); g.subRI(R10, 1)
+	g.andRR(RAX, R10)
+	g.movRI64(R11, 0)
+	mdLoop := g.newLabel()
+	mdNext := g.newLabel()
+	mdStrCmp := g.newLabel()
+	mdHit := g.newLabel()
+	g.bindLabel(mdLoop)
+	g.cmpRR(R11, R9)
+	g.jccLabel(CCAe, mdDone)
+	g.movRR(RCX, RAX)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE1); g.emit1(5)
+	g.load64(R12, R8, 0); g.addRR(R12, RCX)
+	g.load64(RCX, R12, 0)
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCEq, mdDone)
+	g.cmpRI(RCX, 1)
+	g.jccLabel(CCNe, mdNext)
+	g.load64(RCX, R8, 24)
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCNe, mdStrCmp)
+	g.load64(RCX, R12, 8); g.load64(RDX, RBP, -16)
+	g.cmpRR(RCX, RDX)
+	g.jccLabel(CCEq, mdHit)
+	g.jmpLabel(mdNext)
+	g.bindLabel(mdStrCmp)
+	g.load64(RCX, R12, 16); g.load64(RDX, RBP, -24)
+	g.cmpRR(RCX, RDX)
+	g.jccLabel(CCNe, mdNext)
+	g.load64(RDI, R12, 8); g.load64(RSI, RBP, -16)
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCEq, mdHit)
+	g.emit1(0xFC); g.emit1(0xF3); g.emit1(0xA6)
+	g.jccLabel(CCEq, mdHit)
+	g.bindLabel(mdNext)
+	g.addRI(RAX, 1); g.andRR(RAX, R10); g.addRI(R11, 1)
+	g.jmpLabel(mdLoop)
+
+	g.bindLabel(mdHit)
+	g.movRI64(RCX, 2)
+	g.store64(R12, 0, RCX) // tombstone
+	g.load64(RCX, R8, 16)
+	g.subRI(RCX, 1)
+	g.store64(R8, 16, RCX) // m.count--
+	g.bindLabel(mdDone)
+	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
+	g.recordFuncRec(RtMapDelete, mdOff, u32(g.CodeLen), const []byte("runtime.map_delete"), 0, 0)
+
+	// 6. _zg_map_grow(rdi=m): double capacity & rehash all live entries
+	g.RtOff[RtMapGrow-RtStart] = u32(g.CodeLen)
+	mgwOff := u32(g.CodeLen)
+	g.pushR(RBP); g.movRR(RBP, RSP)
+	g.subRI(RSP, 48)
+	g.store64(RBP, -8, RDI)       // m
+	g.load64(RAX, RDI, 0)
+	g.store64(RBP, -16, RAX)      // oldEntries
+	g.load64(RCX, RDI, 8)
+	g.store64(RBP, -24, RCX)      // oldCap
+	g.addRR(RCX, RCX)             // newCap = oldCap * 2
+	g.store64(RBP, -32, RCX)      // newCap
+	g.movRR(RDI, RCX)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE7); g.emit1(5) // shl rdi, 5 (newCap * 32)
+	g.callTarget(RtRegionAlloc)   // rax = newEntries (zeroed)
+	g.load64(R8, RBP, -8)         // m
+	g.store64(R8, 0, RAX)         // m.entries = newEntries
+	g.load64(RCX, RBP, -32)
+	g.store64(R8, 8, RCX)         // m.cap = newCap
+	g.movRI64(RCX, 0)
+	g.store64(R8, 16, RCX)        // m.count = 0
+	g.store64(RBP, -40, RCX)      // i = 0
+	gwLoop := g.newLabel()
+	gwNext := g.newLabel()
+	gwDone := g.newLabel()
+	g.bindLabel(gwLoop)
+	g.load64(RAX, RBP, -40)       // i
+	g.load64(RCX, RBP, -24)       // oldCap
+	g.cmpRR(RAX, RCX)
+	g.jccLabel(CCAe, gwDone)
+	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE0); g.emit1(5) // shl rax, 5
+	g.load64(R8, RBP, -16)        // oldEntries
+	g.addRR(R8, RAX)              // entry = oldEntries + i*32
+	g.load64(RCX, R8, 0)          // state
+	g.cmpRI(RCX, 1)
+	g.jccLabel(CCNe, gwNext)
+	g.load64(RDI, RBP, -8)        // m
+	g.load64(RSI, R8, 8)          // key
+	g.load64(RDX, R8, 16)         // keyLen
+	g.load64(RCX, R8, 24)         // val
+	g.callTarget(RtMapSet)
+	g.bindLabel(gwNext)
+	g.load64(RAX, RBP, -40)
+	g.addRI(RAX, 1)
+	g.store64(RBP, -40, RAX)
+	g.jmpLabel(gwLoop)
+	g.bindLabel(gwDone)
+	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
+	g.recordFuncRec(RtMapGrow, mgwOff, u32(g.CodeLen), const []byte("runtime.map_grow"), 0, 0)
+}

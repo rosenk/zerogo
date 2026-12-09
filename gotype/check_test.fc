@@ -81,3 +81,64 @@ func TestGoTypecheckEscapeTiersBCEAndAudit(t *testing.T) {
 	t.Assert(t0 >= 1, "local &Point classified Tier 0 Stack")
 	t.Assert(t1 >= 2, "returned &p and make([]int, 4) classified Tier 1 Region")
 }
+
+func TestZeroGoCatchesMoreBugsThanGoBuild(t *testing.T) {
+	// 1. ZGO-E001: Unclosed resource implementing Close() -> compile error!
+	tPool.Reset(); tTree.Reset(); tEnv.Reset()
+	srcLeak := "package main\n" +
+		"type File struct { fd int }\n" +
+		"func (f *File) Close() { f.fd = -1 }\n" +
+		"func openFile() *File { f := File{fd: 3}; return &f }\n" +
+		"func main() { f := openFile(); _ = f.fd }\n"
+	fid1, _ := tPool.AddFile(const []byte("leak.go"), const []byte(srcLeak))
+	golex.Lex(&tPool, fid1, &tToks)
+	r1 := goast.ParseFile(&tPool, &tToks, &tTree, fid1)
+	CheckFile(&tPool, &tTree, &tEnv, r1)
+	t.Assert(tPool.HasErrors() && tEnv.LeakCount == 1, "ZGO-E001 caught forgotten f.Close()")
+
+	// 2. Properly closed via `defer f.Close()` -> ZERO errors!
+	tPool.Reset(); tTree.Reset(); tEnv.Reset()
+	srcOk := "package main\n" +
+		"type File struct { fd int }\n" +
+		"func (f *File) Close() { f.fd = -1 }\n" +
+		"func openFile() *File { f := File{fd: 3}; return &f }\n" +
+		"func main() { f := openFile(); defer f.Close(); _ = f.fd }\n"
+	fid2, _ := tPool.AddFile(const []byte("ok.go"), const []byte(srcOk))
+	golex.Lex(&tPool, fid2, &tToks)
+	r2 := goast.ParseFile(&tPool, &tToks, &tTree, fid2)
+	CheckFile(&tPool, &tTree, &tEnv, r2)
+	t.Assert(!tPool.HasErrors() && tEnv.LeakCount == 0, "defer f.Close() satisfies ZGO-E001")
+
+	// 3. ZGO-E002: Static out-of-bounds array index -> compile error!
+	tPool.Reset(); tTree.Reset(); tEnv.Reset()
+	srcOOB := "package main\nfunc main() { var a [4]int; _ = a[5] }\n"
+	fid3, _ := tPool.AddFile(const []byte("oob.go"), const []byte(srcOOB))
+	golex.Lex(&tPool, fid3, &tToks)
+	r3 := goast.ParseFile(&tPool, &tToks, &tTree, fid3)
+	CheckFile(&tPool, &tTree, &tEnv, r3)
+	t.Assert(tPool.HasErrors() && tEnv.StaticOOBCount == 1, "ZGO-E002 caught a[5] on [4]int")
+
+	// 4. ZGO-E003: Unsynchronized mutable capture in `go func()` -> compile error!
+	tPool.Reset(); tTree.Reset(); tEnv.Reset()
+	srcRace := "package main\nfunc main() { x := 0; go func() { x++ }() }\n"
+	fid4, _ := tPool.AddFile(const []byte("race.go"), const []byte(srcRace))
+	golex.Lex(&tPool, fid4, &tToks)
+	r4 := goast.ParseFile(&tPool, &tToks, &tTree, fid4)
+	CheckFile(&tPool, &tTree, &tEnv, r4)
+	t.Assert(tPool.HasErrors() && tEnv.RaceCount == 1, "ZGO-E003 caught goroutine data race on x++")
+
+	// 5. Interfaces + Whole-Program Devirtualization tracking!
+	tPool.Reset(); tTree.Reset(); tEnv.Reset()
+	srcIface := "package main\n" +
+		"type Shape interface { Area() int }\n" +
+		"type Rect struct { W, H int }\n" +
+		"func (r *Rect) Area() int { return r.W * r.H }\n" +
+		"func calc(s Shape) int { return s.Area() }\n" +
+		"func main() { r := Rect{W: 3, H: 4}; _ = calc(&r) }\n"
+	fid5, _ := tPool.AddFile(const []byte("iface.go"), const []byte(srcIface))
+	golex.Lex(&tPool, fid5, &tToks)
+	r5 := goast.ParseFile(&tPool, &tToks, &tTree, fid5)
+	CheckFile(&tPool, &tTree, &tEnv, r5)
+	t.Assert(!tPool.HasErrors(), "interface check passed")
+	t.AssertEqUint(u64(tEnv.IfaceImplCount), 1, "monomorphic Shape -> *Rect tracked for devirtualization")
+}

@@ -528,11 +528,32 @@ func (ps *Parser) parseType() u32 decreases(MaxParseDepth - ps.depth) {
 	} else if t.Kind == golex.TokInterface {
 		ps.adv()
 		ps.expect(golex.TokLBrace, "expected '{' after interface")
-		for step := u32(0); step < 256 && ps.cur().Kind != golex.TokRBrace && ps.cur().Kind != golex.TokEOF; step++ {
-			ps.adv()
+		var meths [64]u32
+		mCnt := usize(0)
+		for step := u32(0); step < 128 && ps.cur().Kind != golex.TokRBrace && ps.cur().Kind != golex.TokEOF; step++ {
+			ps.skipSemis()
+			if ps.cur().Kind == golex.TokRBrace || ps.cur().Kind == golex.TokEOF {
+				break
+			}
+			mt := ps.expect(golex.TokIdent, "expected interface method name")
+			if ps.cur().Kind == golex.TokLParen {
+				sig := ps.parseFuncSig()
+				if mCnt < len(meths) {
+					meths[mCnt] = ps.tr.AddNode(Node{
+						Kind: NKField,
+						File: mt.File,
+						Off:  mt.Off,
+						Name: mt.Str,
+						A:    sig,
+					})
+					mCnt++
+				}
+			}
+			ps.skipSemis()
 		}
 		ps.expect(golex.TokRBrace, "expected '}' after interface")
-		res = ps.tr.AddNode(Node{Kind: NKTypeIface, File: t.File, Off: t.Off})
+		ms, mc := ps.tr.PushList(meths[:mCnt])
+		res = ps.tr.AddNode(Node{Kind: NKTypeIface, File: t.File, Off: t.Off, A: ms, B: mc})
 	} else if t.Kind == golex.TokIdent {
 		ps.adv()
 		var pkg u32 = 0
