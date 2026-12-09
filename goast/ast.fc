@@ -49,6 +49,8 @@ const (
 	NKLabel       u8 = 45 // Name=labelStr, A=labeledStmt
 	NKGoto        u8 = 46 // Name=labelStr
 	NKFallthrough u8 = 47
+	NKSend        u8 = 48 // A=chanExpr, B=valExpr
+	NKSelect      u8 = 49 // A=caseStart, B=caseCount (NKCase with Flags=1, A=commStmt (0=default), C=stmtStart, D=stmtCount)
 
 	// Expressions
 	NKIdent       u8 = 50 // Name=identStr
@@ -152,7 +154,7 @@ func (t *Tree) cloneDepth(id u32, depth u32) u32 decreases(MaxParseDepth - depth
 		as, ac := t.cloneList(n.A, n.B, depth+1)
 		cs, cc := t.cloneList(n.C, n.D, depth+1)
 		n.A = as; n.B = ac; n.C = cs; n.D = cc
-	} else if k == NKTypeStruct || k == NKTypeIface || k == NKBlock || k == NKReturn {
+	} else if k == NKTypeStruct || k == NKTypeIface || k == NKBlock || k == NKReturn || k == NKSelect {
 		as, ac := t.cloneList(n.A, n.B, depth+1)
 		n.A = as; n.B = ac
 	} else if k == NKSwitch {
@@ -161,9 +163,14 @@ func (t *Tree) cloneDepth(id u32, depth u32) u32 decreases(MaxParseDepth - depth
 		cs, cc := t.cloneList(n.C, n.D, depth+1)
 		n.C = cs; n.D = cc
 	} else if k == NKCase {
-		as, ac := t.cloneList(n.A, n.B, depth+1)
+		if n.Flags == 1 {
+			n.A = t.cloneDepth(n.A, depth+1)
+		} else {
+			as, ac := t.cloneList(n.A, n.B, depth+1)
+			n.A = as; n.B = ac
+		}
 		cs, cc := t.cloneList(n.C, n.D, depth+1)
-		n.A = as; n.B = ac; n.C = cs; n.D = cc
+		n.C = cs; n.D = cc
 	} else if k == NKCall || k == NKCompLit {
 		n.A = t.cloneDepth(n.A, depth+1)
 		bs, bc := t.cloneList(n.B, n.C, depth+1)
@@ -183,7 +190,7 @@ func (t *Tree) cloneDepth(id u32, depth u32) u32 decreases(MaxParseDepth - depth
 		n.B = t.cloneDepth(n.B, depth+1)
 		n.C = t.cloneDepth(n.C, depth+1)
 		n.D = t.cloneDepth(n.D, depth+1)
-	} else if k == NKConstDecl || k == NKTypeArray || k == NKTypeMap || k == NKBinary || k == NKIndex || k == NKKeyVal || k == NKFuncLit || k == NKTypeAssert {
+	} else if k == NKConstDecl || k == NKTypeArray || k == NKTypeMap || k == NKBinary || k == NKIndex || k == NKKeyVal || k == NKFuncLit || k == NKTypeAssert || k == NKSend {
 		n.A = t.cloneDepth(n.A, depth+1)
 		n.B = t.cloneDepth(n.B, depth+1)
 	} else if k == NKTypeDecl || k == NKParam || k == NKField || k == NKTypePtr || k == NKTypeSlice || k == NKTypeChan || k == NKTypeFunc || k == NKIncDec || k == NKExprStmt || k == NKDefer || k == NKGo || k == NKUnary || k == NKSelector || k == NKLabel {

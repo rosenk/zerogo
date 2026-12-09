@@ -99,6 +99,7 @@ func CompilePackageFromMIR(p const *gopool.Pool, tr const *goast.Tree, env const
 	}
 	usesUtf8 := false
 	usesPanic := false
+	usesEffects := false
 	for ii := u32(0); ii < mir.InstCount; ii++ {
 		if mir.Insts[ii].Op == gomir.OpUtf8Next || mir.Insts[ii].Op == gomir.OpStrToBytes {
 			usesUtf8 = true
@@ -106,12 +107,18 @@ func CompilePackageFromMIR(p const *gopool.Pool, tr const *goast.Tree, env const
 		if (mir.Insts[ii].Op == gomir.OpDefer && mir.Insts[ii].Aux == 1) || (mir.Insts[ii].Op == gomir.OpBuiltin && mir.Insts[ii].Aux == gotype.BiPanic) {
 			usesPanic = true
 		}
+		if mir.Insts[ii].Op == gomir.OpEffect {
+			usesEffects = true
+		}
 	}
 	if usesUtf8 {
 		cg.emitUtf8Runtime()
 	}
 	if usesPanic {
 		cg.emitPanicRuntime()
+	}
+	if usesEffects {
+		cg.emitEffectRuntime()
 	}
 
 	mc := MirGenCtx{P: p, Tr: tr, Env: env, Mir: mir, G: cg}
@@ -1846,6 +1853,10 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 		mc.emitMirSyscall(ins)
 		return
 	}
+	if op == gomir.OpEffect {
+		mc.emitMirEffect(ins)
+		return
+	}
 	if op == gomir.OpDefer {
 		if ins.Aux == 1 && mc.curPanicOff != 0 {
 			// Push dynamic 16-byte {fnPtr, envPtr} closure onto this frame's defer buffer!
@@ -2657,5 +2668,87 @@ func (mc *MirGenCtx) emitMirSyscall(ins gomir.Inst) {
 		mc.G.store64(RBP, o0, RAX)
 		mc.G.store64(RBP, o0+8, RDX)
 		mc.G.store64(RBP, o1, R8)
+	}
+}
+
+func (mc *MirGenCtx) emitMirEffect(ins gomir.Inst) {
+	if ins.Aux == 1 && ins.C == 3 {
+		// contStart(contPtr uintptr, stackTop uintptr, fn func()) -> uint64
+		bufOff := mc.G.allocLocal(32)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B])
+		mc.G.store64(RBP, bufOff, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+1])
+		mc.G.store64(RBP, bufOff+8, RAX)
+		mc.loadValIface(mc.Mir.Args[ins.B+2]) // rax=fnPtr, rdx=envPtr
+		mc.G.store64(RBP, bufOff+16, RAX)
+		mc.G.store64(RBP, bufOff+24, RDX)
+		mc.G.load64(RDI, RBP, bufOff)
+		mc.G.load64(RSI, RBP, bufOff+8)
+		mc.G.load64(RDX, RBP, bufOff+16)
+		mc.G.load64(RCX, RBP, bufOff+24)
+		mc.G.callTarget(RtContStart)
+		o := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, o, RAX)
+	} else if ins.Aux == 2 && ins.C == 3 {
+		// contYield(op, arg0, arg1 uint64) -> uint64
+		bufOff := mc.G.allocLocal(24)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B])
+		mc.G.store64(RBP, bufOff, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+1])
+		mc.G.store64(RBP, bufOff+8, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+2])
+		mc.G.store64(RBP, bufOff+16, RAX)
+		mc.G.load64(RDI, RBP, bufOff)
+		mc.G.load64(RSI, RBP, bufOff+8)
+		mc.G.load64(RDX, RBP, bufOff+16)
+		mc.G.callTarget(RtContYield)
+		o := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, o, RAX)
+	} else if ins.Aux == 3 && ins.C == 2 {
+		// contResume(contPtr uintptr, resumeVal uint64) -> uint64
+		bufOff := mc.G.allocLocal(16)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B])
+		mc.G.store64(RBP, bufOff, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+1])
+		mc.G.store64(RBP, bufOff+8, RAX)
+		mc.G.load64(RDI, RBP, bufOff)
+		mc.G.load64(RSI, RBP, bufOff+8)
+		mc.G.callTarget(RtContResume)
+		o := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, o, RAX)
+	} else if ins.Aux == 4 && ins.C == 3 {
+		// memCopy(dst, src, n uintptr)
+		bufOff := mc.G.allocLocal(24)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B])
+		mc.G.store64(RBP, bufOff, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+1])
+		mc.G.store64(RBP, bufOff+8, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+2])
+		mc.G.store64(RBP, bufOff+16, RAX)
+		mc.G.load64(RDI, RBP, bufOff)
+		mc.G.load64(RSI, RBP, bufOff+8)
+		mc.G.load64(RCX, RBP, bufOff+16)
+		mc.G.repMovsb()
+	} else if ins.Aux == 5 && ins.C == 2 {
+		// memZero(dst, n uintptr)
+		bufOff := mc.G.allocLocal(16)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B])
+		mc.G.store64(RBP, bufOff, RAX)
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B+1])
+		mc.G.store64(RBP, bufOff+8, RAX)
+		mc.G.load64(RDI, RBP, bufOff)
+		mc.G.load64(RCX, RBP, bufOff+8)
+		mc.G.xorRR(RAX, RAX)
+		mc.G.repStosb()
+	} else if ins.Aux == 6 && ins.C == 1 {
+		// addrOfU64(p *uint64) -> uintptr
+		mc.loadValScalar(RAX, mc.Mir.Args[ins.B])
+		o := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, o, RAX)
+	} else if ins.Aux == 7 && ins.C == 1 {
+		// sliceDataPtr(b []byte) -> uintptr
+		mc.loadValSlice(mc.Mir.Args[ins.B]) // RAX = ptr, RDX = len, RCX = cap
+		o := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, o, RAX)
 	}
 }

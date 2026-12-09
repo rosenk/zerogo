@@ -53,6 +53,113 @@ func RunDeepVerification(p *gopool.Pool, env const *gotype.TypeEnv, m *Program) 
 	for fi := u32(0); fi < m.FuncCount; fi++ {
 		verifyFuncValueLattice(p, env, m, fi)
 	}
+
+	// 4. MIR-Level Dependent-Type Kernel Syscall ABI Contracts (`ZGO-E010`)
+	verifySyscallContracts(p, env, m)
+}
+
+// SyscallContractKind returns the Linux x86-64 kernel ABI dependent-type contract class:
+//   1 = produces linear handle (err == 0 => r1 >= 0 && Live(r1)): open, openat, socket, accept, accept4, epoll_create1, mmap
+//   2 = consumes linear handle (requires Live(a1), transitions Live -> Consumed): close, munmap, shmdt
+//   3 = buffer-bounded FD I/O (requires fd >= 0 && count >= 0, ensures 0 <= n <= count): read, write
+//   4 = sockaddr-bounded FD op (requires fd >= 0 && addrlen >= 16): bind, connect
+func SyscallContractKind(trap i64) u8 {
+	if trap == 2 || trap == 9 || trap == 41 || trap == 43 || trap == 257 || trap == 288 || trap == 291 {
+		return 1
+	}
+	if trap == 3 || trap == 11 || trap == 67 {
+		return 2
+	}
+	if trap == 0 || trap == 1 {
+		return 3
+	}
+	if trap == 42 || trap == 49 {
+		return 4
+	}
+	return 0
+}
+
+func checkSyscallContractArgs(p *gopool.Pool, m *Program, trap i64, hasA1 bool, a1 i64, hasA2 bool, a2 i64, hasA3 bool, a3 i64, file u16, off u32) {
+	kind := SyscallContractKind(trap)
+	if kind == 0 {
+		return
+	}
+	m.SyscallContracts++
+	if kind == 2 || kind == 3 || kind == 4 {
+		if trap != 11 && trap != 67 && hasA1 && a1 < 0 {
+			m.ContractViolations++
+			p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: negative file descriptor passed to kernel syscall")
+		}
+	}
+	if kind == 3 {
+		if hasA3 && a3 < 0 {
+			m.ContractViolations++
+			p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: negative buffer length in read/write")
+		}
+	} else if kind == 4 {
+		if hasA3 && a3 < 16 {
+			m.ContractViolations++
+			p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: sockaddr length < 16 bytes")
+		}
+	} else if trap == 9 || trap == 11 {
+		if hasA2 && a2 <= 0 {
+			m.ContractViolations++
+			p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: mmap/munmap length must be > 0")
+		}
+	}
+}
+
+func verifySyscallContracts(p *gopool.Pool, env const *gotype.TypeEnv, m *Program) {
+	_ = env
+	// 1. Identify direct OpSyscall sites AND thin wrapper functions forwarding param[0..3] -> OpSyscall(trap, a1, a2, a3)
+	var isSyscallForwarder [MaxFuncs]bool
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op != OpSyscall || ins.Aux != 0 || ins.C < 7 {
+					continue
+				}
+				trap, isC := findConstInFunc(m, fn, m.Args[ins.B])
+				if isC {
+					a1, ok1 := findConstInFunc(m, fn, m.Args[ins.B+1])
+					a2, ok2 := findConstInFunc(m, fn, m.Args[ins.B+2])
+					a3, ok3 := findConstInFunc(m, fn, m.Args[ins.B+3])
+					checkSyscallContractArgs(p, m, trap, ok1, a1, ok2, a2, ok3, a3, ins.File, ins.Off)
+				} else if fn.ParamCount >= 4 && traceLocalSymInFunc(m, fn, m.Args[ins.B]) == m.ParamSyms[fn.ParamStart] {
+					// Wrapper function forwarding (trap, a1, a2, a3, ...) directly to OpSyscall!
+					isSyscallForwarder[fi] = true
+				}
+			}
+		}
+	}
+	// 2. Interprocedural contract verification at call sites of OpSyscall-forwarding wrappers!
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op != OpCall || ins.A == 0 || usize(ins.A) >= gotype.MaxSyms || m.SymToFunc[ins.A] == 0 || ins.C < 4 {
+					continue
+				}
+				cfid := m.SymToFunc[ins.A] - 1
+				if !isSyscallForwarder[cfid] {
+					continue
+				}
+				trap, isC := findConstInFunc(m, fn, m.Args[ins.B])
+				if !isC {
+					continue
+				}
+				a1, ok1 := findConstInFunc(m, fn, m.Args[ins.B+1])
+				a2, ok2 := findConstInFunc(m, fn, m.Args[ins.B+2])
+				a3, ok3 := findConstInFunc(m, fn, m.Args[ins.B+3])
+				checkSyscallContractArgs(p, m, trap, ok1, a1, ok2, a2, ok3, a3, ins.File, ins.Off)
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -106,7 +213,7 @@ func inferTypestatePairs(env const *gotype.TypeEnv, m const *Program, out []Type
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == OpCall || ins.Op == OpCallIndirect || ins.Op == OpIfaceCall {
+				if (ins.Op == OpCall && ins.C > 0) || ins.Op == OpCallIndirect || ins.Op == OpIfaceCall {
 					hasCall = true
 				}
 				if ins.Op == OpStore {
@@ -853,7 +960,7 @@ func verifyFuncLoopProgress(p *gopool.Pool, env const *gotype.TypeEnv, m *Progra
 					loopFile = ins.File
 					loopOff = ins.Off
 				}
-				if ins.Op == OpFmtCall || ins.Op == OpCallIndirect || ins.Op == OpIfaceCall || ins.Op == OpGo || ins.Op == OpDefer || ins.Op == OpSyscall {
+				if ins.Op == OpFmtCall || ins.Op == OpCallIndirect || ins.Op == OpIfaceCall || ins.Op == OpGo || ins.Op == OpDefer || ins.Op == OpSyscall || ins.Op == OpEffect {
 					hasEffect = true
 				} else if ins.Op == OpBuiltin && ins.Aux == gotype.BiPanic {
 					hasEffect = true

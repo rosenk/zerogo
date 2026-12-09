@@ -37,6 +37,7 @@ const (
 	TKVoid       u8 = 14
 	TKIface      u8 = 15 // MethStart = A (in Fields), MethCount = B (16 bytes: {typeID, dataPtr})
 	TKMap        u8 = 16 // KeyTy = A, ValTy = B (8 bytes: *SwissMap)
+	TKChan       u8 = 17 // Elem = A, Flags: 1=send, 2=recv, 3=both (8 bytes: *Chan)
 
 	// Predeclared TypeIDs
 	TYInvalid    u32 = 0
@@ -88,6 +89,7 @@ const (
 	BiClear   u8 = 12
 	BiMin     u8 = 13
 	BiMax     u8 = 14
+	BiClose   u8 = 15
 
 	// ZeroGo Memory Engine Allocation Tiers
 	Tier0Stack  u8 = 0 // Proven non-escaping -> stack frame / caller slot (0 heap, 0 RC)
@@ -496,6 +498,19 @@ func (e *TypeEnv) MakeMap(key u32, val u32) u32 {
 	return e.AddType(Type{Kind: TKMap, Size: 8, Align: 8, A: key, B: val})
 }
 
+func (e *TypeEnv) MakeChan(elem u32, dir u8) u32 {
+	d := dir
+	if d == 0 {
+		d = 3
+	}
+	for i := u32(21); i < e.TypeCount; i++ {
+		if e.Types[i].Kind == TKChan && e.Types[i].A == elem && e.Types[i].Flags == d {
+			return i
+		}
+	}
+	return e.AddType(Type{Kind: TKChan, Flags: d, Size: 8, Align: 8, A: elem})
+}
+
 func (e const *TypeEnv) IsIface(tid u32) bool {
 	u := e.Under(tid)
 	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKIface
@@ -829,7 +844,7 @@ func (e const *TypeEnv) SameType(a u32, b u32) bool {
 	}
 	if b == TYUntypedNil {
 		ua := e.Under(a)
-		return ua != 0 && (e.Types[ua].Kind == TKPtr || e.Types[ua].Kind == TKSlice || e.Types[ua].Kind == TKFunc || e.Types[ua].Kind == TKIface || e.Types[ua].Kind == TKMap)
+		return ua != 0 && (e.Types[ua].Kind == TKPtr || e.Types[ua].Kind == TKSlice || e.Types[ua].Kind == TKFunc || e.Types[ua].Kind == TKIface || e.Types[ua].Kind == TKMap || e.Types[ua].Kind == TKChan)
 	}
 	ua := e.Under(a)
 	ub := e.Under(b)
@@ -849,6 +864,16 @@ func (e const *TypeEnv) SameType(a u32, b u32) bool {
 	}
 	if ta.Kind == TKArray && tb.Kind == TKArray {
 		return ta.B == tb.B && ta.A == tb.A
+	}
+	if ta.Kind == TKChan && tb.Kind == TKChan {
+		ea := e.Under(ta.A)
+		eb := e.Under(tb.A)
+		sameElem := ta.A == tb.A || ea == eb ||
+			(ea != 0 && eb != 0 && e.Types[ea].Kind == TKStruct && e.Types[ea].B == 0 && e.Types[eb].Kind == TKStruct && e.Types[eb].B == 0)
+		return sameElem && (ta.Flags == tb.Flags || ta.Flags == 3 || tb.Flags == 3)
+	}
+	if ta.Kind == TKStruct && tb.Kind == TKStruct && ta.B == 0 && tb.B == 0 {
+		return true
 	}
 	return false
 }
@@ -910,6 +935,11 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 		if n < len(dst) { n += e.formatElem(p, t.A, dst[n:]) }
 		if n < len(dst) { n += copy(dst[n:], const []byte("]")) }
 		if n < len(dst) { n += e.formatElem(p, t.B, dst[n:]) }
+		return n
+	}
+	if t.Kind == TKChan {
+		n := copy(dst, const []byte("chan "))
+		if n < len(dst) { n += e.formatElem(p, t.A, dst[n:]) }
 		return n
 	}
 	if t.Kind == TKIface {

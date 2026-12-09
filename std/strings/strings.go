@@ -299,6 +299,20 @@ func ContainsRune(s string, r rune) bool {
 	return IndexRune(s, r) >= 0
 }
 
+func TrimRight(s, cutset string) string {
+	if s == "" || cutset == "" {
+		return s
+	}
+	end := len(s)
+	for end > 0 {
+		if IndexByte(cutset, s[end-1]) < 0 {
+			break
+		}
+		end--
+	}
+	return s[:end]
+}
+
 func IndexAny(s, chars string) int {
 	if chars == "" {
 		return -1

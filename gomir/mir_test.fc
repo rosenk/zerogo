@@ -600,3 +600,40 @@ func main() {
 	t.Assert(hasConcat, "string += lowered to OpStrConcat")
 	t.Assert(hasBox, "forwarding multi-return call boxed concrete return into interface")
 }
+
+func TestChanSelectGoAndSyscallDependentContracts(t *testing.T) {
+	// 1. Channels (`chan T`, `<-chan T`, `make(chan)`, `<-`, `v, ok := <-ch`, `for range ch`, `close`, `select`)
+	srcChan := `package main
+func recvOnly(ch <-chan int) int {
+	select {
+	case v, ok := <-ch:
+		if ok {
+			return v
+		}
+		return -1
+	default:
+		return 0
+	}
+}
+func main() {
+	ch := make(chan int, 2)
+	ch <- 10
+	ch <- 20
+	close(ch)
+	sum := recvOnly(ch)
+	for x := range ch {
+		sum += x
+	}
+	_ = sum
+}
+`
+	analyzeSrc(srcChan, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(!tp.HasErrors(), "chan, <-chan, comma-ok recv, for-range chan, close, and select typecheck & lower cleanly")
+
+	// 2. MIR Syscall Dependent-Type Contract table check (SYS_close=3 consumes FD, SYS_openat=257 produces FD, SYS_read=0 bounded I/O, SYS_bind=49 sockaddr16)
+	t.Assert(gomir.SyscallContractKind(257) == 1, "SYS_openat produces linear FD")
+	t.Assert(gomir.SyscallContractKind(41) == 1, "SYS_socket produces linear FD")
+	t.Assert(gomir.SyscallContractKind(3) == 2, "SYS_close consumes linear FD")
+	t.Assert(gomir.SyscallContractKind(0) == 3, "SYS_read has buffer-bounded contract")
+	t.Assert(gomir.SyscallContractKind(49) == 4, "SYS_bind has 16-byte sockaddr contract")
+}

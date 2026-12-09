@@ -91,6 +91,7 @@ const (
 	BssArgc        u32 = 672
 	BssArgv        u32 = 680
 	BssEnvp        u32 = 688
+	BssCurCont     u32 = 696
 	BssUserStart   u32 = 704
 )
 
@@ -773,15 +774,54 @@ func (g *CodeGen) emitRuntimeEx(mainSym u32, hasInit bool) {
 	g.ret()
 	g.recordFuncRec(RtPrintBool, pbOff, u32(g.CodeLen), const []byte("runtime.print_bool"), 0, 0)
 
-	// 6. _zg_region_alloc(rdi=bytes) -> rax=zeroed 8-byte aligned pointer (O(1) Tier-1 bump!)
+	// 6. _zg_region_alloc(rdi=bytes) -> rax=zeroed 8-byte aligned pointer (O(1) Tier-1 bump + lazy mmap growth!)
 	g.RtOff[6] = u32(g.CodeLen)
 	raOff := u32(g.CodeLen)
 	g.addRI(RDI, 7)
 	g.emit1(0x48); g.emit1(0x83); g.emit1(0xE7); g.emit1(0xF8) // and rdi, -8
 	g.movBssAddr(R8, 0)
-	g.load64(R9, R8, 0)  // r9 = cur (saved return ptr)
+	g.load64(R9, R8, 0)  // r9 = cur
+	g.load64(R10, R8, 8) // r10 = end
 	g.movRR(RCX, R9)
 	g.addRR(RCX, RDI)
+	raFast := g.newLabel()
+	raGrow := g.newLabel()
+	g.testRR(R9, R9)
+	g.jccLabel(CCEq, raGrow)
+	g.cmpRR(RCX, R10)
+	g.jccLabel(CCBe, raFast)
+
+	g.bindLabel(raGrow)
+	// Lazy mmap a fresh 1 MiB (or larger if needed) anonymous region page
+	g.pushR(RDI)
+	g.movRI64(RSI, 1024*1024)
+	g.cmpRR(RDI, RSI)
+	raSzOk := g.newLabel()
+	g.jccLabel(CCBe, raSzOk)
+	g.movRR(RSI, RDI)
+	g.addRI(RSI, 4095)
+	g.movRI64(R8, ^u64(4095))
+	g.andRR(RSI, R8)
+	g.bindLabel(raSzOk)
+	g.pushR(RSI)
+	g.movRI64(RAX, 9)           // SYS_mmap
+	g.xorRR(RDI, RDI)           // addr = NULL
+	g.movRI64(RDX, 3)           // PROT_READ | PROT_WRITE
+	g.movRI64(R10, 0x22)        // MAP_PRIVATE | MAP_ANONYMOUS
+	g.movRI64(R8, ^u64(0))      // fd = -1
+	g.xorRR(R9, R9)             // offset = 0
+	g.syscall()
+	g.popR(RSI)
+	g.popR(RDI)
+	g.movRR(R9, RAX)
+	g.movRR(R10, RAX)
+	g.addRR(R10, RSI)
+	g.movBssAddr(R8, 0)
+	g.store64(R8, 8, R10) // new regionEnd
+	g.movRR(RCX, R9)
+	g.addRR(RCX, RDI)
+
+	g.bindLabel(raFast)
 	g.store64(R8, 0, RCX) // regionCur += alignedBytes
 	// Zero-fill allocated qwords via `rep stosq` (preserves Go zero-value safety across O(1) region rewinds!)
 	g.movRR(RCX, RDI)

@@ -12,6 +12,9 @@ import (
 )
 
 func SolveAndersen(env *gotype.TypeEnv, m *Program) {
+	for v := u32(0); v < m.ValCount; v++ {
+		m.andGlobAddr[v] = false
+	}
 	// 1. Seed points-to sets from OpAlloc, OpMapNew, OpAddrSym
 	for bi := u32(1); bi < m.BlockCount; bi++ {
 		blk := m.Blocks[bi]
@@ -21,8 +24,13 @@ func SolveAndersen(env *gotype.TypeEnv, m *Program) {
 				_ = m.ValPts[ins.Dst].Set(ins.A)
 			} else if ins.Op == OpStrToBytes && ins.Dst != 0 && ins.B != 0 {
 				_ = m.ValPts[ins.Dst].Set(ins.B)
-			} else if ins.Op == OpAddrSym && ins.Dst != 0 && ins.B != 0 {
-				_ = m.ValPts[ins.Dst].Set(ins.B)
+			} else if ins.Op == OpAddrSym && ins.Dst != 0 {
+				if ins.B != 0 {
+					_ = m.ValPts[ins.Dst].Set(ins.B)
+				}
+				if ins.A != 0 && usize(ins.A) < gotype.MaxSyms && (env.Syms[ins.A].Flags&1) != 0 {
+					m.andGlobAddr[ins.Dst] = true
+				}
 			}
 		}
 	}
@@ -62,6 +70,10 @@ func SolveAndersen(env *gotype.TypeEnv, m *Program) {
 				} else if ins.Op == OpCopy || ins.Op == OpFieldAddr || ins.Op == OpIndexAddr || ins.Op == OpIfaceBox || ins.Op == OpSliceExpr || ins.Op == OpTypeAssert {
 					if ins.Dst != 0 && ins.A != 0 {
 						if m.ValPts[ins.Dst].UnionFrom(&m.ValPts[ins.A]) {
+							changed = true
+						}
+						if m.andGlobAddr[ins.A] && !m.andGlobAddr[ins.Dst] {
+							m.andGlobAddr[ins.Dst] = true
 							changed = true
 						}
 					}
@@ -115,6 +127,11 @@ func SolveAndersen(env *gotype.TypeEnv, m *Program) {
 				} else if ins.Op == OpStore {
 					// *ptr = val => for each a in Pts(ptr): Pts(val) subset FieldPts[a]
 					if ins.A != 0 && ins.B != 0 && !m.ValPts[ins.B].IsEmpty() {
+						if m.andGlobAddr[ins.A] {
+							if m.GlobPts.UnionFrom(&m.ValPts[ins.B]) {
+								changed = true
+							}
+						}
 						for a := u32(1); a < m.AllocCount; a++ {
 							if m.ValPts[ins.A].Has(a) {
 								if m.FieldPts[a].UnionFrom(&m.ValPts[ins.B]) {

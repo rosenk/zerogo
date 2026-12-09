@@ -1,0 +1,190 @@
+// Zero-GC One-Shot Delimited Continuation Runtime (`RtContStart`, `RtContYield`, `RtContResume`)
+// modeled directly after FinCore's `runtime/linux_amd64/effect.s`.
+//
+// Each continuation state `cont` is a 160-byte (`[20]uint64`) struct:
+//   +0:   parent_rsp
+//   +8:   child_rsp
+//   +16:  state (0=running, 1=suspended, 2=done)
+//   +24:  op (0=done, 1=yield, 2=waitfd)
+//   +32:  arg0
+//   +40:  arg1
+//   +48:  parent_panicHead    (+56: panicActive, +64: panicVal0, +72: panicVal1)
+//   +80:  child_panicHead     (+88: panicActive, +96: panicVal0, +104: panicVal1)
+//   +112: prev_curCont
+//   +120: parent_regCur       (+128: parent_regEnd)
+//   +136: child_regCur        (+144: child_regEnd)
+package gocodegen pure
+
+const (
+	RtContStart  u32 = 0x10019
+	RtContYield  u32 = 0x1001A
+	RtContResume u32 = 0x1001B
+)
+
+func (g *CodeGen) emitPushCallee6() {
+	g.pushR(RBX)
+	g.pushR(RBP)
+	g.pushR(R12)
+	g.pushR(R13)
+	g.pushR(R14)
+	g.pushR(R15)
+}
+
+func (g *CodeGen) emitPopCallee6() {
+	g.popR(R15)
+	g.popR(R14)
+	g.popR(R13)
+	g.popR(R12)
+	g.popR(RBP)
+	g.popR(RBX)
+}
+
+func (g *CodeGen) emitSavePanicAndReg(contReg u8, panicDisp i32, regDisp i32) {
+	g.movBssAddr(R8, BssPanicHead)
+	g.load64(R9, R8, 0);  g.store64(contReg, panicDisp, R9)
+	g.load64(R9, R8, 8);  g.store64(contReg, panicDisp+8, R9)
+	g.load64(R9, R8, 16); g.store64(contReg, panicDisp+16, R9)
+	g.load64(R9, R8, 24); g.store64(contReg, panicDisp+24, R9)
+
+	g.movBssAddr(R8, 0)
+	g.load64(R9, R8, 0); g.store64(contReg, regDisp, R9)
+	g.load64(R9, R8, 8); g.store64(contReg, regDisp+8, R9)
+}
+
+func (g *CodeGen) emitLoadPanicAndReg(contReg u8, panicDisp i32, regDisp i32) {
+	g.movBssAddr(R8, BssPanicHead)
+	g.load64(R9, contReg, panicDisp);    g.store64(R8, 0, R9)
+	g.load64(R9, contReg, panicDisp+8);  g.store64(R8, 8, R9)
+	g.load64(R9, contReg, panicDisp+16); g.store64(R8, 16, R9)
+	g.load64(R9, contReg, panicDisp+24); g.store64(R8, 24, R9)
+
+	g.movBssAddr(R8, 0)
+	g.load64(R9, contReg, regDisp);   g.store64(R8, 0, R9)
+	g.load64(R9, contReg, regDisp+8); g.store64(R8, 8, R9)
+}
+
+func (g *CodeGen) emitEffectRuntime() {
+	// 1. RtContStart(RDI=contPtr, RSI=stackTop, RDX=fnPtr, RCX=envPtr) -> RAX=op
+	startOff := u32(g.CodeLen)
+	g.RtOff[RtContStart-RtStart] = startOff
+	g.emitPushCallee6()
+
+	g.movRR(RBX, RDI)
+	g.store64(RBX, 0, RSP) // parent_rsp
+	g.xorRR(RAX, RAX)
+	g.store64(RBX, 16, RAX) // state = RUNNING
+	g.store64(RBX, 24, RAX) // op = 0
+
+	// Save parent panic & region state, then start child with fresh zeroed panic & Tier-1 region!
+	g.emitSavePanicAndReg(RBX, 48, 120)
+	g.xorRR(R9, R9)
+	g.movBssAddr(R8, BssPanicHead)
+	g.store64(R8, 0, R9)
+	g.store64(R8, 8, R9)
+	g.store64(R8, 16, R9)
+	g.store64(R8, 24, R9)
+	g.movBssAddr(R8, 0)
+	g.store64(R8, 0, R9)
+	g.store64(R8, 8, R9)
+
+	// Save prev_curCont and install contPtr as current active continuation
+	g.movBssAddr(R8, BssCurCont)
+	g.load64(R9, R8, 0)
+	g.store64(RBX, 112, R9)
+	g.store64(R8, 0, RBX)
+
+	// Switch to child stack (16-byte aligned), save contPtr at [RSP+0]
+	g.movRR(RAX, RSI)
+	g.movRI64(R8, ^u64(15))
+	g.andRR(RAX, R8)
+	g.movRR(RSP, RAX)
+	g.subRI(RSP, 16)
+	g.store64(RSP, 0, RBX)
+
+	// Invoke closure {fnPtr=RDX, envPtr=RCX -> R10}
+	g.xorRR(RBP, RBP)
+	g.movRR(R10, RCX)
+	g.movRR(RAX, RDX)
+	g.callRax()
+
+	// Fiber completed normally! Restore parent state and stack.
+	g.load64(RBX, RSP, 0)
+	g.movRI64(RAX, 2)
+	g.store64(RBX, 16, RAX) // state = DONE
+	g.xorRR(RAX, RAX)
+	g.store64(RBX, 24, RAX) // op = 0
+
+	g.movBssAddr(R8, BssCurCont)
+	g.load64(R9, RBX, 112)
+	g.store64(R8, 0, R9)
+	g.emitLoadPanicAndReg(RBX, 48, 120)
+
+	g.load64(RSP, RBX, 0) // parent_rsp
+	g.xorRR(RAX, RAX)     // return 0 (DONE)
+	g.emitPopCallee6()
+	g.ret()
+	g.recordFuncRec(RtContStart, startOff, u32(g.CodeLen), const []byte("runtime.cont_start"), 0, 0)
+
+	// 2. RtContYield(RDI=op, RSI=arg0, RDX=arg1) -> RAX=resumeVal
+	yieldOff := u32(g.CodeLen)
+	g.RtOff[RtContYield-RtStart] = yieldOff
+	g.movBssAddr(R8, BssCurCont)
+	g.load64(RCX, R8, 0)
+	zeroLbl := g.newLabel()
+	g.testRR(RCX, RCX)
+	g.jccLabel(CCEq, zeroLbl)
+
+	g.emitPushCallee6()
+	g.store64(RCX, 8, RSP) // child_rsp
+	g.movRI64(RAX, 1)
+	g.store64(RCX, 16, RAX) // state = SUSPENDED
+	g.store64(RCX, 24, RDI) // op
+	g.store64(RCX, 32, RSI) // arg0
+	g.store64(RCX, 40, RDX) // arg1
+
+	// Save child panic & region state, restore parent panic & region state
+	g.emitSavePanicAndReg(RCX, 80, 136)
+	g.emitLoadPanicAndReg(RCX, 48, 120)
+
+	// Restore prev_curCont
+	g.movBssAddr(R8, BssCurCont)
+	g.load64(R9, RCX, 112)
+	g.store64(R8, 0, R9)
+
+	// Switch back to parent stack and return `op` in RAX
+	g.movRR(RAX, RDI)
+	g.load64(RSP, RCX, 0)
+	g.emitPopCallee6()
+	g.ret()
+
+	g.bindLabel(zeroLbl)
+	g.xorRR(RAX, RAX)
+	g.ret()
+	g.recordFuncRec(RtContYield, yieldOff, u32(g.CodeLen), const []byte("runtime.cont_yield"), 0, 0)
+
+	// 3. RtContResume(RDI=contPtr, RSI=resumeVal) -> RAX=nextOp
+	resOff := u32(g.CodeLen)
+	g.RtOff[RtContResume-RtStart] = resOff
+	g.emitPushCallee6()
+
+	g.store64(RDI, 0, RSP) // parent_rsp
+	g.xorRR(RAX, RAX)
+	g.store64(RDI, 16, RAX) // state = RUNNING
+
+	// Save parent panic & region state, restore child panic & region state
+	g.emitSavePanicAndReg(RDI, 48, 120)
+	g.emitLoadPanicAndReg(RDI, 80, 136)
+
+	// Save prev_curCont and install contPtr
+	g.movBssAddr(R8, BssCurCont)
+	g.load64(R9, R8, 0)
+	g.store64(RDI, 112, R9)
+	g.store64(R8, 0, RDI)
+
+	// Switch back to child stack and return `resumeVal` from RtContYield!
+	g.movRR(RAX, RSI)
+	g.load64(RSP, RDI, 8)
+	g.emitPopCallee6()
+	g.ret()
+	g.recordFuncRec(RtContResume, resOff, u32(g.CodeLen), const []byte("runtime.cont_resume"), 0, 0)
+}

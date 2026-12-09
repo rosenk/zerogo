@@ -72,6 +72,7 @@ const (
 	OpCallIndirect u8 = 49 // Dst = CallIndirect(FuncVal=A, Args[B..B+C)); Aux=retCount
 	OpLoadEnv      u8 = 50 // Dst = current closure's captured envPtr (passed in R10)
 	OpSyscall      u8 = 51 // Linux x86-64 syscall & process arg intrinsics (Aux=0:rawSyscall6, 1:slicePtr, 2:procArgs, 3:cstrAt)
+	OpEffect       u8 = 52 // One-shot delimited continuation / fiber runtime intrinsics (Aux=1:contStart, 2:contYield, 3:contResume, 4:memCopy, 5:memZero, 6:addrOfU64, 7:sliceDataPtr)
 
 	// Allocation flags computed by Andersen + Linear solver
 	AFEscapesRet    u16 = 1
@@ -287,6 +288,9 @@ type Program struct {
 	InfRecurseCount     u32
 	DivZeroCount        u32
 	NilDerefCount       u32
+	SyscallContracts    u32
+	ContractViolations  u32
+	andGlobAddr         [MaxVals]bool
 }
 
 func (m *Program) Reset() {
@@ -324,6 +328,8 @@ func (m *Program) Reset() {
 	m.InfRecurseCount = 0
 	m.DivZeroCount = 0
 	m.NilDerefCount = 0
+	m.SyscallContracts = 0
+	m.ContractViolations = 0
 	m.PrunedFuncCount = 0
 	m.GlobPts = PtsSet{}
 	for i := usize(0); i < MaxFuncs; i++ {

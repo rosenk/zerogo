@@ -8,6 +8,8 @@ const (
 	SYS_OPEN          uintptr = 2
 	SYS_CLOSE         uintptr = 3
 	SYS_LSEEK         uintptr = 8
+	SYS_MMAP          uintptr = 9
+	SYS_MUNMAP        uintptr = 11
 	SYS_NANOSLEEP     uintptr = 35
 	SYS_GETPID        uintptr = 39
 	SYS_SOCKET        uintptr = 41
@@ -19,6 +21,7 @@ const (
 	SYS_GETSOCKNAME   uintptr = 51
 	SYS_GETPEERNAME   uintptr = 52
 	SYS_SETSOCKOPT    uintptr = 54
+	SYS_GETSOCKOPT    uintptr = 55
 	SYS_EXIT          uintptr = 60
 	SYS_GETCWD        uintptr = 79
 	SYS_MKDIR         uintptr = 83
@@ -26,19 +29,35 @@ const (
 	SYS_UNLINK        uintptr = 87
 	SYS_CLOCK_GETTIME uintptr = 228
 	SYS_EXIT_GROUP    uintptr = 231
+	SYS_EPOLL_WAIT    uintptr = 232
+	SYS_EPOLL_CTL     uintptr = 233
 	SYS_OPENAT        uintptr = 257
 	SYS_ACCEPT4       uintptr = 288
+	SYS_EPOLL_CREATE1 uintptr = 291
 
 	// Socket constants (Linux x86-64)
-	AF_INET      int = 2
-	SOCK_STREAM  int = 1
-	SOCK_DGRAM   int = 2
-	SOCK_CLOEXEC int = 0x80000
-	SOL_SOCKET   int = 1
-	SO_REUSEADDR int = 2
-	SHUT_RD      int = 0
-	SHUT_WR      int = 1
-	SHUT_RDWR    int = 2
+	AF_INET       int = 2
+	SOCK_STREAM   int = 1
+	SOCK_DGRAM    int = 2
+	SOCK_NONBLOCK int = 0x800
+	SOCK_CLOEXEC  int = 0x80000
+	SOL_SOCKET    int = 1
+	SO_REUSEADDR  int = 2
+	SO_ERROR      int = 4
+	SHUT_RD       int = 0
+	SHUT_WR       int = 1
+	SHUT_RDWR     int = 2
+
+	// Epoll constants (Linux x86-64)
+	EPOLLIN       uint32 = 1
+	EPOLLOUT      uint32 = 4
+	EPOLLERR      uint32 = 8
+	EPOLLHUP      uint32 = 16
+	EPOLLONESHOT  uint32 = 0x40000000
+	EPOLL_CLOEXEC int    = 0x80000
+	EPOLL_CTL_ADD int    = 1
+	EPOLL_CTL_DEL int    = 2
+	EPOLL_CTL_MOD int    = 3
 
 	// Open flags (Linux)
 	O_RDONLY int = 0x0
@@ -70,9 +89,11 @@ const (
 	EROFS        Errno = 30
 	EPIPE        Errno = 32
 	EADDRINUSE   Errno = 98
+	ECONNABORTED Errno = 103
 	ECONNRESET   Errno = 104
 	ETIMEDOUT    Errno = 110
 	ECONNREFUSED Errno = 111
+	EINPROGRESS  Errno = 115
 )
 
 // Errno is an unsigned integer describing a Linux system call error condition.
@@ -114,12 +135,16 @@ func (e Errno) Error() string {
 		return "broken pipe"
 	case EADDRINUSE:
 		return "address already in use"
+	case ECONNABORTED:
+		return "software caused connection abort"
 	case ECONNRESET:
 		return "connection reset by peer"
 	case ETIMEDOUT:
 		return "connection timed out"
 	case ECONNREFUSED:
 		return "connection refused"
+	case EINPROGRESS:
+		return "operation now in progress"
 	}
 	return "syscall error"
 }
@@ -422,4 +447,76 @@ func Shutdown(fd, how int) error {
 		return e1
 	}
 	return nil
+}
+
+func GetsockoptInt(fd, level, opt int) (int, error) {
+	var v [4]byte
+	var vlen [4]byte
+	vlen[0] = 4
+	_, _, e1 := rawSyscall6(SYS_GETSOCKOPT, uintptr(fd), uintptr(level), uintptr(opt), slicePtr(v[:]), slicePtr(vlen[:]), 0)
+	if e1 != 0 {
+		return 0, e1
+	}
+	val := int(int32(uint32(v[0]) | (uint32(v[1]) << 8) | (uint32(v[2]) << 16) | (uint32(v[3]) << 24)))
+	return val, nil
+}
+
+func AcceptInet4Flags(fd int, flags int) (int, [4]byte, int, error) {
+	var sa [16]byte
+	var slen [4]byte
+	slen[0] = 16
+	r1, _, e1 := rawSyscall6(SYS_ACCEPT4, uintptr(fd), slicePtr(sa[:]), slicePtr(slen[:]), uintptr(flags), 0, 0)
+	if e1 != 0 {
+		var zero [4]byte
+		return -1, zero, 0, e1
+	}
+	ip, port := decodeSockaddrInet4(sa[:])
+	return int(r1), ip, port, nil
+}
+
+func EpollCreate1(flags int) (int, error) {
+	r1, _, e1 := rawSyscall6(SYS_EPOLL_CREATE1, uintptr(flags), 0, 0, 0, 0, 0)
+	if e1 != 0 {
+		return -1, e1
+	}
+	return int(r1), nil
+}
+
+func EpollCtl(epfd, op, fd int, events uint32, data uint64) error {
+	// Linux x86-64 struct epoll_event is 12 bytes packed: {u32 events, u64 data}
+	var ev [16]byte
+	ev[0] = byte(events)
+	ev[1] = byte(events >> 8)
+	ev[2] = byte(events >> 16)
+	ev[3] = byte(events >> 24)
+	ev[4] = byte(data)
+	ev[5] = byte(data >> 8)
+	ev[6] = byte(data >> 16)
+	ev[7] = byte(data >> 24)
+	ev[8] = byte(data >> 32)
+	ev[9] = byte(data >> 40)
+	ev[10] = byte(data >> 48)
+	ev[11] = byte(data >> 56)
+	_, _, e1 := rawSyscall6(SYS_EPOLL_CTL, uintptr(epfd), uintptr(op), uintptr(fd), slicePtr(ev[:]), 0, 0)
+	if e1 != 0 {
+		return e1
+	}
+	return nil
+}
+
+func EpollWait(epfd int, evBuf []byte, maxEvents int, timeoutMs int) (int, error) {
+	r1, _, e1 := rawSyscall6(SYS_EPOLL_WAIT, uintptr(epfd), slicePtr(evBuf), uintptr(maxEvents), uintptr(timeoutMs), 0, 0)
+	if e1 != 0 {
+		return 0, e1
+	}
+	return int(r1), nil
+}
+
+func MmapAnon(size uintptr) (uintptr, error) {
+	// PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22, fd = -1
+	r1, _, e1 := rawSyscall6(SYS_MMAP, 0, size, 3, 0x22, ^uintptr(0), 0)
+	if e1 != 0 {
+		return 0, e1
+	}
+	return r1, nil
 }

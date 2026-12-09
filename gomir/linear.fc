@@ -99,8 +99,8 @@ func lookupLinearRes(env const *gotype.TypeEnv, list const []LinearRes, ty u32) 
 }
 
 func isReleaseSyscallTrap(cv i64) bool {
-	// Linux x86-64 resource-releasing syscalls: SYS_close=3, SYS_munmap=11, SYS_shmdt=67
-	return cv == 3 || cv == 11 || cv == 67
+	// Anchored directly to MIR kernel ABI dependent-type contracts (SYS_close=3, SYS_munmap=11, SYS_shmdt=67)
+	return SyscallContractKind(cv) == 2
 }
 
 func isExportedName(p const *gopool.Pool, strID u32) bool {

@@ -1,6 +1,6 @@
 # ZeroGo Handoff Document
 
-> **Last updated:** 2026-12-09 (v0.11.0)
+> **Last updated:** 2026-12-09 (v0.12.0)
 > **Repository:** https://github.com/rosenk/zerogo (local: `/home/rossen/dev/zerogo`)
 > **Host Compiler:** FinCore `v0.52.2` (`/home/rossen/dev/fincore-lang/finc/bin/finc`, repo: `fincore-lang/fincore`)
 > **Target Go Version:** **Go 1.27.5** parity (installed globally via `mise`; runtime stdout for valid sound Go; stricter compile-time bug detection than official `go build` derived from general compiler principles — zero hardcoded type/method names; multi-device zero-GC/zero-LLVM target roadmap to take on TinyGo!)
@@ -61,33 +61,18 @@ Always preserve these non-negotiable principles from the project owner:
 
 ## 3. Known Gaps & High-Priority Next Steps
 
-### A. Next Milestones (`v0.12.0` → `v1.0.0`) — Taking on TinyGo & Full Zero-GC Concurrency!
-Always consult `/home/rossen/dev/fincore-lang/finc/` (`compiler/codegen/`, `compiler/mir/vrange.fc`, `std/fiber/`, `std/datalog/`, `std/arena/`) to reuse FinCore's proven designs and stdlib directly, and fix FinCore itself first if any compiler/stdlib issue is found.
-1. **`v0.12.0` — Multi-Device Backends (`--target=wasm32`, `--target=rp2040` ARM Thumb-16, `--target=avr`) — Taking on TinyGo!**
-   - Mirror FinCore's proven `compiler/codegen/{wasm_mir.fc, thumb_mir.fc, avr_mir.fc}` directly on top of `gomir/` to compile **unmodified standard Go** into tiny zero-GC, zero-LLVM WebAssembly (`.wasm`), RP2040/Cortex-M0+ (`.uf2`/`.elf`), and AVR Arduino (`.hex`) binaries with `--no-heap` static SRAM proofs!
-2. **`v0.13.0` — Zero-GC Concurrency Runtime & `encoding/json`:**
-   - Linux `clone()`/`futex` (or FinCore `std/fiber`-inspired M:N runtime) for real `go f()` goroutines + `chan T` + `select` + static goroutine/channel leak check, plus zero-GC `encoding/json` & `net/http` client/server.
-3. **`v1.0.0` — Value-Range Datalog BCE (`finc/compiler/mir/vrange.fc`), Tier-3 Local ORC, & Full Benchmarks:**
-   - Upgrade BCE & abstract interpretation with Flix-style Datalog relational intervals from FinCore's `vrange.fc`, add Tier-3 local ORC cycle collector, and publish full Go 1.27.5 & TinyGo comparison benchmarks.
-- Add lazy stdlib source materialization into `~/.cache/zerogo/std/<ver>/` under `-g` (matching FinCore `v0.52.1`) so GDB TUI `Ctrl-x a` shows Go stdlib source lines cleanly.
+### D. Real Go TCP Echo Server with `golang.org/x/sync/errgroup` — **COMPLETED IN v0.12.0!**
+- [examples/echo_server/main.go](examples/echo_server/main.go) with unmodified vendored `golang.org/x/sync/errgroup v0.25.0` compiles cleanly to a **167.9 KB** zero-GC native ELF64 binary (vs **2.31 MB** Go 1.27.5 — **13.7× smaller**) and passes **20/20** consecutive bit-for-bit runs!
+- Built on FinCore's algebraic effect / one-shot delimited continuation model (`gocodegen/rt_eff.fc` + `std/internal/zfiber/`), with per-fiber isolated Tier-1 bump regions + `defer`/`panic` stacks, non-blocking `epoll` TCP (`std/net`), channels (`chan T`, `<-chan`, `chan<-`, `make`, `close`, `len`, `cap`, `select`, `for range ch`), `std/context`, cooperative `std/sync`, and MIR-level dependent-type syscall contracts (`[ZGO-E010]`).
 
-### D. Concrete Target Milestone: Real Go TCP Echo Server with `golang.org/x/sync/errgroup`
-Verified by compiling a real `net` + `context` + `io` + `errgroup` TCP echo server against `zerogo v0.5.0`. Exact remaining blockers by layer:
-1. **Parser (`goast/parse.fc`):**
-   - `select { case <-ctx.Done(): ... default: ... }` (`parseSelect` missing in `parseStmtInto`).
-   - Embedded interfaces (`type Conn interface { io.Reader; io.Writer; io.Closer }`) — `TokInterface` currently expects `Method(` and loops when seeing `pkg.Iface` (`.` not consumed).
-2. **Typechecker (`gotype/check.fc`, `gotype/types.fc`):**
-   - **Bug found by probe:** 2-value `NKShortDecl` on an **interface method** (`n, err := conn.Read(buf)`, `_, werr := conn.Write(...)`) fails to resolve the 2nd return type (`error` falls back to `int`, triggering false `type does not implement interface` on `return err`). Fix: inspect `calleeTy := c.env.NodeType[call.A]` in `NKShortDecl` when `NodeSym[call.A] == 0`.
-   - Embedded interface method flattening in `LookupIfaceMethod`.
-   - Calling function-typed variables (`f()` where `f func() error`) and typing closure literals passed as args.
-3. **Module Loader & Stdlib (`main.fc`, `std/`):**
-   - `go.mod` parser + `vendor/` / `$GOMODCACHE` loader for third-party modules like `golang.org/x/sync/errgroup`.
-   - New embedded low-level stdlib packages: `syscall` (raw Linux syscalls), `net` (`Listen`/`Accept`/`Conn`), `context` (`Context`/`Background`/`WithCancel`/`Done`/`Err`), `sync` (`Mutex`/`WaitGroup`/`Once`), and `sync/atomic`.
-4. **MIR, Codegen & Runtime (`gomir/`, `gocodegen/`):**
-   - Closures with capture environments (`{fnPtr, envPtr}`) + indirect calls (`call reg`).
-   - Real `go f()` goroutines + M:N `FiberScope` scheduler + `epoll` netpoller (port from FinCore runtime; currently `go` blocks are only analyzed statically by `ZGO-E003` and skipped in `mir_x64.fc`).
-   - Channels (`make(chan T)`, `<-ch`, `ch <- v`, `close(ch)`) and `select`.
-   - Atomic & `futex` runtime primitives (`lock cmpxchg`, `SYS_futex`) for `sync.Mutex`, `WaitGroup`, `Once`, and `errgroup.Group`.
+### A. Next Milestones (`v0.13.0` → `v1.0.0`) — Taking on TinyGo & Full Multi-Core / Relational BCE!
+Always consult `/home/rossen/dev/fincore-lang/finc/` (`compiler/codegen/`, `compiler/mir/vrange.fc`, `std/fiber/`, `std/datalog/`, `std/arena/`) to reuse FinCore's proven designs and stdlib directly, and fix FinCore itself first if any compiler/stdlib issue is found.
+1. **`v0.13.0` — Multi-Device Backends (`--target=wasm32`, `--target=rp2040` ARM Thumb-16, `--target=avr`) — Taking on TinyGo!**
+   - Mirror FinCore's proven `compiler/codegen/{wasm_mir.fc, thumb_mir.fc, avr_mir.fc}` directly on top of `gomir/` to compile **unmodified standard Go** into tiny zero-GC, zero-LLVM WebAssembly (`.wasm`), RP2040/Cortex-M0+ (`.uf2`/`.elf`), and AVR Arduino (`.hex`) binaries with `--no-heap` static SRAM proofs!
+2. **`v0.14.0` — Relational Dependent-Type Value-Range MIR Pass (`vrange.fc` port) & `encoding/json` + `net/http`:**
+   - Port FinCore's Flix-style Lattice Datalog Value-Range & Relational BCE (`finc/compiler/mir/vrange.fc`) under standard Go syntax — propagating `0 <= n <= len(buf)` from MIR syscall dependent contracts all the way into user Go `buf[:n]` slicing, plus zero-GC `encoding/json` and `net/http` client/server over our `epoll` fiber runtime!
+3. **`v1.0.0` — M:N Multi-Core Worker Pool (`SYS_clone` + `futex` + FS-base TLS), Tier-3 Local ORC, & Full Benchmarks:**
+   - Extend `zfiber` from cooperative 1:N to M:N multi-core OS worker threads (mirroring FinCore `std/fiber/fiber.fc`), add Tier-3 local ORC cycle collector, lazy stdlib source materialization under `-g` for GDB TUI, and publish full Go 1.27.5 & TinyGo benchmarks.
 
 ### E. Backend Speed & Codegen Polish
 - Extend `mir_x64.fc` register allocation beyond locals to **temporary MIR values** (`R10`, `R11`, `R8`, `R9` live-interval linear scan) + small function inlining (`Area()`, `Points()`, `isASCIIWhitespace()`) to beat `go build` on `examples/shapes` as well (currently 12.3 ms vs 7.2 ms on 50k iterations; already faster on `fib`, `quicksort`, `bibop_cache`, and `linear_drop`).

@@ -5,6 +5,7 @@ package net
 
 import (
 	"errors"
+	"internal/zfiber"
 	"io"
 	"strconv"
 	"strings"
@@ -167,14 +168,28 @@ func (c *TCPConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	n, err := syscall.Read(c.fd, b)
-	if err != nil {
+	for {
+		if c.closed {
+			return 0, ErrClosed
+		}
+		n, err := syscall.Read(c.fd, b)
+		if err == nil {
+			if n == 0 {
+				return 0, io.EOF
+			}
+			return n, nil
+		}
+		if err == syscall.EINTR {
+			continue
+		}
+		if err == syscall.EAGAIN {
+			if zfiber.WaitFD(c.fd, syscall.EPOLLIN) != 0 {
+				return 0, ErrClosed
+			}
+			continue
+		}
 		return 0, err
 	}
-	if n == 0 {
-		return 0, io.EOF
-	}
-	return n, nil
 }
 
 func (c *TCPConn) Write(b []byte) (int, error) {
@@ -183,14 +198,27 @@ func (c *TCPConn) Write(b []byte) (int, error) {
 	}
 	total := 0
 	for total < len(b) {
+		if c.closed {
+			return total, ErrClosed
+		}
 		n, err := syscall.Write(c.fd, b[total:])
-		if err != nil {
-			return total, err
+		if err == nil {
+			if n <= 0 {
+				return total, io.ErrShortWrite
+			}
+			total += n
+			continue
 		}
-		if n <= 0 {
-			return total, io.ErrShortWrite
+		if err == syscall.EINTR {
+			continue
 		}
-		total += n
+		if err == syscall.EAGAIN {
+			if zfiber.WaitFD(c.fd, syscall.EPOLLOUT) != 0 {
+				return total, ErrClosed
+			}
+			continue
+		}
+		return total, err
 	}
 	return total, nil
 }
@@ -200,6 +228,7 @@ func (c *TCPConn) Close() error {
 		return ErrClosed
 	}
 	c.closed = true
+	zfiber.WakeFD(c.fd)
 	return syscall.Close(c.fd)
 }
 
@@ -223,16 +252,31 @@ func (l *TCPListener) AcceptTCP() (*TCPConn, error) {
 	if l == nil || l.closed {
 		return nil, ErrClosed
 	}
-	cfd, rip, rport, err := syscall.AcceptInet4(l.fd)
-	if err != nil {
+	for {
+		if l.closed {
+			return nil, ErrClosed
+		}
+		cfd, rip, rport, err := syscall.AcceptInet4Flags(l.fd, syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK)
+		if err == nil {
+			lip, lport, _ := syscall.GetsocknameInet4(cfd)
+			return &TCPConn{
+				fd:    cfd,
+				laddr: &TCPAddr{IP: IP{lip[0], lip[1], lip[2], lip[3]}, Port: lport},
+				raddr: &TCPAddr{IP: IP{rip[0], rip[1], rip[2], rip[3]}, Port: rport},
+			}, nil
+		}
+		if err == syscall.EINTR || err == syscall.ECONNABORTED {
+			zfiber.Yield()
+			continue
+		}
+		if err == syscall.EAGAIN {
+			if zfiber.WaitFD(l.fd, syscall.EPOLLIN) != 0 {
+				return nil, ErrClosed
+			}
+			continue
+		}
 		return nil, err
 	}
-	lip, lport, _ := syscall.GetsocknameInet4(cfd)
-	return &TCPConn{
-		fd:    cfd,
-		laddr: &TCPAddr{IP: IP{lip[0], lip[1], lip[2], lip[3]}, Port: lport},
-		raddr: &TCPAddr{IP: IP{rip[0], rip[1], rip[2], rip[3]}, Port: rport},
-	}, nil
 }
 
 func (l *TCPListener) Accept() (Conn, error) {
@@ -248,6 +292,8 @@ func (l *TCPListener) Close() error {
 		return ErrClosed
 	}
 	l.closed = true
+	zfiber.WakeFD(l.fd)
+	_ = syscall.Shutdown(l.fd, syscall.SHUT_RDWR)
 	return syscall.Close(l.fd)
 }
 
@@ -261,7 +307,7 @@ func Listen(network, address string) (Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -293,13 +339,28 @@ func Dial(network, address string) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	if err := syscall.ConnectInet4(fd, ip, port); err != nil {
-		_ = syscall.Close(fd)
-		return nil, err
+		if err == syscall.EINPROGRESS || err == syscall.EAGAIN {
+			if zfiber.WaitFD(fd, syscall.EPOLLOUT) != 0 {
+				_ = syscall.Close(fd)
+				return nil, ErrClosed
+			}
+			soErr, gerr := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_ERROR)
+			if gerr != nil || soErr != 0 {
+				_ = syscall.Close(fd)
+				if soErr != 0 {
+					return nil, syscall.Errno(soErr)
+				}
+				return nil, gerr
+			}
+		} else {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
 	}
 	lip, lport, _ := syscall.GetsocknameInet4(fd)
 	return &TCPConn{

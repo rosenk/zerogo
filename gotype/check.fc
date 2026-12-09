@@ -41,8 +41,9 @@ type Checker struct {
 	bceSliceSym [8]u32
 	bceDepth    usize
 
-	inGoroutine  bool
-	inCallCallee bool
+	inGoroutine   bool
+	goSyncGuarded bool
+	inCallCallee  bool
 	curPkgID     u32
 
 	// Active closure capture tracking stack (for `NKFuncLit`)
@@ -154,6 +155,7 @@ func (c *Checker) seedUniverse() {
 	c.bindBuiltin("clear", BiClear)
 	c.bindBuiltin("min", BiMin)
 	c.bindBuiltin("max", BiMax)
+	c.bindBuiltin("close", BiClose)
 	c.univEnd = c.scopeCount
 }
 
@@ -652,9 +654,19 @@ func (c *Checker) propagateCaps(nid u32, fnSym u32) decreases(MaxCheckDepth - c.
 				c.propagateCaps(c.tr.List[cn.C+s], fnSym)
 			}
 		}
+	} else if nd.Kind == goast.NKSelect {
+		for k := u32(0); k < nd.B; k++ {
+			cn := c.tr.Nodes[c.tr.List[nd.A+k]]
+			if cn.A != 0 {
+				c.propagateCaps(cn.A, fnSym)
+			}
+			for s := u32(0); s < cn.D; s++ {
+				c.propagateCaps(c.tr.List[cn.C+s], fnSym)
+			}
+		}
 	} else if nd.Kind == goast.NKExprStmt || nd.Kind == goast.NKDefer || nd.Kind == goast.NKGo || nd.Kind == goast.NKUnary {
 		c.propagateCaps(nd.A, fnSym)
-	} else if nd.Kind == goast.NKBinary {
+	} else if nd.Kind == goast.NKBinary || nd.Kind == goast.NKSend {
 		c.propagateCaps(nd.A, fnSym)
 		c.propagateCaps(nd.B, fnSym)
 	} else if nd.Kind == goast.NKShortDecl || nd.Kind == goast.NKAssign {
@@ -769,6 +781,9 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 		kt := c.resolveType(n.A)
 		vt := c.resolveType(n.B)
 		res = c.env.MakeMap(kt, vt)
+	} else if n.Kind == goast.NKTypeChan {
+		et := c.resolveType(n.A)
+		res = c.env.MakeChan(et, n.Flags)
 	} else if n.Kind == goast.NKTypeIface {
 		if n.B == 0 {
 			res = TYAny
@@ -984,8 +999,8 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 						rCnt++
 					}
 				}
-			} else if rn0.Kind == goast.NKIndex || rn0.Kind == goast.NKTypeAssert {
-				// `v, ok := m[k]` or `v, ok := x.(T)`
+			} else if rn0.Kind == goast.NKIndex || rn0.Kind == goast.NKTypeAssert || (rn0.Kind == goast.NKUnary && rn0.Op == golex.TokArrow) {
+				// `v, ok := m[k]`, `v, ok := x.(T)`, or `v, ok := <-ch`
 				rTys[0] = c.env.DefaultType(rt0)
 				rTys[1] = TYBool
 				rCnt = 2
@@ -1042,7 +1057,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 						rCnt++
 					}
 				}
-			} else if rn0.Kind == goast.NKIndex || rn0.Kind == goast.NKTypeAssert {
+			} else if rn0.Kind == goast.NKIndex || rn0.Kind == goast.NKTypeAssert || (rn0.Kind == goast.NKUnary && rn0.Op == golex.TokArrow) {
 				rTys[0] = c.env.DefaultType(rt0)
 				rTys[1] = TYBool
 				rCnt = 2
@@ -1064,7 +1079,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 				c.checkIfaceFlow(lt, rTys[k], ln.File, ln.Off)
 			}
 			// ZGO-E003: Detect unsynchronized write to captured outer variable inside `go func()`!
-			if c.inGoroutine && ln.Kind == goast.NKIdent {
+			if c.inGoroutine && !c.goSyncGuarded && ln.Kind == goast.NKIdent {
 				ls := c.env.NodeSym[lhsID]
 				if ls != 0 && c.env.Syms[ls].Kind == SymVar && (c.env.Syms[ls].Flags&1) == 0 && c.lookupCurrentBlock(ln.Name) == 0 {
 					c.env.RaceCount++
@@ -1075,7 +1090,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 	} else if n.Kind == goast.NKIncDec {
 		_ = c.checkExpr(n.A)
 		an := c.tr.Nodes[n.A]
-		if c.inGoroutine && an.Kind == goast.NKIdent {
+		if c.inGoroutine && !c.goSyncGuarded && an.Kind == goast.NKIdent {
 			ls := c.env.NodeSym[n.A]
 			if ls != 0 && c.env.Syms[ls].Kind == SymVar && c.lookupCurrentBlock(an.Name) == 0 {
 				c.env.RaceCount++
@@ -1084,6 +1099,17 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 		}
 	} else if n.Kind == goast.NKExprStmt {
 		_ = c.checkExpr(n.A)
+		// If inside a goroutine and calling a 0-arg void method on an outer struct (e.g. typestate lock `mu.Lock()`),
+		// defer fine-grained lock/unlock verification to gomir/verify.fc's inferred 2-state typestate checker!
+		if c.inGoroutine && c.tr.Nodes[n.A].Kind == goast.NKCall && c.tr.Nodes[n.A].C == 0 {
+			cal := c.tr.Nodes[c.tr.Nodes[n.A].A]
+			if cal.Kind == goast.NKSelector && c.tr.Nodes[cal.A].Kind == goast.NKIdent {
+				ms := c.env.NodeSym[c.tr.Nodes[n.A].A]
+				if ms != 0 && c.env.Syms[ms].Kind == SymFunc && (c.env.Syms[ms].Flags&8) != 0 && c.env.Types[c.env.Syms[ms].TypeID].D == 0 {
+					c.goSyncGuarded = true
+				}
+			}
+		}
 	} else if n.Kind == goast.NKDefer {
 		cn := c.tr.Nodes[n.A]
 		if cn.Kind == goast.NKCall && cn.C == 0 {
@@ -1099,9 +1125,31 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 	} else if n.Kind == goast.NKGo {
 		c.env.Syms[c.curFnSym].CapMask |= CapConcur
 		prevGo := c.inGoroutine
+		prevGuard := c.goSyncGuarded
 		c.inGoroutine = true
+		c.goSyncGuarded = false
 		_ = c.checkExpr(n.A)
 		c.inGoroutine = prevGo
+		c.goSyncGuarded = prevGuard
+	} else if n.Kind == goast.NKSend {
+		chTy := c.checkExpr(n.A)
+		valTy := c.checkExpr(n.B)
+		uCh := c.env.Under(chTy)
+		if uCh != 0 && c.env.Types[uCh].Kind == TKChan {
+			c.checkIfaceFlow(c.env.Types[uCh].A, valTy, c.tr.Nodes[n.B].File, c.tr.Nodes[n.B].Off)
+		}
+	} else if n.Kind == goast.NKSelect {
+		for k := u32(0); k < n.B; k++ {
+			cn := c.tr.Nodes[c.tr.List[n.A+k]]
+			c.pushScope()
+			if cn.A != 0 {
+				c.checkStmt(cn.A)
+			}
+			for s := u32(0); s < cn.D; s++ {
+				c.checkStmt(c.tr.List[cn.C+s])
+			}
+			c.popScope()
+		}
 	} else if n.Kind == goast.NKReturn {
 		for k := u32(0); k < n.B; k++ {
 			rv := c.tr.List[n.A+k]
@@ -1279,6 +1327,9 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 		} else if uIter != 0 && c.env.Types[uIter].Kind == TKMap {
 			keyTy = c.env.Types[uIter].A
 			valTy = c.env.Types[uIter].B
+		} else if uIter != 0 && c.env.Types[uIter].Kind == TKChan {
+			keyTy = c.env.Types[uIter].A
+			valTy = TYInvalid
 		} else if c.env.IsString(iterTy) {
 			valTy = TYInt32 // Go spec: `for i, r := range s` yields rune (int32)!
 		}
@@ -1496,6 +1547,11 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 		} else if n.Op == golex.TokStar {
 			u := c.env.Under(st)
 			if u != 0 && c.env.Types[u].Kind == TKPtr {
+				res = c.env.Types[u].A
+			}
+		} else if n.Op == golex.TokArrow {
+			u := c.env.Under(st)
+			if u != 0 && c.env.Types[u].Kind == TKChan {
 				res = c.env.Types[u].A
 			}
 		} else if n.Op == golex.TokBang {
@@ -2116,7 +2172,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 						c.checkIfaceFlow(TYAny, at, c.tr.Nodes[an].File, c.tr.Nodes[an].Off)
 					}
 					res = TYVoid
-				} else if bi == BiDelete || bi == BiClear {
+				} else if bi == BiDelete || bi == BiClear || bi == BiClose {
 					for k := u32(0); k < n.C; k++ { _ = c.checkExpr(c.tr.List[n.B+k]) }
 					res = TYVoid
 				} else {

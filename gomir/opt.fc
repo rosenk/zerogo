@@ -260,7 +260,7 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 				}
 			} else if ins.Op == OpBuiltin && ins.Aux == gotype.BiPanic {
 				if ins.A != 0 { m.optUseCnt[ins.A]++ }
-			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall || ins.Op == OpSyscall {
+			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall || ins.Op == OpSyscall || ins.Op == OpEffect {
 				for k := u32(0); k < ins.C; k++ {
 					av := m.Args[ins.B+k]
 					if av != 0 { m.optUseCnt[av]++ }
@@ -421,11 +421,15 @@ func PruneDeadFuncs(p const *gopool.Pool, tr const *goast.Tree, env const *gotyp
 						}
 					}
 				} else if ins.Op == OpIfaceCall {
+					ifaceTy := m.ValType[ins.A]
+					methName := ins.B
+					var impls [64]u32
+					icnt := env.GetMatchingIfaceImpls(ifaceTy, impls[:])
 					var devSym u32 = 0
 					if ins.AstNode != 0 && usize(ins.AstNode) < len(m.NodeDevirtSym) {
 						devSym = m.NodeDevirtSym[ins.AstNode]
 					}
-					if devSym != 0 {
+					if devSym != 0 && icnt == 1 {
 						cfid1 := m.SymToFunc[devSym]
 						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
 							m.FuncReachable[cfid1-1] = true
@@ -433,15 +437,11 @@ func PruneDeadFuncs(p const *gopool.Pool, tr const *goast.Tree, env const *gotyp
 							qTail++
 						}
 					} else {
-						ifaceTy := m.ValType[ins.A]
-						methName := ins.B
 						if polyCnt < len(polyIface) {
 							polyIface[polyCnt] = ifaceTy
 							polyMeth[polyCnt] = methName
 							polyCnt++
 						}
-						var impls [64]u32
-						icnt := env.GetMatchingIfaceImpls(ifaceTy, impls[:])
 						for k := usize(0); k < icnt; k++ {
 							msym := env.LookupMethod(impls[k], methName)
 							if msym != 0 {
