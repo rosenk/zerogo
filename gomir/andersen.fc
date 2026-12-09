@@ -19,6 +19,8 @@ func SolveAndersen(env *gotype.TypeEnv, m *Program) {
 			ins := m.Insts[blk.InstStart+ii]
 			if (ins.Op == OpAlloc || ins.Op == OpMapNew || (ins.Op == OpBuiltin && ins.Aux == gotype.BiMake)) && ins.Dst != 0 && ins.A != 0 {
 				_ = m.ValPts[ins.Dst].Set(ins.A)
+			} else if ins.Op == OpStrToBytes && ins.Dst != 0 && ins.B != 0 {
+				_ = m.ValPts[ins.Dst].Set(ins.B)
 			} else if ins.Op == OpAddrSym && ins.Dst != 0 && ins.B != 0 {
 				_ = m.ValPts[ins.Dst].Set(ins.B)
 			}

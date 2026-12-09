@@ -5,14 +5,17 @@ FINC ?= $(shell if [ -x /home/rossen/dev/fincore-lang/fincore/bin/finc ]; then e
 all: build
 
 build:
+	python3 scripts/pack_std.py
 	mkdir -p bin
 	$(FINC) build -o bin/zerogo .
 
 test:
+	python3 scripts/pack_std.py
 	$(FINC) test -v ./golex
 	$(FINC) test -v ./goast
 	$(FINC) test -v ./gotype
 	$(FINC) test -v ./gomir
+	$(FINC) test -v ./gostd
 	$(FINC) test -v ./gocodegen
 
 demo: build

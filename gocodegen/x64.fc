@@ -68,6 +68,8 @@ const (
 	RtSliceAppend u32 = 0x10008
 	RtStrConcat   u32 = 0x10009
 	RtExitZero    u32 = 0x1000A
+	RtStrCmp      u32 = 0x10015
+	RtPkgInit     u32 = 0x10016
 
 	// BSS layout:
 	// [0..8)    = regionCur (current bump pointer)
@@ -494,7 +496,11 @@ func (g *CodeGen) repStosb() {
 // Zero-GC Linux x86-64 Embedded Runtime (emitted directly as machine code!)
 
 func (g *CodeGen) emitRuntime(mainSym u32) {
-	// 0. _start: map 8 MiB Tier-1 region arena (MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE), call main, exit(0)
+	g.emitRuntimeEx(mainSym, false)
+}
+
+func (g *CodeGen) emitRuntimeEx(mainSym u32, hasInit bool) {
+	// 0. _start: map 8 MiB Tier-1 region arena (MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE), call init+main, exit(0)
 	g.RtOff[0] = u32(g.CodeLen)
 	startOff := u32(g.CodeLen)
 	// mmap(0, 8 MiB, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE=0x4022, -1, 0)
@@ -512,8 +518,11 @@ func (g *CodeGen) emitRuntime(mainSym u32) {
 	g.movRR(RCX, RAX)
 	g.addRI(RCX, 8*1024*1024)
 	g.store64(RBX, 8, RCX)
-	// Align stack to 16B and call main()
+	// Align stack to 16B, run package var initializers if present, then call main()
 	g.emit1(0x48); g.emit1(0x83); g.emit1(0xE4); g.emit1(0xF0) // and rsp, -16
+	if hasInit {
+		g.callTarget(RtPkgInit)
+	}
 	g.callTarget(mainSym)
 	// exit_group(0)
 	g.movRI64(RAX, 231)
@@ -676,6 +685,47 @@ func (g *CodeGen) emitRuntime(mainSym u32) {
 	g.load64(RDX, RBP, -40) // totalLen
 	g.movRR(RSP, RBP); g.popR(RBP); g.ret()
 	g.recordFuncRec(RtStrConcat, scOff, u32(g.CodeLen), const []byte("runtime.str_concat"), 0, 0)
+
+	// 9. _zg_str_cmp(rdi=p1, rsi=l1, rdx=p2, rcx=l2) -> rax = -1 / 0 / +1
+	g.RtOff[RtStrCmp-RtStart] = u32(g.CodeLen)
+	cmpOff := u32(g.CodeLen)
+	g.movRR(R8, RSI)  // l1
+	g.movRR(R9, RCX)  // l2
+	// minLen in R10 = min(l1, l2)
+	g.movRR(R10, R8)
+	g.cmpRR(R9, R10)
+	minOk := g.newLabel()
+	g.jccLabel(CCAe, minOk)
+	g.movRR(R10, R9)
+	g.bindLabel(minOk)
+	g.movRI64(R11, 0) // i = 0
+	cLoop := g.newLabel()
+	cLenCmp := g.newLabel()
+	cLt := g.newLabel()
+	cGt := g.newLabel()
+	g.bindLabel(cLoop)
+	g.cmpRR(R11, R10)
+	g.jccLabel(CCAe, cLenCmp)
+	g.movRR(RAX, RDI); g.addRR(RAX, R11); g.loadU8(RAX, RAX, 0)
+	g.movRR(RCX, RDX); g.addRR(RCX, R11); g.loadU8(RCX, RCX, 0)
+	g.cmpRR(RAX, RCX)
+	g.jccLabel(CCB, cLt)
+	g.jccLabel(CCA, cGt)
+	g.addRI(R11, 1)
+	g.jmpLabel(cLoop)
+	g.bindLabel(cLenCmp)
+	g.cmpRR(R8, R9)
+	g.jccLabel(CCB, cLt)
+	g.jccLabel(CCA, cGt)
+	g.movRI64(RAX, 0)
+	g.ret()
+	g.bindLabel(cLt)
+	g.movRI64(RAX, 0xFFFFFFFFFFFFFFFF) // -1
+	g.ret()
+	g.bindLabel(cGt)
+	g.movRI64(RAX, 1)
+	g.ret()
+	g.recordFuncRec(RtStrCmp, cmpOff, u32(g.CodeLen), const []byte("runtime.str_cmp"), 0, 0)
 }
 
 func (g *CodeGen) recordFuncRec(sym u32, startOff u32, endOff u32, name const []byte, declFile u16, declLine u32) {

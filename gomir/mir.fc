@@ -16,8 +16,8 @@ const (
 	MaxVals   usize = 16384
 	MaxArgs   usize = 16384
 	MaxConsts usize = 4096
-	MaxAllocs usize = 256 // 4 * 64-bit words per points-to bitset
-	PtsWords  usize = 4
+	MaxAllocs usize = 512 // 8 * 64-bit words per points-to bitset
+	PtsWords  usize = 8
 
 	// MIR Opcodes
 	OpNop        u8 = 0
@@ -59,6 +59,11 @@ const (
 	OpSymStore   u8 = 36 // Sym(A) = Val(B) (Dst = canonical SymVal)
 	OpMapIterLen u8 = 37 // Dst = cap(Map(A)) (0 if nil)
 	OpMapIterEnt u8 = 38 // Dst = occupied(Map(A), idx=B) -> bool; writes key->C, val->C+1 (Aux=isStrKey)
+	OpStrCmp     u8 = 39 // Dst = Str(A) cmpOp(Aux) Str(B) -> bool
+	OpIfaceCmp   u8 = 40 // Dst = Iface(A) ==/!=(Aux) IfaceOrNil(B) -> bool (C=1 if B is nil)
+	OpStrToBytes u8 = 41 // Dst = []byte(Str(A)) (AllocID=B)
+	OpBytesToStr u8 = 42 // Dst = string(Slice(A)) (zero-copy!)
+	OpStackSlot  u8 = 43 // Dst = &tempStackSlot(sizeBytes=A) — synthetic temp (&&/||/range), not an Andersen alloc!
 
 	// Allocation flags computed by Andersen + Linear solver
 	AFEscapesRet    u16 = 1
@@ -199,6 +204,7 @@ func (s const *PtsSet) PopCount() u32 {
 type Program struct {
 	Funcs      [MaxFuncs]Func
 	FuncCount  u32
+	InitFuncID i32 // -1 if no package-level var initializers, else Func index of _zg_init
 	Blocks     [MaxBlocks]Block
 	BlockCount u32 // 1-based
 	Insts      [MaxInsts]Inst
@@ -259,6 +265,7 @@ type Program struct {
 
 func (m *Program) Reset() {
 	m.FuncCount = 0
+	m.InitFuncID = -1
 	m.BlockCount = 1
 	m.InstCount = 0
 	m.ArgCount = 0

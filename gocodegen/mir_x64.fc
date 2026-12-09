@@ -80,7 +80,7 @@ func CompilePackageFromMIR(p const *gopool.Pool, tr const *goast.Tree, env const
 		return false
 	}
 
-	cg.emitRuntime(mainSym)
+	cg.emitRuntimeEx(mainSym, mir.InitFuncID >= 0)
 	usesMaps := false
 	for ti := u32(1); ti < env.TypeCount; ti++ {
 		if env.Types[ti].Kind == gotype.TKMap {
@@ -298,17 +298,24 @@ func (mc *MirGenCtx) loadValFromMem(dstV u32, base u8, disp i32, ty u32) {
 
 func (mc *MirGenCtx) emitMirFunc(fi u32) {
 	fn := mc.Mir.Funcs[fi]
-	nd := mc.Tr.Nodes[fn.AstNode]
-	fsym := fn.SymID
-	sigTy := mc.Env.Syms[fsym].TypeID
-	sigT := mc.Env.Types[sigTy]
+	isInitFn := mc.Mir.InitFuncID >= 0 && i32(fi) == mc.Mir.InitFuncID
+	var nd goast.Node
+	var fsym u32 = fn.SymID
+	var sigT gotype.Type
+	if !isInitFn {
+		nd = mc.Tr.Nodes[fn.AstNode]
+		sigT = mc.Env.Types[mc.Env.Syms[fsym].TypeID]
+	}
 
-	// Determine compact MirVal base for this function
+	// Determine compact MirVal base for this function (ignoring Pass-1 SymToVal / RetVal IDs)
 	var minV u32 = mc.Mir.ValCount
 	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
 		blk := mc.Mir.Blocks[bi]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			ins := mc.Mir.Insts[blk.InstStart+ii]
+			if ins.Op == gomir.OpSymStore || ins.Dst == fn.RetVal {
+				continue
+			}
 			if ins.Dst != 0 && ins.Dst < minV { minV = ins.Dst }
 			if ins.Op == gomir.OpMapIterEnt && ins.C != 0 && ins.C < minV { minV = ins.C }
 		}
@@ -324,7 +331,11 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 	}
 
 	startOff := u32(mc.G.CodeLen)
-	mc.G.FuncOff[fsym] = startOff
+	if isInitFn {
+		mc.G.RtOff[RtPkgInit-RtStart] = startOff
+	} else {
+		mc.G.FuncOff[fsym] = startOff
+	}
 	mc.G.curFnSym = fsym
 	mc.G.curFrame = 0
 	mc.G.curDeferCnt = 0
@@ -336,7 +347,9 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 	}
 
 	// Prologue .loc at DW_AT_low_pc for clean GDB `b main.main`
-	mc.G.recordLine(mc.P, nd.File, nd.Off)
+	if !isInitFn {
+		mc.G.recordLine(mc.P, nd.File, nd.Off)
+	}
 	mc.G.pushR(RBP)
 	mc.G.movRR(RBP, RSP)
 	mc.G.emit1(0x48); mc.G.emit1(0x81); mc.G.emit1(0xEC) // sub rsp, imm32
@@ -358,35 +371,37 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 	}
 
 	// Assign positive stack offsets to incoming params & preload register-allocated params!
-	var pOff i32 = 16
-	if nd.A != 0 {
-		rsym := mc.Env.NodeSym[nd.A]
-		rty := mc.Env.Syms[rsym].TypeID
-		rsz := i32((mc.Env.SizeOf(rty) + 7) & ^u32(7))
-		if rsz < 8 { rsz = 8 }
-		mc.G.SymOff[rsym] = pOff
-		if mc.Mir.SymReg[rsym] != gomir.RegNone {
-			mc.G.load64(mc.Mir.SymReg[rsym], RBP, pOff)
+	if !isInitFn {
+		var pOff i32 = 16
+		if nd.A != 0 {
+			rsym := mc.Env.NodeSym[nd.A]
+			rty := mc.Env.Syms[rsym].TypeID
+			rsz := i32((mc.Env.SizeOf(rty) + 7) & ^u32(7))
+			if rsz < 8 { rsz = 8 }
+			mc.G.SymOff[rsym] = pOff
+			if mc.Mir.SymReg[rsym] != gomir.RegNone {
+				mc.G.load64(mc.Mir.SymReg[rsym], RBP, pOff)
+			}
+			pOff += rsz
 		}
-		pOff += rsz
-	}
-	sn := mc.Tr.Nodes[nd.B]
-	for i := u32(0); i < sn.B; i++ {
-		pid := mc.Tr.List[sn.A+i]
-		psym := mc.Env.NodeSym[pid]
-		pty := mc.Env.TypeList[sigT.A+i]
-		psz := i32((mc.Env.SizeOf(pty) + 7) & ^u32(7))
-		if psz < 8 { psz = 8 }
-		mc.G.SymOff[psym] = pOff
-		if mc.Mir.SymReg[psym] != gomir.RegNone {
-			mc.G.load64(mc.Mir.SymReg[psym], RBP, pOff)
+		sn := mc.Tr.Nodes[nd.B]
+		for i := u32(0); i < sn.B; i++ {
+			pid := mc.Tr.List[sn.A+i]
+			psym := mc.Env.NodeSym[pid]
+			pty := mc.Env.TypeList[sigT.A+i]
+			psz := i32((mc.Env.SizeOf(pty) + 7) & ^u32(7))
+			if psz < 8 { psz = 8 }
+			mc.G.SymOff[psym] = pOff
+			if mc.Mir.SymReg[psym] != gomir.RegNone {
+				mc.G.load64(mc.Mir.SymReg[psym], RBP, pOff)
+			}
+			pOff += psz
 		}
-		pOff += psz
 	}
 
 	// Scoped Tier-1 Region O(1) save/restore for non-main scalar-returning functions!
 	isScopedRegion := false
-	if !gopool.BytesEqStr(mc.P.StrSlice(nd.Name), "main") {
+	if !isInitFn && !gopool.BytesEqStr(mc.P.StrSlice(nd.Name), "main") {
 		hasRegAlloc := false
 		for ai := u32(0); ai < mc.Env.AllocCount; ai++ {
 			if mc.Env.Allocs[ai].FuncSym == fsym && mc.Env.Allocs[ai].Tier == gotype.Tier1Region {
@@ -456,18 +471,29 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 	alignedFrame := u32((mc.G.curFrame + 15) & ^i32(15))
 	mc.G.patch4(framePatchOff, alignedFrame)
 
-	// Record DWARF function symbol (`main.fib`, `main.(*Rect).Area`)
-	var nameBuf [256]byte
-	np := copy(nameBuf[:], const []byte("main."))
-	if (mc.Env.Syms[fsym].Flags&8) != 0 && nd.A != 0 {
-		rty := mc.Env.NodeType[nd.A]
-		np += copy(nameBuf[np:], const []byte("("))
-		np += mc.Env.FormatType(mc.P, rty, nameBuf[np:])
-		np += copy(nameBuf[np:], const []byte(")."))
+	// Record DWARF function symbol using true package name (`errors.New`, `strings.Contains`, `main.main`)
+	if isInitFn {
+		mc.G.recordFuncRec(RtPkgInit, startOff, u32(mc.G.CodeLen), const []byte("runtime.pkg_init"), 0, 0)
+	} else {
+		var nameBuf [256]byte
+		pkgID := u32(mc.Env.Syms[fsym].PkgID)
+		np := usize(0)
+		if pkgID != 0 && pkgID < mc.Env.PkgCount && mc.Env.Pkgs[pkgID].PkgNameStr != 0 {
+			np = copy(nameBuf[:], mc.P.StrSlice(mc.Env.Pkgs[pkgID].PkgNameStr))
+			np += copy(nameBuf[np:], const []byte("."))
+		} else {
+			np = copy(nameBuf[:], const []byte("main."))
+		}
+		if (mc.Env.Syms[fsym].Flags&8) != 0 && nd.A != 0 {
+			rty := mc.Env.NodeType[nd.A]
+			np += copy(nameBuf[np:], const []byte("("))
+			np += mc.Env.FormatType(mc.P, rty, nameBuf[np:])
+			np += copy(nameBuf[np:], const []byte(")."))
+		}
+		np += copy(nameBuf[np:], mc.P.StrSlice(nd.Name))
+		declLn, _ := mc.P.LineCol(nd.File, nd.Off)
+		mc.G.recordFuncRec(fsym, startOff, u32(mc.G.CodeLen), nameBuf[:np], nd.File, declLn)
 	}
-	np += copy(nameBuf[np:], mc.P.StrSlice(nd.Name))
-	declLn, _ := mc.P.LineCol(nd.File, nd.Off)
-	mc.G.recordFuncRec(fsym, startOff, u32(mc.G.CodeLen), nameBuf[:np], nd.File, declLn)
 }
 
 func (mc *MirGenCtx) emitMirDefers() {
@@ -586,6 +612,9 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 		return
 	}
 	if op == gomir.OpCopy {
+		if ins.Dst == fn.RetVal {
+			return
+		}
 		ty := ins.Type
 		if ty == 0 { ty = mc.Mir.ValType[ins.A] }
 		u := mc.Env.Under(ty)
@@ -689,6 +718,16 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 				mc.G.lea(RAX, RBP, mc.G.SymOff[sid])
 			}
 		}
+		off := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, off, RAX)
+		return
+	}
+	if op == gomir.OpStackSlot {
+		sz := ins.A
+		if sz < 8 { sz = 8 }
+		slotOff := mc.G.allocLocal(sz)
+		mc.G.zeroFrameSlot(slotOff, sz)
+		mc.G.lea(RAX, RBP, slotOff)
 		off := mc.ensureValSlot(ins.Dst, 8)
 		mc.G.store64(RBP, off, RAX)
 		return
@@ -918,6 +957,73 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 		mc.G.callTarget(RtStrConcat)
 		off := mc.ensureValSlot(ins.Dst, 16)
 		mc.G.store64(RBP, off, RAX); mc.G.store64(RBP, off+8, RDX)
+		return
+	}
+	if op == gomir.OpStrCmp {
+		mc.loadValStr(ins.A)
+		mc.G.pushR(RAX); mc.G.pushR(RDX)
+		mc.loadValStr(ins.B)
+		mc.G.movRR(RCX, RDX); mc.G.movRR(RDX, RAX)
+		mc.G.popR(RSI); mc.G.popR(RDI)
+		mc.G.callTarget(RtStrCmp) // rax = -1 / 0 / +1
+		mc.G.cmpRI(RAX, 0)
+		mc.G.setccAl(mc.cmpToCC(ins.Aux, false))
+		off := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, off, RAX)
+		return
+	}
+	if op == gomir.OpIfaceCmp {
+		mc.loadValIface(ins.A) // rax=typeID, rdx=dataWord
+		if ins.C == 1 {
+			// Compare interface against nil: nil iff typeID == 0
+			mc.G.testRR(RAX, RAX)
+			if ins.Aux == golex.TokEqEq { mc.G.setccAl(CCEq) } else { mc.G.setccAl(CCNe) }
+		} else {
+			mc.G.pushR(RAX); mc.G.pushR(RDX)
+			mc.loadValIface(ins.B)
+			mc.G.popR(R9) // a.data
+			mc.G.popR(R8) // a.typeID
+			neLbl := mc.G.newLabel()
+			doneLbl := mc.G.newLabel()
+			mc.G.cmpRR(R8, RAX)
+			mc.G.jccLabel(CCNe, neLbl)
+			mc.G.cmpRR(R9, RDX)
+			mc.G.jccLabel(CCNe, neLbl)
+			if ins.Aux == golex.TokEqEq { mc.G.movRI64(RAX, 1) } else { mc.G.movRI64(RAX, 0) }
+			mc.G.jmpLabel(doneLbl)
+			mc.G.bindLabel(neLbl)
+			if ins.Aux == golex.TokEqEq { mc.G.movRI64(RAX, 0) } else { mc.G.movRI64(RAX, 1) }
+			mc.G.bindLabel(doneLbl)
+		}
+		off := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, off, RAX)
+		return
+	}
+	if op == gomir.OpStrToBytes {
+		mc.loadValStr(ins.A) // rax=ptr, rdx=len
+		pOff := mc.G.allocLocal(8)
+		lOff := mc.G.allocLocal(8)
+		mc.G.store64(RBP, pOff, RAX); mc.G.store64(RBP, lOff, RDX)
+		mc.G.movRR(RDI, RDX)
+		mc.G.callTarget(RtRegionAlloc) // rax = new zeroed buf
+		mc.G.pushR(RAX)
+		mc.G.movRR(RDI, RAX)
+		mc.G.load64(RSI, RBP, pOff)
+		mc.G.load64(RCX, RBP, lOff)
+		mc.G.repMovsb()
+		mc.G.popR(RAX)
+		mc.G.load64(RDX, RBP, lOff)
+		off := mc.ensureValSlot(ins.Dst, 24)
+		mc.G.store64(RBP, off, RAX)
+		mc.G.store64(RBP, off+8, RDX)
+		mc.G.store64(RBP, off+16, RDX)
+		return
+	}
+	if op == gomir.OpBytesToStr {
+		mc.loadValSlice(ins.A) // rax=ptr, rdx=len
+		off := mc.ensureValSlot(ins.Dst, 16)
+		mc.G.store64(RBP, off, RAX)
+		mc.G.store64(RBP, off+8, RDX)
 		return
 	}
 	if op == gomir.OpBin {
@@ -1170,12 +1276,26 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 				mc.G.popR(RAX); mc.G.popR(RDX); mc.G.popR(RCX)
 			}
 		} else if ins.Aux == 2 {
-			mc.loadValScalar(RAX, ins.A)
-			mc.loadValScalar(RDX, ins.B)
+			r1ty := mc.Mir.ValType[ins.B]
+			if mc.Env.IsIface(r1ty) {
+				// (scalar, interface/error) -> RAX = scalar, RDX = typeID, RCX = dataWord
+				mc.loadValIface(ins.B) // rax=typeID, rdx=dataWord
+				mc.G.movRR(RCX, RDX)
+				mc.G.movRR(RDX, RAX)
+				mc.loadValScalar(RAX, ins.A)
+			} else if mc.Env.IsString(r1ty) {
+				mc.loadValStr(ins.B)
+				mc.G.movRR(RCX, RDX)
+				mc.G.movRR(RDX, RAX)
+				mc.loadValScalar(RAX, ins.A)
+			} else {
+				mc.loadValScalar(RAX, ins.A)
+				mc.loadValScalar(RDX, ins.B)
+			}
 			if mc.G.curDeferCnt > 0 {
-				mc.G.pushR(RDX); mc.G.pushR(RAX)
+				mc.G.pushR(RCX); mc.G.pushR(RDX); mc.G.pushR(RAX)
 				mc.emitMirDefers()
-				mc.G.popR(RAX); mc.G.popR(RDX)
+				mc.G.popR(RAX); mc.G.popR(RDX); mc.G.popR(RCX)
 			}
 		} else {
 			mc.emitMirDefers()
@@ -1430,9 +1550,16 @@ func (mc *MirGenCtx) emitMirCall(ins gomir.Inst) {
 	// Store call return value(s) into ins.Dst (and ins.Dst+1 if 2-value return)
 	if ins.Aux >= 2 && ins.Dst != 0 {
 		o0 := mc.ensureValSlot(ins.Dst, 8)
-		o1 := mc.ensureValSlot(ins.Dst+1, 8)
 		mc.G.store64(RBP, o0, RAX)
-		mc.G.store64(RBP, o1, RDX)
+		r1ty := mc.Mir.ValType[ins.Dst+1]
+		if mc.Env.IsIface(r1ty) || mc.Env.IsString(r1ty) {
+			o1 := mc.ensureValSlot(ins.Dst+1, 16)
+			mc.G.store64(RBP, o1, RDX)
+			mc.G.store64(RBP, o1+8, RCX)
+		} else {
+			o1 := mc.ensureValSlot(ins.Dst+1, 8)
+			mc.G.store64(RBP, o1, RDX)
+		}
 	} else if ins.Aux == 1 && ins.Dst != 0 {
 		rty := ins.Type
 		u := mc.Env.Under(rty)
@@ -1518,7 +1645,19 @@ func (mc *MirGenCtx) emitMirIfaceCall(ins gomir.Inst) {
 	}
 	mc.G.addRI(RSP, outBytes)
 
-	if mSig.D >= 1 && ins.Dst != 0 {
+	if mSig.D >= 2 && ins.Dst != 0 {
+		o0 := mc.ensureValSlot(ins.Dst, 8)
+		mc.G.store64(RBP, o0, RAX)
+		r1ty := mc.Mir.ValType[ins.Dst+1]
+		if mc.Env.IsIface(r1ty) || mc.Env.IsString(r1ty) {
+			o1 := mc.ensureValSlot(ins.Dst+1, 16)
+			mc.G.store64(RBP, o1, RDX)
+			mc.G.store64(RBP, o1+8, RCX)
+		} else {
+			o1 := mc.ensureValSlot(ins.Dst+1, 8)
+			mc.G.store64(RBP, o1, RDX)
+		}
+	} else if mSig.D == 1 && ins.Dst != 0 {
 		rty := ins.Type
 		if mc.Env.IsString(rty) || mc.Env.IsIface(rty) {
 			o0 := mc.ensureValSlot(ins.Dst, 16)

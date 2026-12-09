@@ -16,6 +16,8 @@ const (
 	MaxMethods   usize = 2048
 	MaxAllocs    usize = 2048
 	MaxIfaceImpl usize = 1024
+	MaxPkgs      usize = 64
+	MaxExports   usize = 2048
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -58,6 +60,7 @@ const (
 	TYUntypedNil u32 = 18
 	TYVoid       u32 = 19
 	TYAny        u32 = 20
+	TYError      u32 = 21 // predeclared `error` interface { Error() string }
 
 	// Symbol kinds
 	SymNone    u8 = 0
@@ -131,6 +134,27 @@ type Sym struct {
 	RecvType u32 // Named TypeID for methods
 	ConstVal i64
 	CapMask  u32 // Inferred capabilities for SymFunc
+	PkgID    u16 // 1-based package ID in TypeEnv.Pkgs (0 = universe)
+	PkgPad   u16
+}
+
+type PkgSpec struct {
+	ImportPathStr u32
+	PkgNameStr    u32
+	FileStart     u32
+	FileCount     u32
+}
+
+type PkgInfo struct {
+	ImportPathStr u32
+	PkgNameStr    u32
+	ExportStart   u32
+	ExportCount   u32
+}
+
+type PkgExport struct {
+	Name  u32
+	SymID u32
 }
 
 type AllocSite struct {
@@ -175,6 +199,11 @@ type TypeEnv struct {
 	IfaceImpls     [MaxIfaceImpl]IfaceImpl
 	IfaceImplCount u32
 
+	Pkgs        [MaxPkgs]PkgInfo
+	PkgCount    u32 // 1-based (0 = invalid)
+	Exports     [MaxExports]PkgExport
+	ExportCount u32
+
 	PkgCapMask     u32
 	ProvenBCECount u32
 	TotalIdxCount  u32
@@ -192,13 +221,15 @@ func alignUp(v u32, a u32) u32 {
 }
 
 func (e *TypeEnv) Reset() {
-	e.TypeCount = 21
+	e.TypeCount = 22
 	e.FieldCount = 0
 	e.TypeListCount = 0
 	e.SymCount = 1 // Sym 0 = invalid
 	e.Syms[0] = Sym{}
 	e.AllocCount = 0
 	e.IfaceImplCount = 0
+	e.PkgCount = 1
+	e.ExportCount = 0
 	e.PkgCapMask = 0
 	e.ProvenBCECount = 0
 	e.TotalIdxCount = 0
@@ -227,6 +258,7 @@ func (e *TypeEnv) Reset() {
 	e.Types[TYUntypedNil] = Type{Kind: TKUntypedNil, Size: 8, Align: 8}
 	e.Types[TYVoid] = Type{Kind: TKVoid, Size: 0, Align: 1}
 	e.Types[TYAny] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
+	e.Types[TYError] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
 
 	for i := usize(0); i < goast.MaxNodes; i++ {
 		e.NodeType[i] = 0
@@ -237,6 +269,42 @@ func (e *TypeEnv) Reset() {
 		e.NodeAllocTier[i] = 0
 		e.NodeIfaceMeth[i] = 0
 	}
+}
+
+func (e *TypeEnv) InitErrorType(p *gopool.Pool) {
+	errName := p.InternStr("Error")
+	retIds := [1]u32{TYString}
+	rs, rc := e.PushTypeList(retIds[:])
+	sigTy := e.AddType(Type{Kind: TKFunc, Size: 8, Align: 8, A: 0, B: 0, C: rs, D: rc})
+	ms := e.FieldCount
+	if usize(e.FieldCount) < MaxFields {
+		e.Fields[e.FieldCount] = Field{Name: errName, TypeID: sigTy, Offset: 0}
+		e.FieldCount++
+	}
+	e.Types[TYError] = Type{Kind: TKIface, Size: 16, Align: 8, A: ms, B: 1}
+}
+
+func (e const *TypeEnv) FindPkgByPath(importPathStr u32) u32 {
+	for i := u32(1); i < e.PkgCount; i++ {
+		if e.Pkgs[i].ImportPathStr == importPathStr {
+			return i
+		}
+	}
+	return 0
+}
+
+func (e const *TypeEnv) LookupPkgExport(pkgID u32, nameStr u32) u32 {
+	if pkgID == 0 || pkgID >= e.PkgCount {
+		return 0
+	}
+	pi := e.Pkgs[pkgID]
+	for i := u32(0); i < pi.ExportCount; i++ {
+		ex := e.Exports[pi.ExportStart+i]
+		if ex.Name == nameStr {
+			return ex.SymID
+		}
+	}
+	return 0
 }
 
 func (e const *TypeEnv) Under(tid u32) u32 {
@@ -605,6 +673,7 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYUint64 { return copy(dst, const []byte("uint64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("any")) }
+	if tid == TYError { return copy(dst, const []byte("error")) }
 	t := e.Types[tid]
 	if t.Kind == TKNamed {
 		return copy(dst, p.StrSlice(t.A))
@@ -642,6 +711,7 @@ func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYUint8 { return copy(dst, const []byte("byte")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("any")) }
+	if tid == TYError { return copy(dst, const []byte("error")) }
 	if tid > 0 && tid < e.TypeCount && e.Types[tid].Kind == TKNamed {
 		return copy(dst, p.StrSlice(e.Types[tid].A))
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/rosenk/zerogo/goast"
 	"github.com/rosenk/zerogo/gotype"
 	"github.com/rosenk/zerogo/gomir"
+	"github.com/rosenk/zerogo/gostd"
 	"github.com/rosenk/zerogo/gocodegen"
 )
 
@@ -24,8 +25,14 @@ var gMir gomir.Program
 var gCG gocodegen.CodeGen
 var gReadBuf [262144]byte
 var gDirBuf [32768]byte
-var gFileRoots [64]u32
+var gFileRoots [128]u32
 var gFileRootCnt usize
+var gUserRoots [64]u32
+var gUserRootCnt usize
+var gPkgSpecs [64]gotype.PkgSpec
+var gPkgSpecCnt usize
+var gLoadedImports [64]u32
+var gLoadedImportCnt usize
 
 func printDiags(io Stdio) {
 	var line [512]byte
@@ -98,9 +105,106 @@ func loadOneFile(io Stdio, fs FS, path string) bool {
 		printDiags(io)
 		return false
 	}
-	if gFileRootCnt < len(gFileRoots) {
-		gFileRoots[gFileRootCnt] = root
+	if gUserRootCnt < len(gUserRoots) {
+		gUserRoots[gUserRootCnt] = root
+		gUserRootCnt++
+	}
+	return true
+}
+
+func isImportLoaded(impStr u32) bool {
+	for i := usize(0); i < gLoadedImportCnt; i++ {
+		if gLoadedImports[i] == impStr {
+			return true
+		}
+	}
+	return false
+}
+
+// loadEmbeddedStdPkg recursively loads an embedded Go 1.27.5 stdlib package
+// directly from `gostd.Archive()` (zero external files, zero installed Go needed!)
+// in topological dependency order.
+func loadEmbeddedStdPkg(io Stdio, impStr u32, depth u32) bool decreases(16 - depth) {
+	if depth >= 16 || impStr == 0 || isImportLoaded(impStr) {
+		return true
+	}
+	impBytes := gPool.StrSlice(impStr)
+	if !gostd.HasPackage(impBytes) {
+		return true
+	}
+	if gLoadedImportCnt < len(gLoadedImports) {
+		gLoadedImports[gLoadedImportCnt] = impStr
+		gLoadedImportCnt++
+	}
+
+	var entries [16]gostd.FileEntry
+	cnt := gostd.PackageFiles(impBytes, entries[:])
+	if cnt == 0 {
+		return true
+	}
+	arc := gostd.Archive()
+	var localRoots [16]u32
+	localCnt := usize(0)
+	var pkgNameStr u32 = 0
+
+	for i := usize(0); i < cnt; i++ {
+		e := entries[i]
+		pSlice := arc[e.PathOff : e.PathOff+e.PathLen]
+		dSlice := arc[e.DataOff : e.DataOff+e.DataLen]
+		var vpath [256]byte
+		vp := copy(vpath[:], const []byte("std/"))
+		vp += copy(vpath[vp:], pSlice)
+		fid, ok := gPool.AddFile(vpath[:vp], dSlice)
+		if !ok {
+			_ = io.WriteStderr(const []byte("zerogo: embedded stdlib pool exhausted\n"))
+			return false
+		}
+		golex.Lex(&gPool, fid, &gToks)
+		if gPool.HasErrors() {
+			printDiags(io)
+			return false
+		}
+		root := goast.ParseFile(&gPool, &gToks, &gTree, fid)
+		if gPool.HasErrors() {
+			printDiags(io)
+			return false
+		}
+		if pkgNameStr == 0 {
+			pkgNameStr = gTree.Nodes[root].Name
+		}
+		if localCnt < len(localRoots) {
+			localRoots[localCnt] = root
+			localCnt++
+		}
+	}
+
+	// Recursively load transitive stdlib imports FIRST (topological post-order!)
+	for i := usize(0); i < localCnt; i++ {
+		fn := gTree.Nodes[localRoots[i]]
+		for k := u32(0); k < fn.B; k++ {
+			nid := gTree.List[fn.A+k]
+			if gTree.Nodes[nid].Kind == goast.NKImport {
+				if !loadEmbeddedStdPkg(io, gTree.Nodes[nid].A, depth+1) {
+					return false
+				}
+			}
+		}
+	}
+
+	// Register this package's files and PkgSpec in topological order
+	fStart := u32(gFileRootCnt)
+	for i := usize(0); i < localCnt && gFileRootCnt < len(gFileRoots); i++ {
+		gFileRoots[gFileRootCnt] = localRoots[i]
 		gFileRootCnt++
+	}
+	if gPkgSpecCnt < len(gPkgSpecs) {
+		gPkgSpecs[gPkgSpecCnt] = gotype.PkgSpec{
+			ImportPathStr: impStr,
+			PkgNameStr:    pkgNameStr,
+			FileStart:     fStart,
+			FileCount:     u32(localCnt),
+		}
+		gPkgSpecCnt++
 	}
 	return true
 }
@@ -111,10 +215,12 @@ func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 	gEnv.Reset()
 	gMir.Reset()
 	gFileRootCnt = 0
+	gUserRootCnt = 0
+	gPkgSpecCnt = 0
+	gLoadedImportCnt = 0
 
 	if fs.IsDir(path) {
 		dn := fs.ListDir(path, gDirBuf[:])
-		// Collect sorted/filtered *.go files (excluding *_test.go)
 		var start usize = 0
 		var pbuf [512]byte
 		pb := const []byte(path)
@@ -137,7 +243,7 @@ func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 				start = i + 1
 			}
 		}
-		if gFileRootCnt == 0 {
+		if gUserRootCnt == 0 {
 			var eb [256]byte
 			en := formatTo(eb[:], "zerogo: no .go files found in '%s'\n", path)
 			_ = io.WriteStderr(eb[:en])
@@ -149,7 +255,40 @@ func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 		}
 	}
 
-	gotype.CheckPackage(&gPool, &gTree, &gEnv, gFileRoots[:gFileRootCnt])
+	// Resolve and load all imported embedded Go stdlib packages (topological order!)
+	for ui := usize(0); ui < gUserRootCnt; ui++ {
+		fn := gTree.Nodes[gUserRoots[ui]]
+		for k := u32(0); k < fn.B; k++ {
+			nid := gTree.List[fn.A+k]
+			if gTree.Nodes[nid].Kind == goast.NKImport {
+				if !loadEmbeddedStdPkg(io, gTree.Nodes[nid].A, 0) {
+					return false
+				}
+			}
+		}
+	}
+
+	// Append user package last
+	uStart := u32(gFileRootCnt)
+	var uPkgName u32 = gPool.InternStr("main")
+	if gUserRootCnt > 0 && gTree.Nodes[gUserRoots[0]].Name != 0 {
+		uPkgName = gTree.Nodes[gUserRoots[0]].Name
+	}
+	for ui := usize(0); ui < gUserRootCnt && gFileRootCnt < len(gFileRoots); ui++ {
+		gFileRoots[gFileRootCnt] = gUserRoots[ui]
+		gFileRootCnt++
+	}
+	if gPkgSpecCnt < len(gPkgSpecs) {
+		gPkgSpecs[gPkgSpecCnt] = gotype.PkgSpec{
+			ImportPathStr: uPkgName,
+			PkgNameStr:    uPkgName,
+			FileStart:     uStart,
+			FileCount:     u32(gUserRootCnt),
+		}
+		gPkgSpecCnt++
+	}
+
+	gotype.CheckPackages(&gPool, &gTree, &gEnv, gFileRoots[:gFileRootCnt], gPkgSpecs[:gPkgSpecCnt])
 	if gPool.HasErrors() {
 		printDiags(io)
 		return false
@@ -349,7 +488,7 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.4.0 (MIR->x86-64 + RegAlloc + Andersen + Linear + BiBOP + Linter, FinCore v0.52.2)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.5.0 (Go 1.27.5 target, standalone embedded stdlib, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "lint") {

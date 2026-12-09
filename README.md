@@ -4,9 +4,10 @@ An independent, from-scratch, **zero-GC**, **zero-external-toolchain** native co
 
 ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 ELF64 binaries with DWARF v4 debug info (no GCC, no LLVM, no `as`/`ld`, no tracing garbage collector) while catching classes of bugs at compile time that official `go build` silently accepts.
 
-## Highlights (`v0.4.0`)
+## Highlights (`v0.5.0` — Go 1.27.5 Target)
 
-- **Direct MIR → Optimizer → Register Allocator → x86-64 Pipeline:** compiles Go AST → typed CFG MIR (`gomir/`) → Andersen points-to & linear analysis → constant folding / copy-prop / DCE / small-slice stack promotion → loop-weighted callee-saved hardware register allocator (`RBX, R12..R15`) → fused compare-branch & direct x86-64 machine code (`gocodegen/mir_x64.fc`).
+- **100% Standalone Single Executable (~544 KB):** embeds ZeroGo's Go 1.27.5-compatible standard library (`errors`, `internal/bytealg`, `math/bits`, `strings`, `bytes`, `strconv`, `sort`, `io`) directly inside `bin/zerogo` via FinCore `embedBytes("std.bin")` — zero installed Go, zero GCC/LLVM, zero external files on disk.
+- **Direct MIR → Optimizer → Register Allocator → x86-64 Pipeline:** compiles multi-package Go AST → typed CFG MIR (`gomir/`) → Andersen points-to & linear analysis → constant folding / copy-prop / DCE / small-slice stack promotion → loop-weighted callee-saved hardware register allocator (`RBX, R12..R15`) → fused compare-branch & direct x86-64 machine code (`gocodegen/mir_x64.fc`).
 - **5-Tier Zero-GC Memory Engine** (powered by `gomir/` + whole-program Andersen points-to + Inferred Linear Types):
   - **Tier 0 (Stack):** non-escaping allocations and small constant `make([]T, N)` stay on the stack frame (0 heap, 0 RC).
   - **Tier 1 (Scoped Bump Region):** LIFO/temporary allocations reclaim in **O(1)** (3 instructions on return) with zero GC pauses.
@@ -22,7 +23,7 @@ ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 EL
 
 ## Measured Results vs `go build -ldflags="-s -w"`
 
-All 6 examples produce **bit-for-bit identical `stdout`** to official `go build`:
+All 7 examples produce **bit-for-bit identical `stdout`** to official `go build`:
 
 | Example | `zerogo` size | `go -s -w` | Size ratio | `zerogo` time | `go` time | Notes |
 |---|---:|---:|---:|---:|---:|---|
@@ -32,6 +33,7 @@ All 6 examples produce **bit-for-bit identical `stdout`** to official `go build`
 | [examples/shapes/](examples/shapes/main.go) *(2 files, interfaces, maps, 50k scoped allocs)* | **8,639 B** | 1,544,352 B | **178×** | 12.34 ms | 7.17 ms | `--no-heap` PASS, 0 lint warnings |
 | [examples/bibop_cache.go](examples/bibop_cache.go) *(500 BiBOP allocs + call-site devirt)* | **4,693 B** | 1,536,160 B | **327×** | **0.57 ms** | 2.50 ms | **4.4× faster** |
 | [examples/linear_drop.go](examples/linear_drop.go) *(100,000 map insert+delete cycles)* | **3,351 B** | 1,536,160 B | **458×** | **10.28 ms** | 17.39 ms | **1.69× faster**, **264 KB RSS** vs **3,672 KB** (**13.9× less RAM**) |
+| [examples/stdlib_demo.go](examples/stdlib_demo.go) *(8 embedded Go stdlib packages, standalone exe)* | **42,630 B** | 1,601,696 B | **37×** | — | — | **100% standalone** (`env -i`, no Go installed) |
 
 ## Quickstart
 
@@ -67,4 +69,4 @@ gdb -ex "b main.main" /tmp/shapes_dbg
 - `gomir/` — typed CFG MIR, whole-program Andersen points-to/devirtualization solver, path-sensitive linear & alias-race checker
 - `gocodegen/` — direct x86-64 machine code emitter, open-addressing hash map runtime (`rt_map.fc`), 16 KiB BiBOP slab + interior-pointer RC runtime (`rt_bibop.fc`), static ELF64 + DWARF v4 linker (`elf.fc`)
 
-See [DESIGN.md](./DESIGN.md) for the full architecture and roadmap.
+See [DESIGN.md](./DESIGN.md) for the full architecture and roadmap, and [HANDOFF.md](./HANDOFF.md) for current engineering status and next steps.

@@ -36,10 +36,10 @@ jobs:
           make test
           ./bin/zerogo version
 
-      - name: Differential test all 6 real Go examples vs official go build
+      - name: Differential test all 7 real Go examples vs official go build
         run: |
           set -euo pipefail
-          for ex in hello.go fib.go quicksort.go shapes bibop_cache.go linear_drop.go; do
+          for ex in hello.go fib.go quicksort.go shapes bibop_cache.go linear_drop.go stdlib_demo.go; do
             echo "=== Testing $ex ==="
             ./bin/zerogo build -v -o "/tmp/zg_$ex" "examples/$ex"
             if [ -d "examples/$ex" ]; then
@@ -50,6 +50,15 @@ jobs:
             diff -u <("/tmp/go_$ex") <("/tmp/zg_$ex")
             echo "$ex: EXACT MATCH!"
           done
+
+      - name: Verify standalone single-exe zerogo (no Go, no external files)
+        run: |
+          set -euo pipefail
+          cp bin/zerogo /tmp/zerogo_standalone
+          cp examples/stdlib_demo.go /tmp/standalone_test.go
+          (cd /tmp && env -i PATH=/usr/bin:/bin /tmp/zerogo_standalone build -v -o /tmp/zg_standalone_out /tmp/standalone_test.go)
+          diff -u <("/tmp/go_stdlib_demo.go") <("/tmp/zg_standalone_out")
+          echo "STANDALONE SINGLE-EXE: EXACT MATCH!"
 
       - name: Verify --no-heap and zerogo lint modes
         run: |

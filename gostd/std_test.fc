@@ -1,0 +1,26 @@
+package gostd_test
+
+import (
+	"std/testing"
+	"github.com/rosenk/zerogo/gostd"
+)
+
+func TestEmbeddedStdArchiveLookup(t *testing.T) {
+	t.Assert(gostd.FileCount() >= 8, "embedded std.bin contains >= 8 Go stdlib files")
+	t.Assert(gostd.HasPackage(const []byte("errors")), "has embedded errors")
+	t.Assert(gostd.HasPackage(const []byte("strings")), "has embedded strings")
+	t.Assert(gostd.HasPackage(const []byte("bytes")), "has embedded bytes")
+	t.Assert(gostd.HasPackage(const []byte("strconv")), "has embedded strconv")
+	t.Assert(gostd.HasPackage(const []byte("sort")), "has embedded sort")
+	t.Assert(gostd.HasPackage(const []byte("io")), "has embedded io")
+	t.Assert(gostd.HasPackage(const []byte("math/bits")), "has embedded math/bits")
+	t.Assert(gostd.HasPackage(const []byte("internal/bytealg")), "has embedded internal/bytealg")
+	t.Assert(!gostd.HasPackage(const []byte("nonexistent/pkg")), "missing pkg returns false")
+
+	var files [8]gostd.FileEntry
+	n := gostd.PackageFiles(const []byte("errors"), files[:])
+	t.Assert(n == 1, "errors package has 1 file")
+	arc := gostd.Archive()
+	src := arc[files[0].DataOff : files[0].DataOff+files[0].DataLen]
+	t.Assert(len(src) > 100, "embedded errors/errors.go content is intact")
+}

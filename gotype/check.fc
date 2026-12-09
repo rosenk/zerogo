@@ -45,6 +45,7 @@ type Checker struct {
 	resCount     usize
 	closeNameStr u32
 	inGoroutine  bool
+	curPkgID     u32
 }
 
 func (c *Checker) pushScope() {
@@ -112,6 +113,8 @@ func (c *Checker) seedUniverse() {
 	c.bindType("float64", TYFloat64)
 	c.bindType("string", TYString)
 	c.bindType("any", TYAny)
+	c.env.InitErrorType(c.p)
+	c.bindType("error", TYError)
 
 	// Predeclared constants
 	c.bindConst("true", TYBool, 1)
@@ -159,16 +162,93 @@ func CheckFile(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNode u32)
 	CheckPackage(p, tr, env, files[:])
 }
 
-// CheckPackage performs full multi-file Go type checking, interface satisfaction
-// & devirtualization tracking, 4-tier escape classification, BCE, strict resource
-// leak / data-race / static-OOB checking, and capability auditing.
+// CheckPackage checks a single multi-file package (wrapper over CheckPackages).
 func CheckPackage(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNodes const []u32) {
+	mainNm := p.InternStr("main")
+	specs := [1]PkgSpec{PkgSpec{ImportPathStr: mainNm, PkgNameStr: mainNm, FileStart: 0, FileCount: u32(len(fileNodes))}}
+	CheckPackages(p, tr, env, fileNodes, specs[:])
+}
+
+// CheckPackages performs full multi-package Go type checking in topological order
+// (dependencies first so imported stdlib/local packages export their types, funcs,
+// vars, and constants to importing packages).
+func CheckPackages(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, allFiles const []u32, pkgs const []PkgSpec) {
 	var c Checker
 	c.p = p
 	c.tr = tr
 	c.env = env
 	c.seedUniverse()
-	c.pushScope() // package scope
+
+	for pi := usize(0); pi < len(pkgs); pi++ {
+		ps := pkgs[pi]
+		pkgID := env.PkgCount
+		if usize(pkgID) >= MaxPkgs {
+			break
+		}
+		env.PkgCount++
+		env.Pkgs[pkgID] = PkgInfo{
+			ImportPathStr: ps.ImportPathStr,
+			PkgNameStr:    ps.PkgNameStr,
+			ExportStart:   env.ExportCount,
+			ExportCount:   0,
+		}
+		c.curPkgID = pkgID
+		c.pushScope() // package scope
+		fileNodes := allFiles[ps.FileStart : ps.FileStart+ps.FileCount]
+		c.checkOnePackage(fileNodes, pkgID)
+		c.popScope()
+	}
+
+	// Whole-program transitive capability fixed-point across all loaded packages
+	for iter := u32(0); iter < 8; iter++ {
+		changed := false
+		for fi := usize(0); fi < len(allFiles); fi++ {
+			fileNode := allFiles[fi]
+			if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+				continue
+			}
+			fn := tr.Nodes[fileNode]
+			for i := u32(0); i < fn.B; i++ {
+				nid := tr.List[fn.A+i]
+				if tr.Nodes[nid].Kind == goast.NKFuncDecl && tr.Nodes[nid].C != 0 {
+					fsym := env.NodeSym[nid]
+					before := env.Syms[fsym].CapMask
+					c.propagateCaps(tr.Nodes[nid].C, fsym)
+					if env.Syms[fsym].CapMask != before {
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for i := u32(1); i < env.SymCount; i++ {
+		if env.Syms[i].Kind == SymFunc {
+			env.PkgCapMask |= env.Syms[i].CapMask
+		}
+	}
+}
+
+func isExportedName(p const *gopool.Pool, nameStr u32) bool {
+	b := p.StrSlice(nameStr)
+	return len(b) > 0 && b[0] >= 'A' && b[0] <= 'Z'
+}
+
+func (c *Checker) exportSym(pkgID u32, nameStr u32, sid u32) {
+	if !isExportedName(c.p, nameStr) || usize(c.env.ExportCount) >= MaxExports {
+		return
+	}
+	c.env.Exports[c.env.ExportCount] = PkgExport{Name: nameStr, SymID: sid}
+	c.env.ExportCount++
+	c.env.Pkgs[pkgID].ExportCount++
+}
+
+func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
+	p := c.p
+	tr := c.tr
+	env := c.env
 
 	// Pass 1: Register imports & named type placeholders across all package files
 	for fi := usize(0); fi < len(fileNodes); fi++ {
@@ -206,16 +286,18 @@ func CheckPackage(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNodes 
 				if gopool.BytesEqStr(path, "unsafe") { capM = CapUnsafe }
 				if gopool.BytesEqStr(path, "reflect") { capM = CapReflect }
 				if gopool.BytesEqStr(path, "time") { capM = CapTime }
+				loadedPkgID := env.FindPkgByPath(nd.A)
 				if c.lookupCurrentBlock(pkgName) == 0 {
-					sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: nid, CapMask: capM})
+					sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: loadedPkgID, CapMask: capM, PkgID: u16(pkgID)})
 					c.bind(pkgName, sid)
 				}
 			} else if nd.Kind == goast.NKTypeDecl {
 				tid := env.AddType(Type{Kind: TKNamed, A: nd.Name, B: TYInvalid})
-				sid := env.AddSym(Sym{Kind: SymType, Name: nd.Name, TypeID: tid, DeclNode: nid})
+				sid := env.AddSym(Sym{Kind: SymType, Name: nd.Name, TypeID: tid, DeclNode: nid, PkgID: u16(pkgID)})
 				env.NodeSym[nid] = sid
 				env.NodeType[nid] = tid
 				c.bind(nd.Name, sid)
+				c.exportSym(pkgID, nd.Name, sid)
 			}
 		}
 	}
@@ -258,15 +340,16 @@ func CheckPackage(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNodes 
 						cv = env.NodeConstVal[nd.B]
 					}
 				}
-				sid := env.AddSym(Sym{Kind: SymConst, Name: nd.Name, TypeID: cty, DeclNode: nid, ConstVal: cv})
+				sid := env.AddSym(Sym{Kind: SymConst, Name: nd.Name, TypeID: cty, DeclNode: nid, ConstVal: cv, PkgID: u16(pkgID)})
 				env.NodeSym[nid] = sid
 				env.NodeType[nid] = cty
 				c.bind(nd.Name, sid)
+				c.exportSym(pkgID, nd.Name, sid)
 			}
 		}
 	}
 
-	// Pass 3: Resolve global vars and function/method signatures across all files
+	// Pass 3a: Resolve ALL function & method signatures first
 	for fi := usize(0); fi < len(fileNodes); fi++ {
 		fileNode := fileNodes[fi]
 		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
@@ -276,25 +359,7 @@ func CheckPackage(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNodes 
 		for i := u32(0); i < fn.B; i++ {
 			nid := tr.List[fn.A+i]
 			nd := tr.Nodes[nid]
-			if nd.Kind == goast.NKVarDecl {
-				var vt u32 = 0
-				if nd.C != 0 {
-					vt = c.resolveType(nd.C)
-				}
-				if nd.D != 0 {
-					et := env.DefaultType(c.checkExpr(nd.D))
-					if vt == 0 {
-						vt = et
-					}
-				}
-				if vt == 0 {
-					vt = TYInt
-				}
-				sid := env.AddSym(Sym{Kind: SymVar, Flags: 1, Name: nd.Name, TypeID: vt, DeclNode: nid})
-				env.NodeSym[nid] = sid
-				env.NodeType[nid] = vt
-				c.bind(nd.Name, sid)
-			} else if nd.Kind == goast.NKFuncDecl {
+			if nd.Kind == goast.NKFuncDecl {
 				sigTy := c.resolveFuncSig(nd.B)
 				var flags u8 = 0
 				var recvBase u32 = 0
@@ -315,12 +380,48 @@ func CheckPackage(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNodes 
 					TypeID:   sigTy,
 					DeclNode: nid,
 					RecvType: recvBase,
+					PkgID:    u16(pkgID),
 				})
 				env.NodeSym[nid] = sid
 				env.NodeType[nid] = sigTy
 				if flags == 0 {
 					c.bind(nd.Name, sid)
+					c.exportSym(pkgID, nd.Name, sid)
 				}
+			}
+		}
+	}
+
+	// Pass 3b: Resolve package-level vars (can call package funcs like `var EOF = errors.New("EOF")`)
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fileNode := fileNodes[fi]
+		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fileNode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl {
+				var vt u32 = 0
+				if nd.C != 0 {
+					vt = c.resolveType(nd.C)
+				}
+				if nd.D != 0 {
+					et := env.DefaultType(c.checkExpr(nd.D))
+					if vt == 0 {
+						vt = et
+					}
+					c.checkIfaceFlow(vt, et, nd.File, nd.Off)
+				}
+				if vt == 0 {
+					vt = TYInt
+				}
+				sid := env.AddSym(Sym{Kind: SymVar, Flags: 1, Name: nd.Name, TypeID: vt, DeclNode: nid, PkgID: u16(pkgID)})
+				env.NodeSym[nid] = sid
+				env.NodeType[nid] = vt
+				c.bind(nd.Name, sid)
+				c.exportSym(pkgID, nd.Name, sid)
 			}
 		}
 	}
@@ -338,37 +439,6 @@ func CheckPackage(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNodes 
 			if nd.Kind == goast.NKFuncDecl && nd.C != 0 {
 				c.checkFuncBody(nid)
 			}
-		}
-	}
-
-	// Pass 5: Transitive capability fixed-point across all package functions (Datalog-style)
-	for iter := u32(0); iter < 8; iter++ {
-		changed := false
-		for fi := usize(0); fi < len(fileNodes); fi++ {
-			fileNode := fileNodes[fi]
-			if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
-				continue
-			}
-			fn := tr.Nodes[fileNode]
-			for i := u32(0); i < fn.B; i++ {
-				nid := tr.List[fn.A+i]
-				if tr.Nodes[nid].Kind == goast.NKFuncDecl && tr.Nodes[nid].C != 0 {
-					fsym := env.NodeSym[nid]
-					before := env.Syms[fsym].CapMask
-					c.propagateCaps(tr.Nodes[nid].C, fsym)
-					if env.Syms[fsym].CapMask != before {
-						changed = true
-					}
-				}
-			}
-		}
-		if !changed {
-			break
-		}
-	}
-	for i := u32(1); i < env.SymCount; i++ {
-		if env.Syms[i].Kind == SymFunc {
-			env.PkgCapMask |= env.Syms[i].CapMask
 		}
 	}
 }
@@ -459,7 +529,15 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 	n := c.tr.Nodes[tnode]
 	var res u32 = TYInvalid
 	if n.Kind == goast.NKTypeName {
-		sid := c.lookupLocal(n.Name)
+		var sid u32 = 0
+		if n.A != 0 {
+			psym := c.lookupLocal(n.A)
+			if psym != 0 && c.env.Syms[psym].Kind == SymPkg && c.env.Syms[psym].DeclNode != 0 {
+				sid = c.env.LookupPkgExport(c.env.Syms[psym].DeclNode, n.Name)
+			}
+		} else {
+			sid = c.lookupLocal(n.Name)
+		}
 		if sid != 0 && c.env.Syms[sid].Kind == SymType {
 			res = c.env.Syms[sid].TypeID
 		} else {
@@ -1024,10 +1102,23 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 		bt := c.checkExpr(n.A)
 		bs := c.env.NodeSym[n.A]
 		if bs != 0 && c.env.Syms[bs].Kind == SymPkg {
-			// Package-qualified call like `fmt.Println` / `fmt.Printf`
 			c.env.Syms[c.curFnSym].CapMask |= c.env.Syms[bs].CapMask
-			c.env.NodeSym[en] = bs
-			res = TYVoid
+			if c.env.Syms[bs].DeclNode != 0 {
+				expSym := c.env.LookupPkgExport(c.env.Syms[bs].DeclNode, n.Name)
+				if expSym != 0 {
+					c.env.NodeSym[en] = expSym
+					res = c.env.Syms[expSym].TypeID
+					if c.env.Syms[expSym].Kind == SymConst {
+						c.env.NodeIsConst[en] = true
+						c.env.NodeConstVal[en] = c.env.Syms[expSym].ConstVal
+					}
+				} else {
+					c.p.AddError(n.File, n.Off, "undefined exported symbol in imported package")
+				}
+			} else {
+				c.env.NodeSym[en] = bs
+				res = TYVoid
+			}
 		} else {
 			if fty, _, ok := c.env.LookupField(bt, n.Name); ok {
 				res = fty
@@ -1131,6 +1222,17 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				if sid != 0 && c.env.Syms[sid].Kind == SymType {
 					ty = c.env.Syms[sid].TypeID
 				}
+			} else if c.tr.Nodes[n.A].Kind == goast.NKSelector {
+				sel := c.tr.Nodes[n.A]
+				if c.tr.Nodes[sel.A].Kind == goast.NKIdent {
+					psym := c.lookupLocal(c.tr.Nodes[sel.A].Name)
+					if psym != 0 && c.env.Syms[psym].Kind == SymPkg && c.env.Syms[psym].DeclNode != 0 {
+						esym := c.env.LookupPkgExport(c.env.Syms[psym].DeclNode, sel.Name)
+						if esym != 0 && c.env.Syms[esym].Kind == SymType {
+							ty = c.env.Syms[esym].TypeID
+						}
+					}
+				}
 			} else {
 				ty = c.resolveType(n.A)
 			}
@@ -1158,7 +1260,16 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			c.env.RecordAlloc(en, n.File, n.Off, ty, Tier1Region, c.curFnSym)
 		}
 	} else if n.Kind == goast.NKCall {
-		// Check type conversion `int(x)`, `byte(x)`, `uint64(x)`, etc.
+		// Check slice type conversion `[]byte(s)`!
+		if c.tr.Nodes[n.A].Kind == goast.NKTypeSlice && n.C == 1 {
+			_ = c.checkExpr(c.tr.List[n.B])
+			res = c.resolveType(n.A)
+			c.env.NodeType[en] = res
+			c.env.RecordAlloc(en, n.File, n.Off, res, Tier1Region, c.curFnSym)
+			c.depth--
+			return res
+		}
+		// Check type conversion `int(x)`, `byte(x)`, `string(b)`, `uint64(x)`, etc.
 		if c.tr.Nodes[n.A].Kind == goast.NKIdent {
 			sid := c.lookupLocal(c.tr.Nodes[n.A].Name)
 			if sid != 0 && c.env.Syms[sid].Kind == SymType && n.C == 1 {

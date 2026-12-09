@@ -208,9 +208,9 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			if ins.Op == OpNop { continue }
 			if ins.Op == OpAlloc {
 				if ins.B != 0 { useCnt[ins.B]++ }
-			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen {
+			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen || ins.Op == OpStrToBytes || ins.Op == OpBytesToStr {
 				if ins.A != 0 { useCnt[ins.A]++ }
-			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpMapGet || ins.Op == OpMapDel {
+			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpStrCmp || ins.Op == OpIfaceCmp || ins.Op == OpMapGet || ins.Op == OpMapDel {
 				if ins.A != 0 { useCnt[ins.A]++ }
 				if ins.B != 0 { useCnt[ins.B]++ }
 			} else if ins.Op == OpMapSet || ins.Op == OpSliceExpr {
