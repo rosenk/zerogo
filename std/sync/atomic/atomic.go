@@ -81,3 +81,18 @@ func (x *Uint64) CompareAndSwap(old, new uint64) bool {
 	return false
 }
 
+
+type Pointer[T any] struct {
+	v *T
+}
+
+func (x *Pointer[T]) Load() *T             { return x.v }
+func (x *Pointer[T]) Store(val *T)         { x.v = val }
+func (x *Pointer[T]) Swap(new *T) (old *T) { old = x.v; x.v = new; return old }
+func (x *Pointer[T]) CompareAndSwap(old, new *T) bool {
+	if x.v == old {
+		x.v = new
+		return true
+	}
+	return false
+}

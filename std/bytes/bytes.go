@@ -4,6 +4,7 @@ package bytes
 import (
 	"internal/bytealg"
 	"io"
+	"unicode/utf8"
 )
 
 func Compare(a, b []byte) int {
@@ -172,4 +173,129 @@ func (r *Reader) ReadByte() (byte, error) {
 	b := r.s[r.i]
 	r.i++
 	return b, nil
+}
+
+func Index(s, sep []byte) int {
+	n := len(sep)
+	if n == 0 {
+		return 0
+	}
+	if n == 1 {
+		return IndexByte(s, sep[0])
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		if s[i] == sep[0] && Equal(s[i:i+n], sep) {
+			return i
+		}
+	}
+	return -1
+}
+
+func LastIndex(s, sep []byte) int {
+	n := len(sep)
+	if n == 0 {
+		return len(s)
+	}
+	if n == 1 {
+		return bytealg.LastIndexByte(s, sep[0])
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := len(s) - n; i >= 0; i-- {
+		if s[i] == sep[0] && Equal(s[i:i+n], sep) {
+			return i
+		}
+	}
+	return -1
+}
+
+func Cut(s, sep []byte) (before, after []byte, found bool) {
+	if i := Index(s, sep); i >= 0 {
+		return s[:i], s[i+len(sep):], true
+	}
+	return s, nil, false
+}
+
+func IndexRune(s []byte, r rune) int {
+	if r < utf8.RuneSelf && r >= 0 {
+		return IndexByte(s, byte(r))
+	}
+	for i := 0; i < len(s); {
+		cr, sz := utf8.DecodeRune(s[i:])
+		if cr == r {
+			return i
+		}
+		i += sz
+	}
+	return -1
+}
+
+func IndexFunc(s []byte, f func(r rune) bool) int {
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRune(s[i:])
+		if f(r) {
+			return i
+		}
+		i += sz
+	}
+	return -1
+}
+
+func ContainsAny(b []byte, chars string) bool {
+	if chars == "" {
+		return false
+	}
+	for i := 0; i < len(b); {
+		r, sz := utf8.DecodeRune(b[i:])
+		for j := 0; j < len(chars); {
+			cr, csz := utf8.DecodeRuneInString(chars[j:])
+			if r == cr {
+				return true
+			}
+			j += csz
+		}
+		i += sz
+	}
+	return false
+}
+
+func TrimRight(s []byte, cutset string) []byte {
+	end := len(s)
+	for end > 0 {
+		r, sz := utf8.DecodeLastRune(s[:end])
+		found := false
+		for j := 0; j < len(cutset); {
+			cr, csz := utf8.DecodeRuneInString(cutset[j:])
+			if r == cr {
+				found = true
+				break
+			}
+			j += csz
+		}
+		if !found {
+			break
+		}
+		end -= sz
+	}
+	return s[:end]
+}
+
+func isASCIISpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
+}
+
+func TrimSpace(s []byte) []byte {
+	start := 0
+	for start < len(s) && isASCIISpace(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isASCIISpace(s[end-1]) {
+		end--
+	}
+	return s[start:end]
 }

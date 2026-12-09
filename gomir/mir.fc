@@ -126,8 +126,9 @@ type Func struct {
 	BlockCount   u32
 	ParamStart   u32
 	ParamCount   u32
-	RetVal       u32 // merged return MirVal for interprocedural points-to
-	HasReturn    bool
+	RetVal        u32 // merged return MirVal for interprocedural points-to
+	RecoverRetBlk u32 // synthetic block reloading named returns after panic recovery
+	HasReturn     bool
 	IsScopedReg  bool
 	HasDefer     bool
 	InGoroutine  bool

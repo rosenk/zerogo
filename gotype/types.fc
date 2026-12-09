@@ -187,6 +187,10 @@ type ClosureInfo struct {
 	CapStart    u32
 	CapCount    u32
 	EnvTypeID   u32
+	TargetSym   u32  // for IsMethWrap: target method SymID (0 if interface method)
+	MethName    u32  // for IsMethWrap: interface method name StrID
+	IsMethWrap  bool // true for synthesized method value / method expr wrapper
+	IsMethExpr  bool // true for method expression wrapper (`(*T).ValMeth`)
 }
 
 type AllocSite struct {
@@ -239,11 +243,11 @@ type TypeEnv struct {
 	PkgBindCnt  u32
 
 	// Generic function & type monomorphizations
-	MonoInsts     [256]MonoInst
+	MonoInsts     [512]MonoInst
 	MonoInstCount u32
-	MonoFuncs     [256]u32
+	MonoFuncs     [512]u32
 	MonoFuncCount u32
-	MonoTypes     [256]MonoTypeInst
+	MonoTypes     [512]MonoTypeInst
 	MonoTypeCount u32
 
 	// Closures (NKFuncLit lifted to synthetic SymFunc with capture lists)

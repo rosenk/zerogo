@@ -331,3 +331,51 @@ func main() {
 	t.Assert(has3Idx, "emitted 3-index OpSliceExpr")
 	t.Assert(hasQuadRet, "emitted 4-value OpReturn")
 }
+
+func TestGenericMethodsMethodValuesAndPanicRecover(t *testing.T) {
+	src := `package main
+type Holder[T any] struct {
+	V T
+}
+func (h *Holder[T]) Set(v T) { h.V = v }
+func (h Holder[T]) Get() T   { return h.V }
+func safe(h *Holder[int]) (out int) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = 77
+		}
+	}()
+	const k = len("abc")
+	setter := h.Set
+	setter(k)
+	getter := (*Holder[int]).Get
+	out = getter(h)
+	panic("boom")
+}
+func main() {
+	var h Holder[int]
+	_ = safe(&h)
+}
+`
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: false})
+	gomir.PruneDeadFuncs(&tp, &tr, &te, &tm)
+	t.Assert(!tp.HasErrors(), "generic receiver methods + method values/exprs + panic/recover + const len(str) check cleanly")
+	t.Assert(te.MonoTypeCount >= 1, "monomorphized Holder[int]")
+	t.Assert(te.MonoFuncCount >= 2, "monomorphized Holder[int].Set and Holder[int].Get")
+	hasDynDefer := false
+	hasPanic := false
+	hasRecover := false
+	hasRecoverBlk := false
+	for ii := u32(0); ii < tm.InstCount; ii++ {
+		if tm.Insts[ii].Op == gomir.OpDefer && tm.Insts[ii].Aux == 1 { hasDynDefer = true }
+		if tm.Insts[ii].Op == gomir.OpBuiltin && tm.Insts[ii].Aux == gotype.BiPanic { hasPanic = true }
+		if tm.Insts[ii].Op == gomir.OpBuiltin && tm.Insts[ii].Aux == gotype.BiRecover { hasRecover = true }
+	}
+	for fi := u32(0); fi < tm.FuncCount; fi++ {
+		if tm.Funcs[fi].RecoverRetBlk != 0 { hasRecoverBlk = true }
+	}
+	t.Assert(hasDynDefer, "emitted dynamic OpDefer (Aux=1)")
+	t.Assert(hasPanic, "emitted BiPanic")
+	t.Assert(hasRecover, "emitted BiRecover")
+	t.Assert(hasRecoverBlk, "emitted synthetic RecoverRetBlk for panic unwinding")
+}

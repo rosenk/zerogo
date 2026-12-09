@@ -39,10 +39,12 @@ type MirGenCtx struct {
 	valBase  u32      // first MirVal ID in current function (for compact indexing `v - valBase`)
 
 	// Saved callee-saved register frame offsets
-	savedRegOff [5]i32
-	savedRegIDs [5]u8
-	savedRegCnt usize
-	curEnvOff   i32
+	savedRegOff  [5]i32
+	savedRegIDs  [5]u8
+	savedRegCnt  usize
+	curEnvOff    i32
+	curPanicOff  i32
+	curUnwindLbl u32
 }
 
 func CompilePackageFromMIR(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, cg *CodeGen, fileNodes const []u32) bool {
@@ -96,14 +98,20 @@ func CompilePackageFromMIR(p const *gopool.Pool, tr const *goast.Tree, env const
 		cg.emitBibopRuntime()
 	}
 	usesUtf8 := false
+	usesPanic := false
 	for ii := u32(0); ii < mir.InstCount; ii++ {
 		if mir.Insts[ii].Op == gomir.OpUtf8Next || mir.Insts[ii].Op == gomir.OpStrToBytes {
 			usesUtf8 = true
-			break
+		}
+		if (mir.Insts[ii].Op == gomir.OpDefer && mir.Insts[ii].Aux == 1) || (mir.Insts[ii].Op == gomir.OpBuiltin && mir.Insts[ii].Aux == gotype.BiPanic) {
+			usesPanic = true
 		}
 	}
 	if usesUtf8 {
 		cg.emitUtf8Runtime()
+	}
+	if usesPanic {
+		cg.emitPanicRuntime()
 	}
 
 	mc := MirGenCtx{P: p, Tr: tr, Env: env, Mir: mir, G: cg}
@@ -365,7 +373,7 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 	}
 
 	// Prologue .loc at DW_AT_low_pc for clean GDB `b main.main`
-	if !isInitFn {
+	if !isInitFn && fn.AstNode != 0 {
 		mc.G.recordLine(mc.P, nd.File, nd.Off)
 	}
 	mc.G.pushR(RBP)
@@ -395,63 +403,102 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 		}
 	}
 
+	// If this function has dynamic `defer`s, link a PanicFrame onto BssPanicHead for panic/recover!
+	mc.curPanicOff = 0
+	mc.curUnwindLbl = 0
+	if fn.RecoverRetBlk != 0 {
+		pfOff := mc.G.allocLocal(48)
+		deferBufOff := mc.G.allocLocal(256) // up to 16 x 16-byte {fnPtr, envPtr} closures
+		mc.curPanicOff = pfOff
+		mc.curUnwindLbl = mc.G.newLabel()
+		mc.G.movBssAddr(R8, BssPanicHead)
+		mc.G.load64(R9, R8, 0)
+		mc.G.store64(RBP, pfOff, R9)       // prev PanicFrame*
+		mc.G.store64(RBP, pfOff+8, RBP)    // savedRBP
+		mc.G.store64(RBP, pfOff+16, RSP)   // savedRSP
+		mc.G.leaLabelAddr(RAX, mc.curUnwindLbl)
+		mc.G.store64(RBP, pfOff+24, RAX)   // unwindRIP
+		mc.G.movRI64(RAX, 0)
+		mc.G.store64(RBP, pfOff+32, RAX)   // deferCnt = 0
+		mc.G.lea(RAX, RBP, deferBufOff)
+		mc.G.store64(RBP, pfOff+40, RAX)   // deferBufPtr
+		mc.G.lea(RAX, RBP, pfOff)
+		mc.G.store64(R8, 0, RAX)           // BssPanicHead = &pf
+	}
+
 	// Assign positive stack offsets to incoming params & preload register-allocated params!
 	if !isInitFn {
 		var pOff i32 = 16
-		if !fn.IsClosure && nd.A != 0 {
-			rsym := mc.Env.NodeSym[nd.A]
-			rty := mc.Env.Syms[rsym].TypeID
-			rsz := i32((mc.Env.SizeOf(rty) + 7) & ^u32(7))
-			if rsz < 8 { rsz = 8 }
-			mc.G.SymOff[rsym] = pOff
-			if mc.Mir.SymReg[rsym] != gomir.RegNone {
-				mc.loadScalarRaw(mc.Mir.SymReg[rsym], RBP, pOff, rty)
-			}
-			pOff += rsz
-		}
-		if fn.IsClosure && nd.Kind == goast.NKForRange {
-			for i := u32(0); i < sigT.B && i < 2; i++ {
-				var pid u32 = nd.A
-				if i == 1 { pid = nd.B }
+		if fn.AstNode == 0 {
+			for i := u32(0); i < fn.ParamCount && i < sigT.B; i++ {
+				psym := mc.Mir.ParamSyms[fn.ParamStart+i]
 				pty := mc.Env.TypeList[sigT.A+i]
 				psz := i32((mc.Env.SizeOf(pty) + 7) & ^u32(7))
 				if psz < 8 { psz = 8 }
-				if pid != 0 {
-					psym := mc.Env.NodeSym[pid]
-					if psym != 0 {
-						mc.G.SymOff[psym] = pOff
-						if mc.Mir.SymReg[psym] != gomir.RegNone {
-							mc.loadScalarRaw(mc.Mir.SymReg[psym], RBP, pOff, pty)
-						}
+				if psym != 0 {
+					mc.G.SymOff[psym] = pOff
+					if mc.Mir.SymReg[psym] != gomir.RegNone {
+						mc.loadScalarRaw(mc.Mir.SymReg[psym], RBP, pOff, pty)
 					}
 				}
 				pOff += psz
 			}
 		} else {
-			var sn goast.Node
-			if fn.IsClosure {
-				sn = mc.Tr.Nodes[nd.A]
-			} else {
-				sn = mc.Tr.Nodes[nd.B]
-			}
-			for i := u32(0); i < sn.B; i++ {
-				pid := mc.Tr.List[sn.A+i]
-				psym := mc.Env.NodeSym[pid]
-				pty := mc.Env.TypeList[sigT.A+i]
-				psz := i32((mc.Env.SizeOf(pty) + 7) & ^u32(7))
-				if psz < 8 { psz = 8 }
-				mc.G.SymOff[psym] = pOff
-				if mc.Mir.SymReg[psym] != gomir.RegNone {
-					mc.loadScalarRaw(mc.Mir.SymReg[psym], RBP, pOff, pty)
+			if !fn.IsClosure && nd.A != 0 {
+				rsym := mc.Env.NodeSym[nd.A]
+				rty := mc.Env.Syms[rsym].TypeID
+				rsz := i32((mc.Env.SizeOf(rty) + 7) & ^u32(7))
+				if rsz < 8 { rsz = 8 }
+				mc.G.SymOff[rsym] = pOff
+				if mc.Mir.SymReg[rsym] != gomir.RegNone {
+					mc.loadScalarRaw(mc.Mir.SymReg[rsym], RBP, pOff, rty)
 				}
-				pOff += psz
+				pOff += rsz
+			}
+			if fn.IsClosure && nd.Kind == goast.NKForRange {
+				for i := u32(0); i < sigT.B && i < 2; i++ {
+					var pid u32 = nd.A
+					if i == 1 { pid = nd.B }
+					pty := mc.Env.TypeList[sigT.A+i]
+					psz := i32((mc.Env.SizeOf(pty) + 7) & ^u32(7))
+					if psz < 8 { psz = 8 }
+					if pid != 0 {
+						psym := mc.Env.NodeSym[pid]
+						if psym != 0 {
+							mc.G.SymOff[psym] = pOff
+							if mc.Mir.SymReg[psym] != gomir.RegNone {
+								mc.loadScalarRaw(mc.Mir.SymReg[psym], RBP, pOff, pty)
+							}
+						}
+					}
+					pOff += psz
+				}
+			} else {
+				var sn goast.Node
+				if fn.IsClosure {
+					sn = mc.Tr.Nodes[nd.A]
+				} else {
+					sn = mc.Tr.Nodes[nd.B]
+				}
+				for i := u32(0); i < sn.B; i++ {
+					pid := mc.Tr.List[sn.A+i]
+					psym := mc.Env.NodeSym[pid]
+					pty := mc.Env.TypeList[sigT.A+i]
+					psz := i32((mc.Env.SizeOf(pty) + 7) & ^u32(7))
+					if psz < 8 { psz = 8 }
+					mc.G.SymOff[psym] = pOff
+					if mc.Mir.SymReg[psym] != gomir.RegNone {
+						mc.loadScalarRaw(mc.Mir.SymReg[psym], RBP, pOff, pty)
+					}
+					pOff += psz
+				}
 			}
 		}
 	}
 
 	// Scoped Tier-1 Region O(1) save/restore for non-main, non-closure scalar-returning functions!
 	isScopedRegion := false
-	if !isInitFn && !fn.IsClosure && !gopool.BytesEqStr(mc.P.StrSlice(nd.Name), "main") {
+	if !isInitFn && fn.AstNode != 0 && !fn.IsClosure && mc.curPanicOff == 0 && !gopool.BytesEqStr(mc.P.StrSlice(nd.Name), "main") {
 		hasRegAlloc := false
 		for ai := u32(0); ai < mc.Env.AllocCount; ai++ {
 			if mc.Env.Allocs[ai].FuncSym == fsym && mc.Env.Allocs[ai].Tier == gotype.Tier1Region {
@@ -504,6 +551,21 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 		mc.emitMirBlock(fi, bi)
 	}
 
+	// Panic unwind landing pad (if this function has dynamic `defer`s):
+	// Unlink PanicFrame, run deferred closures LIFO, and either return (if recovered) or keep unwinding!
+	if mc.curPanicOff != 0 && mc.curUnwindLbl != 0 {
+		mc.G.bindLabel(mc.curUnwindLbl)
+		mc.emitMirDefers()
+		mc.G.movBssAddr(R8, BssPanicActive)
+		mc.G.load64(RAX, R8, 0)
+		recLbl := mc.G.newLabel()
+		mc.G.testRR(RAX, RAX)
+		mc.G.jccLabel(CCEq, recLbl)
+		mc.G.callTarget(RtPanicUnwind)
+		mc.G.bindLabel(recLbl)
+		mc.G.jmpLabel(mc.blkLbl[fn.RecoverRetBlk-fn.BlockStart])
+	}
+
 	// Epilogue: O(1) scoped region rewind + restore callee-saved hardware regs + ret
 	mc.G.bindLabel(mc.G.curRetLabel)
 	if isScopedRegion {
@@ -551,13 +613,35 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 }
 
 func (mc *MirGenCtx) emitMirDefers() {
+	if mc.curPanicOff != 0 {
+		// Unlink PanicFrame FIRST so panics inside defers unwind to caller (or don't re-enter this frame)
+		mc.G.movBssAddr(R8, BssPanicHead)
+		mc.G.load64(R9, RBP, mc.curPanicOff)
+		mc.G.store64(R8, 0, R9)
+		// Run dynamically pushed deferred closures in LIFO order
+		loopLbl := mc.G.newLabel()
+		doneLbl := mc.G.newLabel()
+		mc.G.bindLabel(loopLbl)
+		mc.G.load64(R8, RBP, mc.curPanicOff+32)
+		mc.G.cmpRI(R8, 0)
+		mc.G.jccLabel(CCLe, doneLbl)
+		mc.G.subRI(R8, 1)
+		mc.G.store64(RBP, mc.curPanicOff+32, R8)
+		mc.G.load64(R9, RBP, mc.curPanicOff+40)
+		mc.G.shlRI(R8, 4)
+		mc.G.addRR(R9, R8)
+		mc.G.load64(RAX, R9, 0)  // fnPtr
+		mc.G.load64(R10, R9, 8)  // envPtr
+		mc.G.callRax()
+		mc.G.jmpLabel(loopLbl)
+		mc.G.bindLabel(doneLbl)
+	}
 	if mc.G.curDeferCnt == 0 {
 		return
 	}
-	// Reuse existing GenCtx call emitter for deferred calls (LIFO)
+	// Reuse existing GenCtx call emitter for legacy deferred calls with arguments (LIFO)
 	cx := GenCtx{P: mc.P, Tr: mc.Tr, Env: mc.Env, Mir: mc.Mir, HasMir: true, G: mc.G}
 	for i := mc.G.curDeferCnt; i > 0; i-- {
-		// Ensure any deferred symbol in hardware reg is flushed to stack if needed
 		cx.emitExpr(mc.G.curDeferNode[i-1])
 	}
 }
@@ -1269,6 +1353,20 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 			mc.G.store64(RBP, off+8, RDX)
 			return
 		}
+		// Go spec: `string([]byte)` copies bytes into a fresh immutable string buffer!
+		pOff := mc.G.allocLocal(8)
+		lOff := mc.G.allocLocal(8)
+		mc.G.store64(RBP, pOff, RAX)
+		mc.G.store64(RBP, lOff, RDX)
+		mc.G.movRR(RDI, RDX)
+		mc.G.callTarget(RtRegionAlloc)
+		mc.G.pushR(RAX)
+		mc.G.movRR(RDI, RAX)
+		mc.G.load64(RSI, RBP, pOff)
+		mc.G.load64(RCX, RBP, lOff)
+		mc.G.repMovsb()
+		mc.G.popR(RAX)
+		mc.G.load64(RDX, RBP, lOff)
 		off := mc.ensureValSlot(ins.Dst, 16)
 		mc.G.store64(RBP, off, RAX)
 		mc.G.store64(RBP, off+8, RDX)
@@ -1742,7 +1840,19 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 		return
 	}
 	if op == gomir.OpDefer {
-		if mc.G.curDeferCnt < len(mc.G.curDeferNode) {
+		if ins.Aux == 1 && mc.curPanicOff != 0 {
+			// Push dynamic 16-byte {fnPtr, envPtr} closure onto this frame's defer buffer!
+			mc.loadValIface(ins.A) // rax=fnPtr, rdx=envPtr
+			mc.G.load64(R8, RBP, mc.curPanicOff+32) // cnt
+			mc.G.load64(R9, RBP, mc.curPanicOff+40) // bufPtr
+			mc.G.movRR(R10, R8)
+			mc.G.shlRI(R10, 4)
+			mc.G.addRR(R9, R10)
+			mc.G.store64(R9, 0, RAX)
+			mc.G.store64(R9, 8, RDX)
+			mc.G.addRI(R8, 1)
+			mc.G.store64(RBP, mc.curPanicOff+32, R8)
+		} else if mc.G.curDeferCnt < len(mc.G.curDeferNode) {
 			mc.G.curDeferNode[mc.G.curDeferCnt] = ins.A
 			mc.G.curDeferCnt++
 		}
@@ -1752,12 +1862,15 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 		var sigT gotype.Type
 		hasSig := fn.SymID != 0 && mc.Env.Syms[fn.SymID].TypeID != 0
 		if hasSig { sigT = mc.Env.Types[mc.Env.Syms[fn.SymID].TypeID] }
-		if ins.Aux == 1 && ins.A != 0 {
+		skipDefers := (ins.Aux & 128) != 0
+		retAux := ins.Aux & 127
+		needDefers := !skipDefers && (mc.G.curDeferCnt > 0 || mc.curPanicOff != 0)
+		if retAux == 1 && ins.A != 0 {
 			rty := mc.Mir.ValType[ins.A]
 			if hasSig && sigT.D >= 1 { rty = mc.Env.TypeList[sigT.C] }
 			u := mc.Env.Under(rty)
 			if u != 0 && (mc.Env.Types[u].Kind == gotype.TKStruct || mc.Env.Types[u].Kind == gotype.TKArray) {
-				if mc.G.curDeferCnt > 0 { mc.emitMirDefers() }
+				if needDefers { mc.emitMirDefers() }
 				mc.G.movBssAddr(R11, BssMultiRetBuf)
 				mc.storeValToMem(R11, 0, rty, ins.A)
 			} else {
@@ -1770,13 +1883,13 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 				} else {
 					mc.loadValScalar(RAX, ins.A)
 				}
-				if mc.G.curDeferCnt > 0 {
+				if needDefers {
 					mc.G.pushR(RCX); mc.G.pushR(RDX); mc.G.pushR(RAX)
 					mc.emitMirDefers()
 					mc.G.popR(RAX); mc.G.popR(RDX); mc.G.popR(RCX)
 				}
 			}
-		} else if ins.Aux >= 2 {
+		} else if retAux >= 2 {
 			// Universal 2..8-value return ABI (structs/arrays and slots >= 3 use BssMultiRetBuf + rk*64):
 			//   r0 -> RAX [: RDX [: RCX]]   (or BssMultiRetBuf+0 if struct/array)
 			//   r1 -> R8  [: R9  [: R10]]   (or BssMultiRetBuf+64 if struct/array)
@@ -1784,9 +1897,9 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 			//   r3..r7 -> BssMultiRetBuf + rk*64
 			var rvs [8]u32
 			var rtys [8]u32
-			rc := u32(ins.Aux)
+			rc := u32(retAux)
 			if rc > 8 { rc = 8 }
-			if ins.Aux >= 4 {
+			if retAux >= 4 {
 				for rk := u32(0); rk < rc; rk++ {
 					rvs[rk] = mc.Mir.Args[ins.A+rk]
 				}
@@ -1803,7 +1916,7 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 					usesBss = true
 				}
 			}
-			if usesBss && mc.G.curDeferCnt > 0 {
+			if usesBss && needDefers {
 				mc.emitMirDefers()
 			}
 			// 1. Spill all struct/array return values & slots >= 3 to BssMultiRetBuf FIRST
@@ -1860,7 +1973,7 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 					mc.loadValScalar(RAX, rvs[0])
 				}
 			}
-			if !usesBss && mc.G.curDeferCnt > 0 {
+			if !usesBss && needDefers {
 				mc.G.pushR(R11); mc.G.pushR(RSI); mc.G.pushR(RDI)
 				mc.G.pushR(R10); mc.G.pushR(R9); mc.G.pushR(R8)
 				mc.G.pushR(RCX); mc.G.pushR(RDX); mc.G.pushR(RAX)
@@ -1870,7 +1983,7 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 				mc.G.popR(RDI); mc.G.popR(RSI); mc.G.popR(R11)
 			}
 		} else {
-			mc.emitMirDefers()
+			if needDefers { mc.emitMirDefers() }
 		}
 		mc.G.jmpLabel(mc.G.curRetLabel)
 		return
@@ -1896,6 +2009,45 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 
 func (mc *MirGenCtx) emitMirBuiltin(ins gomir.Inst) {
 	bi := ins.Aux
+	if bi == gotype.BiPanic {
+		if ins.A != 0 {
+			mc.loadValIface(ins.A) // rax=tid, rdx=dat
+		} else {
+			mc.G.movRI64(RAX, 0); mc.G.movRI64(RDX, 0)
+		}
+		mc.G.movBssAddr(R8, BssPanicVal)
+		mc.G.store64(R8, 0, RAX)
+		mc.G.store64(R8, 8, RDX)
+		mc.G.movBssAddr(R8, BssPanicActive)
+		mc.G.movRI64(RAX, 1)
+		mc.G.store64(R8, 0, RAX)
+		mc.G.callTarget(RtPanicUnwind)
+		return
+	}
+	if bi == gotype.BiRecover {
+		mc.G.movBssAddr(R8, BssPanicActive)
+		mc.G.load64(RCX, R8, 0)
+		noPanic := mc.G.newLabel()
+		doneRec := mc.G.newLabel()
+		mc.G.testRR(RCX, RCX)
+		mc.G.jccLabel(CCEq, noPanic)
+		mc.G.movRI64(RCX, 0)
+		mc.G.store64(R8, 0, RCX) // clear panicActive
+		mc.G.movBssAddr(R9, BssPanicVal)
+		mc.G.load64(RAX, R9, 0)
+		mc.G.load64(RDX, R9, 8)
+		mc.G.store64(R9, 0, RCX)
+		mc.G.store64(R9, 8, RCX)
+		mc.G.jmpLabel(doneRec)
+		mc.G.bindLabel(noPanic)
+		mc.G.movRI64(RAX, 0)
+		mc.G.movRI64(RDX, 0)
+		mc.G.bindLabel(doneRec)
+		off := mc.ensureValSlot(ins.Dst, 16)
+		mc.G.store64(RBP, off, RAX)
+		mc.G.store64(RBP, off+8, RDX)
+		return
+	}
 	if bi == gotype.BiCopy && ins.C == 2 {
 		dstV := mc.Mir.Args[ins.B]
 		srcV := mc.Mir.Args[ins.B+1]

@@ -15,3 +15,5 @@ func SHA224(p []byte) [28]byte { panic("boringcrypto: not available") }
 func SHA256(p []byte) [32]byte { panic("boringcrypto: not available") }
 func SHA384(p []byte) [48]byte { panic("boringcrypto: not available") }
 func SHA512(p []byte) [64]byte { panic("boringcrypto: not available") }
+
+func Unreachable() {}

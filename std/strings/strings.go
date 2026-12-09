@@ -4,6 +4,7 @@ package strings
 import (
 	"internal/bytealg"
 	"io"
+	"unicode/utf8"
 )
 
 func Compare(a, b string) int {
@@ -278,4 +279,40 @@ func (r *Reader) ReadByte() (byte, error) {
 	b := r.s[r.i]
 	r.i++
 	return b, nil
+}
+
+func IndexRune(s string, r rune) int {
+	if r < utf8.RuneSelf && r >= 0 {
+		return IndexByte(s, byte(r))
+	}
+	for i := 0; i < len(s); {
+		cr, sz := utf8.DecodeRuneInString(s[i:])
+		if cr == r {
+			return i
+		}
+		i += sz
+	}
+	return -1
+}
+
+func ContainsRune(s string, r rune) bool {
+	return IndexRune(s, r) >= 0
+}
+
+func IndexAny(s, chars string) int {
+	if chars == "" {
+		return -1
+	}
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if IndexRune(chars, r) >= 0 {
+			return i
+		}
+		i += sz
+	}
+	return -1
+}
+
+func ContainsAny(s, chars string) bool {
+	return IndexAny(s, chars) >= 0
 }

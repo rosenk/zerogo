@@ -48,6 +48,7 @@ type Checker struct {
 	resCount     usize
 	closeNameStr u32
 	inGoroutine  bool
+	inCallCallee bool
 	curPkgID     u32
 
 	// Active closure capture tracking stack (for `NKFuncLit`)
@@ -474,6 +475,30 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 					c.exportSym(pkgID, nd.Name, sid)
 					continue
 				}
+				if nd.A != 0 {
+					// Check for generic receiver method template: `func (x *Box[T]) Get() T`
+					rNode := tr.Nodes[nd.A].A
+					if rNode != 0 && tr.Nodes[rNode].Kind == goast.NKTypePtr {
+						rNode = tr.Nodes[rNode].A
+					}
+					if rNode != 0 && tr.Nodes[rNode].Kind == goast.NKTypeName && tr.Nodes[rNode].C > 0 {
+						genTypeSym := c.lookupLocal(tr.Nodes[rNode].Name)
+						if genTypeSym != 0 && env.Syms[genTypeSym].Kind == SymType && (env.Syms[genTypeSym].Flags&32) != 0 {
+							tr.Nodes[nid].Flags = u8(tr.Nodes[rNode].C)
+							sid := env.AddSym(Sym{
+								Kind:     SymFunc,
+								Flags:    40, // 8 (method) | 32 (generic template)
+								Name:     nd.Name,
+								TypeID:   TYInvalid,
+								RecvType: genTypeSym,
+								DeclNode: nid,
+								PkgID:    u16(pkgID),
+							})
+							env.NodeSym[nid] = sid
+							continue
+						}
+					}
+				}
 				sigTy := c.resolveFuncSig(nd.B)
 				var flags u8 = 0
 				var recvBase u32 = 0
@@ -554,6 +579,14 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		env.PkgBinds[env.PkgBindCnt] = PkgExport{Name: c.scopeSyms[bi].Name, SymID: c.scopeSyms[bi].SymID}
 		env.PkgBindCnt++
 		env.Pkgs[pkgID].BindCount++
+	}
+
+	// Instantiate methods for any generic types belonging to this package instantiated during Pass 2/3
+	for mti := u32(0); mti < env.MonoTypeCount; mti++ {
+		mt := env.MonoTypes[mti]
+		if mt.GenSym != 0 && u32(env.Syms[mt.GenSym].PkgID) == pkgID {
+			c.instantiateGenericTypeMethods(mt.GenSym, mt.InstTypeID, mt.Args[:mt.ArgCount])
+		}
 	}
 
 	// Pass 4: Typecheck function bodies + escape analysis + strict checks across all files
@@ -1074,8 +1107,20 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 				c.p.AddError(an.File, an.Off, "[ZGO-E003] data race: unsynchronized mutation of captured outer variable in goroutine")
 			}
 		}
-	} else if n.Kind == goast.NKExprStmt || n.Kind == goast.NKDefer {
+	} else if n.Kind == goast.NKExprStmt {
 		_ = c.checkExpr(n.A)
+	} else if n.Kind == goast.NKDefer {
+		cn := c.tr.Nodes[n.A]
+		if cn.Kind == goast.NKCall && cn.C == 0 {
+			// 0-arg deferred call (`defer func(){...}()`, `defer f()`, `defer obj.Close()`):
+			// check callee with inCallCallee=false so method calls synthesize a callable closure wrapper!
+			prevInCall := c.inCallCallee
+			c.inCallCallee = false
+			_ = c.checkExpr(cn.A)
+			c.inCallCallee = prevInCall
+		} else {
+			_ = c.checkExpr(n.A)
+		}
 	} else if n.Kind == goast.NKGo {
 		c.env.Syms[c.curFnSym].CapMask |= CapConcur
 		prevGo := c.inGoroutine
@@ -1407,6 +1452,8 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 		return TYInvalid
 	}
 	c.depth++
+	isCallee := c.inCallCallee
+	c.inCallCallee = false
 	n := c.tr.Nodes[en]
 	var res u32 = TYInvalid
 
@@ -1536,45 +1583,106 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			}
 		}
 	} else if n.Kind == goast.NKSelector {
-		bt := c.checkExpr(n.A)
-		bs := c.env.NodeSym[n.A]
-		if bs != 0 && c.env.Syms[bs].Kind == SymPkg {
-			c.env.Syms[c.curFnSym].CapMask |= c.env.Syms[bs].CapMask
-			if c.env.Syms[bs].DeclNode != 0 {
-				expSym := c.env.LookupPkgExport(c.env.Syms[bs].DeclNode, n.Name)
-				if expSym != 0 {
-					c.env.NodeSym[en] = expSym
-					res = c.env.Syms[expSym].TypeID
-					if c.env.Syms[expSym].Kind == SymConst {
-						c.env.NodeIsConst[en] = true
-						c.env.NodeConstVal[en] = c.env.Syms[expSym].ConstVal
-					}
-				} else {
-					c.p.AddError(n.File, n.Off, "undefined exported symbol in imported package")
+		if c.isExprTypeNode(n.A) {
+			// Method expression: `T.Method`, `(*T).Method`, `Stack[int].Len`, `(*Stack[int]).Push`
+			typeTid := c.resolveExprAsType(n.A)
+			ms := c.env.LookupMethod(typeTid, n.Name)
+			if ms != 0 {
+				origSig := c.env.Types[c.env.Syms[ms].TypeID]
+				var pIds [16]u32
+				pIds[0] = typeTid
+				pc := u32(1)
+				for pi := u32(0); pi < origSig.B && pc < 16; pi++ {
+					pIds[pc] = c.env.TypeList[origSig.A+pi]
+					pc++
+				}
+				ps, pCnt := c.env.PushTypeList(pIds[:pc])
+				exprSigTy := c.env.AddType(Type{
+					Kind:  TKFunc,
+					Flags: origSig.Flags,
+					Size:  16,
+					Align: 8,
+					A:     ps,
+					B:     pCnt,
+					C:     origSig.C,
+					D:     origSig.D,
+				})
+				c.env.NodeSym[en] = ms
+				c.env.NodeAllocTier[en] = 99 // marks method expression
+				res = exprSigTy
+				// Check if `(*T).ValMeth` needs auto-deref wrapper
+				mDecl := c.tr.Nodes[c.env.Syms[ms].DeclNode]
+				var mRecvTy u32 = c.env.Syms[ms].RecvType
+				if mDecl.A != 0 && c.env.NodeType[mDecl.A] != 0 {
+					mRecvTy = c.env.NodeType[mDecl.A]
+				}
+				uTypeTid := c.env.Under(typeTid)
+				uMRecv := c.env.Under(mRecvTy)
+				if uTypeTid != 0 && c.env.Types[uTypeTid].Kind == TKPtr && !(uMRecv != 0 && c.env.Types[uMRecv].Kind == TKPtr) {
+					_ = c.synthesizeMethodWrapper(en, ms, n.Name, mRecvTy, exprSigTy, true)
 				}
 			} else {
-				c.env.NodeSym[en] = bs
-				res = TYVoid
+				c.p.AddError(n.File, n.Off, "undefined method expression")
 			}
 		} else {
-			if fty, _, ok := c.env.LookupField(bt, n.Name); ok {
-				res = fty
-			} else if mSig, okI := c.env.LookupIfaceMethod(bt, n.Name); okI {
-				c.env.NodeIfaceMeth[en] = n.Name
-				res = mSig
-				if n.Name == c.closeNameStr && c.tr.Nodes[n.A].Kind == goast.NKIdent && c.env.NodeSym[n.A] != 0 {
-					c.markResourceClosed(c.env.NodeSym[n.A])
+			bt := c.checkExpr(n.A)
+			bs := c.env.NodeSym[n.A]
+			if bs != 0 && c.env.Syms[bs].Kind == SymPkg {
+				c.env.Syms[c.curFnSym].CapMask |= c.env.Syms[bs].CapMask
+				if c.env.Syms[bs].DeclNode != 0 {
+					expSym := c.env.LookupPkgExport(c.env.Syms[bs].DeclNode, n.Name)
+					if expSym != 0 {
+						c.env.NodeSym[en] = expSym
+						res = c.env.Syms[expSym].TypeID
+						if c.env.Syms[expSym].Kind == SymConst {
+							c.env.NodeIsConst[en] = true
+							c.env.NodeConstVal[en] = c.env.Syms[expSym].ConstVal
+						}
+					} else {
+						c.p.AddError(n.File, n.Off, "undefined exported symbol in imported package")
+					}
+				} else {
+					c.env.NodeSym[en] = bs
+					res = TYVoid
 				}
 			} else {
-				ms := c.env.LookupMethod(bt, n.Name)
-				if ms != 0 {
-					c.env.NodeSym[en] = ms
-					res = c.env.Syms[ms].TypeID
+				if fty, _, ok := c.env.LookupField(bt, n.Name); ok {
+					res = fty
+				} else if mSig, okI := c.env.LookupIfaceMethod(bt, n.Name); okI {
+					c.env.NodeIfaceMeth[en] = n.Name
+					res = mSig
 					if n.Name == c.closeNameStr && c.tr.Nodes[n.A].Kind == goast.NKIdent && c.env.NodeSym[n.A] != 0 {
 						c.markResourceClosed(c.env.NodeSym[n.A])
 					}
+					if !isCallee {
+						// Interface method value (`fn := r.Read`)
+						_ = c.synthesizeMethodWrapper(en, 0, n.Name, c.env.DefaultType(bt), mSig, false)
+					}
 				} else {
-					c.p.AddError(n.File, n.Off, "undefined field or method")
+					ms := c.env.LookupMethod(bt, n.Name)
+					if ms != 0 {
+						c.env.NodeSym[en] = ms
+						res = c.env.Syms[ms].TypeID
+						if n.Name == c.closeNameStr && c.tr.Nodes[n.A].Kind == goast.NKIdent && c.env.NodeSym[n.A] != 0 {
+							c.markResourceClosed(c.env.NodeSym[n.A])
+						}
+						if !isCallee {
+							// Concrete method value (`fn := obj.Method`)
+							mDecl := c.tr.Nodes[c.env.Syms[ms].DeclNode]
+							var mRecvTy u32 = c.env.Syms[ms].RecvType
+							if mDecl.A != 0 && c.env.NodeType[mDecl.A] != 0 {
+								mRecvTy = c.env.NodeType[mDecl.A]
+							}
+							// If taking a pointer-receiver method value on a local value `x.Push`, mark `x` as address-taken!
+							uMRecv := c.env.Under(mRecvTy)
+							if uMRecv != 0 && c.env.Types[uMRecv].Kind == TKPtr {
+								c.markAddrTaken(n.A)
+							}
+							_ = c.synthesizeMethodWrapper(en, ms, n.Name, mRecvTy, res, false)
+						}
+					} else {
+						c.p.AddError(n.File, n.Off, "undefined field or method")
+					}
 				}
 			}
 		}
@@ -1932,7 +2040,24 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				c.env.NodeSym[n.A] = sid
 				bi := c.env.Syms[sid].Builtin
 				if bi == BiLen || bi == BiCap {
-					if n.C >= 1 { _ = c.checkExpr(c.tr.List[n.B]) }
+					if n.C >= 1 {
+						arg0 := c.tr.List[n.B]
+						argTy := c.checkExpr(arg0)
+						uArg := c.env.Under(argTy)
+						if bi == BiLen && c.env.IsString(argTy) && c.env.NodeIsConst[arg0] {
+							c.env.NodeIsConst[en] = true
+							c.env.NodeConstVal[en] = i64(len(c.p.StrSlice(u32(c.env.NodeConstVal[arg0]))))
+						} else if uArg != 0 && c.env.Types[uArg].Kind == TKArray {
+							c.env.NodeIsConst[en] = true
+							c.env.NodeConstVal[en] = i64(c.env.Types[uArg].B)
+						} else if uArg != 0 && c.env.Types[uArg].Kind == TKPtr {
+							pe := c.env.Under(c.env.Types[uArg].A)
+							if pe != 0 && c.env.Types[pe].Kind == TKArray {
+								c.env.NodeIsConst[en] = true
+								c.env.NodeConstVal[en] = i64(c.env.Types[pe].B)
+							}
+						}
+					}
 					res = TYInt
 				} else if bi == BiMin || bi == BiMax {
 					var rt u32 = TYInt
@@ -1977,6 +2102,13 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					res = TYInt
 				} else if bi == BiRecover {
 					res = TYAny
+				} else if bi == BiPanic {
+					for k := u32(0); k < n.C; k++ {
+						an := c.tr.List[n.B+k]
+						at := c.checkExpr(an)
+						c.checkIfaceFlow(TYAny, at, c.tr.Nodes[an].File, c.tr.Nodes[an].Off)
+					}
+					res = TYVoid
 				} else if bi == BiDelete || bi == BiClear {
 					for k := u32(0); k < n.C; k++ { _ = c.checkExpr(c.tr.List[n.B+k]) }
 					res = TYVoid
@@ -2026,7 +2158,10 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				return res
 			}
 		}
+		prevInCall := c.inCallCallee
+		c.inCallCallee = true
 		calleeTy := c.checkExpr(n.A)
+		c.inCallCallee = prevInCall
 		var argTys [32]u32
 		for k := u32(0); k < n.C; k++ {
 			at := c.checkExpr(c.tr.List[n.B+k])
@@ -2174,6 +2309,91 @@ func (c const *Checker) resolveCalleeSymNoErr(en u32) u32 {
 	return 0
 }
 
+func (c *Checker) markAddrTaken(node u32) {
+	if node != 0 && c.tr.Nodes[node].Kind == goast.NKIdent {
+		ls := c.env.NodeSym[node]
+		if ls != 0 {
+			c.env.Syms[ls].Flags |= 4
+			if (c.env.Syms[ls].Kind == SymVar || c.env.Syms[ls].Kind == SymParam) && (c.env.Syms[ls].Flags&1) == 0 {
+				c.env.Syms[ls].Flags |= 64
+			}
+		}
+	}
+}
+
+func (c const *Checker) isExprTypeNode(en u32) bool {
+	return c.isExprTypeNodeDepth(en, 0)
+}
+
+func (c const *Checker) isExprTypeNodeDepth(en u32, depth u32) bool decreases(8 - depth) {
+	if en == 0 || depth >= 8 { return false }
+	n := c.tr.Nodes[en]
+	if n.Kind == goast.NKIdent {
+		sid := c.lookupLocal(n.Name)
+		return sid != 0 && c.env.Syms[sid].Kind == SymType
+	}
+	if n.Kind == goast.NKUnary && n.Op == golex.TokStar {
+		return c.isExprTypeNodeDepth(n.A, depth+1)
+	}
+	if n.Kind == goast.NKSelector && c.tr.Nodes[n.A].Kind == goast.NKIdent {
+		psym := c.lookupLocal(c.tr.Nodes[n.A].Name)
+		if psym != 0 && c.env.Syms[psym].Kind == SymPkg && c.env.Syms[psym].DeclNode != 0 {
+			sid := c.env.LookupPkgExport(c.env.Syms[psym].DeclNode, n.Name)
+			return sid != 0 && c.env.Syms[sid].Kind == SymType
+		}
+	}
+	if n.Kind == goast.NKIndex {
+		return c.isExprTypeNodeDepth(n.A, depth+1)
+	}
+	return false
+}
+
+func (c *Checker) synthesizeMethodWrapper(selNode u32, targetSym u32, methName u32, recvTy u32, wrapperSigTy u32, isMethExpr bool) u32 {
+	var cnm [32]byte
+	cnLen := copy(cnm[:], const []byte("__methwrap_"))
+	cidNum := c.env.ClosureCount
+	if cidNum >= 100 { cnm[cnLen] = byte('0' + (cidNum/100)%10); cnLen++ }
+	if cidNum >= 10 { cnm[cnLen] = byte('0' + (cidNum/10)%10); cnLen++ }
+	cnm[cnLen] = byte('0' + cidNum%10)
+	cnLen++
+	fnName := c.p.Intern(cnm[:cnLen])
+	mvSym := c.env.AddSym(Sym{
+		Kind:     SymFunc,
+		Flags:    0,
+		Name:     fnName,
+		TypeID:   wrapperSigTy,
+		DeclNode: 0,
+		PkgID:    u16(c.curPkgID),
+	})
+	sigT := c.env.Types[wrapperSigTy]
+	pStart := c.env.CapSymCount
+	var pCnt u32 = 0
+	for pi := u32(0); pi < sigT.B; pi++ {
+		pty := c.env.TypeList[sigT.A+pi]
+		psym := c.env.AddSym(Sym{Kind: SymParam, Name: fnName, TypeID: pty, PkgID: u16(c.curPkgID)})
+		if usize(c.env.CapSymCount) < len(c.env.CapSyms) {
+			c.env.CapSyms[c.env.CapSymCount] = psym
+			c.env.CapSymCount++
+			pCnt++
+		}
+	}
+	if usize(c.env.ClosureCount) < len(c.env.Closures) {
+		c.env.Closures[c.env.ClosureCount] = ClosureInfo{
+			FuncLitNode: selNode,
+			FnSym:       mvSym,
+			CapStart:    pStart,
+			CapCount:    pCnt,
+			EnvTypeID:   recvTy,
+			TargetSym:   targetSym,
+			MethName:    methName,
+			IsMethWrap:  true,
+			IsMethExpr:  isMethExpr,
+		}
+		c.env.ClosureCount++
+	}
+	return mvSym
+}
+
 func (c *Checker) resolveExprAsType(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if en == 0 || c.depth >= MaxCheckDepth { return TYInvalid }
 	c.depth++
@@ -2191,6 +2411,30 @@ func (c *Checker) resolveExprAsType(en u32) u32 decreases(MaxCheckDepth - c.dept
 			if sid != 0 && c.env.Syms[sid].Kind == SymType {
 				res = c.env.Syms[sid].TypeID
 			}
+		}
+	} else if n.Kind == goast.NKIndex {
+		var genSym u32 = 0
+		if c.tr.Nodes[n.A].Kind == goast.NKIdent {
+			genSym = c.lookupLocal(c.tr.Nodes[n.A].Name)
+		} else if c.tr.Nodes[n.A].Kind == goast.NKSelector && c.tr.Nodes[c.tr.Nodes[n.A].A].Kind == goast.NKIdent {
+			psym := c.lookupLocal(c.tr.Nodes[c.tr.Nodes[n.A].A].Name)
+			if psym != 0 && c.env.Syms[psym].Kind == SymPkg && c.env.Syms[psym].DeclNode != 0 {
+				genSym = c.env.LookupPkgExport(c.env.Syms[psym].DeclNode, c.tr.Nodes[n.A].Name)
+			}
+		}
+		if genSym != 0 && c.env.Syms[genSym].Kind == SymType && (c.env.Syms[genSym].Flags&32) != 0 {
+			var tArgs [6]u32
+			taCnt := usize(0)
+			if n.Flags == 1 {
+				for k := u32(0); k < n.C && taCnt < 6; k++ {
+					tArgs[taCnt] = c.resolveExprAsType(c.tr.List[n.B+k])
+					taCnt++
+				}
+			} else {
+				tArgs[0] = c.resolveExprAsType(n.B)
+				taCnt = 1
+			}
+			res = c.instantiateGenericType(genSym, tArgs[:taCnt])
 		}
 	} else if n.Kind == goast.NKUnary && n.Op == golex.TokStar {
 		res = c.env.MakePtr(c.resolveExprAsType(n.A))
@@ -2357,14 +2601,16 @@ func (c *Checker) instantiateGenericType(genSym u32, tArgs const []u32) u32 decr
 	savedPkgID := c.curPkgID
 	savedFloor := c.scopeFloor
 	c.pushScope()
-	c.scopeFloor = c.scopeMarks[c.scopeDepth-1]
 	genPkgID := u32(genSymObj.PkgID)
-	c.curPkgID = genPkgID
-	if genPkgID > 0 && genPkgID < c.env.PkgCount {
-		pi := c.env.Pkgs[genPkgID]
-		for bi := u32(0); bi < pi.BindCount; bi++ {
-			b := c.env.PkgBinds[pi.BindStart+bi]
-			c.bind(b.Name, b.SymID)
+	if genPkgID != savedPkgID || (genPkgID > 0 && genPkgID < c.env.PkgCount && c.env.Pkgs[genPkgID].BindCount > 0) {
+		c.scopeFloor = c.scopeMarks[c.scopeDepth-1]
+		c.curPkgID = genPkgID
+		if genPkgID > 0 && genPkgID < c.env.PkgCount {
+			pi := c.env.Pkgs[genPkgID]
+			for bi := u32(0); bi < pi.BindCount; bi++ {
+				b := c.env.PkgBinds[pi.BindStart+bi]
+				c.bind(b.Name, b.SymID)
+			}
 		}
 	}
 	for i := u32(0); i < tpCnt && usize(i) < nArgs; i++ {
@@ -2377,10 +2623,10 @@ func (c *Checker) instantiateGenericType(genSym u32, tArgs const []u32) u32 decr
 	c.popScope()
 	c.curPkgID = savedPkgID
 	c.scopeFloor = savedFloor
-	c.monoDepth--
-	c.depth--
 
 	if genDecl.Flags == 1 {
+		c.monoDepth--
+		c.depth--
 		// Type alias: update MonoTypes slot to resolved alias directly
 		if usize(mtSlot) < len(c.env.MonoTypes) {
 			c.env.MonoTypes[mtSlot].InstTypeID = under
@@ -2390,7 +2636,150 @@ func (c *Checker) instantiateGenericType(genSym u32, tArgs const []u32) u32 decr
 	c.env.Types[instTid].B = under
 	c.env.Types[instTid].Size = c.env.SizeOf(under)
 	c.env.Types[instTid].Align = u16(c.env.AlignOf(under))
+	c.monoDepth--
+	c.depth--
+
+	if genPkgID > 0 && genPkgID < c.env.PkgCount && c.env.Pkgs[genPkgID].BindCount > 0 {
+		c.instantiateGenericTypeMethods(genSym, instTid, tArgs[:nArgs])
+	}
 	return instTid
+}
+
+func (c *Checker) instantiateGenericTypeMethods(genSym u32, instTid u32, tArgs const []u32) decreases(MaxCheckDepth - c.depth) {
+	if genSym == 0 || instTid == 0 || c.depth >= MaxCheckDepth || c.monoDepth >= 8 {
+		return
+	}
+	nArgs := len(tArgs)
+	if nArgs > 6 { nArgs = 6 }
+
+	// Collect all generic method templates attached to genSym that haven't been instantiated on instTid yet
+	var tmplSyms [64]u32
+	tmplCnt := usize(0)
+	symEnd := c.env.SymCount
+	for sid := u32(1); sid < symEnd && tmplCnt < len(tmplSyms); sid++ {
+		s := c.env.Syms[sid]
+		if s.Kind == SymFunc && (s.Flags&40) == 40 && s.RecvType == genSym {
+			if c.env.LookupMethod(instTid, s.Name) == 0 {
+				tmplSyms[tmplCnt] = sid
+				tmplCnt++
+			}
+		}
+	}
+	if tmplCnt == 0 {
+		return
+	}
+
+	c.depth++
+	c.monoDepth++
+
+	savedFnSym := c.curFnSym
+	savedRetStart := c.curRetStart
+	savedRetCount := c.curRetCount
+	savedPkgID := c.curPkgID
+	savedBceDepth := c.bceDepth
+	savedResCount := c.resCount
+	savedInGo := c.inGoroutine
+	savedFloor := c.scopeFloor
+	savedClDepth := c.closureDepth
+	c.closureDepth = 0
+
+	genPkgID := u32(c.env.Syms[genSym].PkgID)
+	c.pushScope()
+	c.scopeFloor = c.scopeMarks[c.scopeDepth-1]
+	c.curPkgID = genPkgID
+	if genPkgID > 0 && genPkgID < c.env.PkgCount {
+		pi := c.env.Pkgs[genPkgID]
+		for bi := u32(0); bi < pi.BindCount; bi++ {
+			b := c.env.PkgBinds[pi.BindStart+bi]
+			c.bind(b.Name, b.SymID)
+		}
+	}
+
+	// Pass A: Clone and register ALL method signatures first (allows mutual method calls!)
+	var clonedDecls [64]u32
+	for k := usize(0); k < tmplCnt; k++ {
+		ms := c.env.Syms[tmplSyms[k]]
+		clonedDecl := c.tr.CloneSubtree(ms.DeclNode)
+		if clonedDecl == 0 {
+			continue
+		}
+		c.tr.Nodes[clonedDecl].Flags = 0
+		clonedDecls[k] = clonedDecl
+
+		// Extract receiver type param names (`func (x *Box[E]) ...`)
+		rNode := c.tr.Nodes[c.tr.Nodes[clonedDecl].A].A
+		isPtr := false
+		if rNode != 0 && c.tr.Nodes[rNode].Kind == goast.NKTypePtr {
+			isPtr = true
+			rNode = c.tr.Nodes[rNode].A
+		}
+		c.pushScope()
+		if rNode != 0 && c.tr.Nodes[rNode].Kind == goast.NKTypeName {
+			for ti := u32(0); ti < c.tr.Nodes[rNode].C && usize(ti) < nArgs; ti++ {
+				tpName := c.tr.Nodes[c.tr.List[c.tr.Nodes[rNode].B+ti]].Name
+				tSym := c.env.AddSym(Sym{Kind: SymType, Name: tpName, TypeID: tArgs[ti]})
+				c.bind(tpName, tSym)
+			}
+		}
+		var recvTy u32 = instTid
+		if isPtr {
+			recvTy = c.env.MakePtr(instTid)
+		}
+		c.env.NodeType[c.tr.Nodes[clonedDecl].A] = recvTy
+		sigTy := c.resolveFuncSig(c.tr.Nodes[clonedDecl].B)
+		c.popScope()
+
+		monoSym := c.env.AddSym(Sym{
+			Kind:     SymFunc,
+			Flags:    8,
+			Name:     ms.Name,
+			TypeID:   sigTy,
+			RecvType: instTid,
+			DeclNode: clonedDecl,
+			PkgID:    ms.PkgID,
+		})
+		c.env.NodeSym[clonedDecl] = monoSym
+		c.env.NodeType[clonedDecl] = sigTy
+		if usize(c.env.MonoFuncCount) < len(c.env.MonoFuncs) {
+			c.env.MonoFuncs[c.env.MonoFuncCount] = clonedDecl
+			c.env.MonoFuncCount++
+		}
+	}
+
+	// Pass B: Typecheck all cloned method bodies with receiver type params bound!
+	for k := usize(0); k < tmplCnt; k++ {
+		clonedDecl := clonedDecls[k]
+		if clonedDecl == 0 || c.tr.Nodes[clonedDecl].C == 0 {
+			continue
+		}
+		rNode := c.tr.Nodes[c.tr.Nodes[clonedDecl].A].A
+		if rNode != 0 && c.tr.Nodes[rNode].Kind == goast.NKTypePtr {
+			rNode = c.tr.Nodes[rNode].A
+		}
+		c.pushScope()
+		if rNode != 0 && c.tr.Nodes[rNode].Kind == goast.NKTypeName {
+			for ti := u32(0); ti < c.tr.Nodes[rNode].C && usize(ti) < nArgs; ti++ {
+				tpName := c.tr.Nodes[c.tr.List[c.tr.Nodes[rNode].B+ti]].Name
+				tSym := c.env.AddSym(Sym{Kind: SymType, Name: tpName, TypeID: tArgs[ti]})
+				c.bind(tpName, tSym)
+			}
+		}
+		c.checkFuncBody(clonedDecl)
+		c.popScope()
+	}
+
+	c.popScope() // defining pkg scope
+	c.scopeFloor = savedFloor
+	c.curFnSym = savedFnSym
+	c.curRetStart = savedRetStart
+	c.curRetCount = savedRetCount
+	c.curPkgID = savedPkgID
+	c.bceDepth = savedBceDepth
+	c.resCount = savedResCount
+	c.inGoroutine = savedInGo
+	c.closureDepth = savedClDepth
+	c.monoDepth--
+	c.depth--
 }
 
 func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decreases(MaxCheckDepth - c.depth) {

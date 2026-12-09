@@ -124,6 +124,23 @@ func isImportLoaded(impStr u32) bool {
 	return false
 }
 
+func usesRuntimeFmt() bool {
+	for i := u32(1); i < gTree.NodeCount; i++ {
+		nd := gTree.Nodes[i]
+		if nd.Kind == goast.NKSelector && nd.A != 0 && gTree.Nodes[nd.A].Kind == goast.NKIdent {
+			if gopool.BytesEqStr(gPool.StrSlice(gTree.Nodes[nd.A].Name), "fmt") {
+				fnm := gPool.StrSlice(nd.Name)
+				if !gopool.BytesEqStr(fnm, "Print") && !gopool.BytesEqStr(fnm, "Println") && !gopool.BytesEqStr(fnm, "Printf") {
+					return true
+				}
+			}
+		} else if nd.Kind == goast.NKTypeName && nd.A != 0 && gopool.BytesEqStr(gPool.StrSlice(nd.A), "fmt") {
+			return true
+		}
+	}
+	return false
+}
+
 // loadEmbeddedStdPkg recursively loads an embedded Go 1.27.5 stdlib package
 // directly from `gostd.Archive()` (zero external files, zero installed Go needed!)
 // in topological dependency order.
@@ -133,6 +150,10 @@ func loadEmbeddedStdPkg(io Stdio, impStr u32, depth u32) bool decreases(16 - dep
 	}
 	impBytes := gPool.StrSlice(impStr)
 	if !gostd.HasPackage(impBytes) {
+		return true
+	}
+	if gopool.BytesEqStr(impBytes, "fmt") && !usesRuntimeFmt() {
+		// Only fmt.Print/Println/Printf are used: handled as zero-heap compiler intrinsics!
 		return true
 	}
 	if gLoadedImportCnt < len(gLoadedImports) {
@@ -487,12 +508,12 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.8.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.9.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.8.0 (Go 1.27.5 target, generic types + range-over-func + FIPS-140 SHA-256/512 + 44 embedded stdlib pkgs, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.9.0 (Go 1.27.5 target, generic methods + method values + panic/recover + fmt/csv/pem/md5/sha1 + 51 embedded stdlib pkgs, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "lint") {

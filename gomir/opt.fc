@@ -192,7 +192,7 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			idx := blk.InstStart + ii
 			ins := m.Insts[idx]
-			if ins.Op == OpReturn && ins.Aux >= 4 {
+			if ins.Op == OpReturn && (ins.Aux&127) >= 4 {
 				for k := u32(0); k < ins.B; k++ {
 					av := m.Args[ins.A+k]
 					if av != 0 && copyOf[av] != 0 {
@@ -205,11 +205,11 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 					m.Insts[idx].A = copyOf[ins.A]
 					m.OptCopyProp++
 				}
-				if (ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpSymStore || (ins.Op == OpReturn && ins.Aux >= 2)) && ins.B != 0 && copyOf[ins.B] != 0 {
+				if (ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpSymStore || (ins.Op == OpReturn && (ins.Aux&127) >= 2)) && ins.B != 0 && copyOf[ins.B] != 0 {
 					m.Insts[idx].B = copyOf[ins.B]
 					m.OptCopyProp++
 				}
-				if ins.Op == OpReturn && ins.Aux >= 3 && ins.C != 0 && copyOf[ins.C] != 0 {
+				if ins.Op == OpReturn && (ins.Aux&127) >= 3 && ins.C != 0 && copyOf[ins.C] != 0 {
 					m.Insts[idx].C = copyOf[ins.C]
 					m.OptCopyProp++
 				}
@@ -244,17 +244,22 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 				if ins.C != 0 { useCnt[ins.C]++ }
 			} else if ins.Op == OpSymStore {
 				if ins.B != 0 { useCnt[ins.B]++ }
+			} else if ins.Op == OpDefer && ins.Aux == 1 {
+				if ins.A != 0 { useCnt[ins.A]++ }
 			} else if ins.Op == OpReturn {
-				if ins.Aux >= 4 {
+				rc := ins.Aux & 127
+				if rc >= 4 {
 					for k := u32(0); k < ins.B; k++ {
 						av := m.Args[ins.A+k]
 						if av != 0 { useCnt[av]++ }
 					}
 				} else {
-					if ins.Aux >= 1 && ins.A != 0 { useCnt[ins.A]++ }
-					if ins.Aux >= 2 && ins.B != 0 { useCnt[ins.B]++ }
-					if ins.Aux >= 3 && ins.C != 0 { useCnt[ins.C]++ }
+					if rc >= 1 && ins.A != 0 { useCnt[ins.A]++ }
+					if rc >= 2 && ins.B != 0 { useCnt[ins.B]++ }
+					if rc >= 3 && ins.C != 0 { useCnt[ins.C]++ }
 				}
+			} else if ins.Op == OpBuiltin && ins.Aux == gotype.BiPanic {
+				if ins.A != 0 { useCnt[ins.A]++ }
 			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall {
 				for k := u32(0); k < ins.C; k++ {
 					av := m.Args[ins.B+k]

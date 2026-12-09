@@ -71,15 +71,22 @@ const (
 	RtStrCmp      u32 = 0x10015
 	RtPkgInit     u32 = 0x10016
 	RtUtf8Next    u32 = 0x10017
+	RtPanicUnwind u32 = 0x10018
 
 	// BSS layout:
-	// [0..8)    = regionCur (current bump pointer)
-	// [8..16)   = regionEnd (end of mapped region)
+	// [0..8)     = regionCur (current bump pointer)
+	// [8..16)    = regionEnd (end of mapped region)
 	// [16..80)   = bibopHeads[8] (16 KiB BiBOP size-class slab heads)
 	// [128..640) = multiRetBuf (8 slots x 64 bytes for struct/array returns & return indices >= 3)
-	// [640..)    = user global variables
+	// [640..648) = panicHead (top PanicFrame* on stack, 0 if none)
+	// [648..656) = panicActive (1 if currently panicking, 0 otherwise)
+	// [656..672) = panicVal (boxed `any` {typeID, dataWord})
+	// [704..)    = user global variables
 	BssMultiRetBuf u32 = 128
-	BssUserStart   u32 = 640
+	BssPanicHead   u32 = 640
+	BssPanicActive u32 = 648
+	BssPanicVal    u32 = 656
+	BssUserStart   u32 = 704
 )
 
 type Fixup struct {
@@ -586,9 +593,22 @@ func (g *CodeGen) leaFuncAddr(dst u8, symOrRt u32) {
 	g.emit4(0)
 }
 
+func (g *CodeGen) leaLabelAddr(dst u8, lbl u32) {
+	g.emit1(rex(true, dst, 0))
+	g.emit1(0x8D)
+	g.emit1(0x05 | ((dst & 7) << 3))
+	g.addFixup(FixRel32Label, lbl)
+	g.emit4(0)
+}
+
 func (g *CodeGen) callRax() {
 	g.emit1(0xFF)
 	g.emit1(0xD0)
+}
+
+func (g *CodeGen) jmpRax() {
+	g.emit1(0xFF)
+	g.emit1(0xE0)
 }
 
 func (g *CodeGen) repMovsb() {
@@ -835,6 +855,33 @@ func (g *CodeGen) emitRuntimeEx(mainSym u32, hasInit bool) {
 	g.movRI64(RAX, 1)
 	g.ret()
 	g.recordFuncRec(RtStrCmp, cmpOff, u32(g.CodeLen), const []byte("runtime.str_cmp"), 0, 0)
+}
+
+func (g *CodeGen) emitPanicRuntime() {
+	// _zg_panic_unwind: unwind to top PanicFrame* on stack, or print panic & exit(2)
+	g.RtOff[RtPanicUnwind-RtStart] = u32(g.CodeLen)
+	puOff := u32(g.CodeLen)
+	g.movBssAddr(R8, BssPanicHead)
+	g.load64(R9, R8, 0)
+	uncaught := g.newLabel()
+	g.testRR(R9, R9)
+	g.jccLabel(CCEq, uncaught)
+	// Restore top PanicFrame's RBP, RSP, and jump to its unwindRIP!
+	g.load64(RBP, R9, 8)
+	g.load64(RSP, R9, 16)
+	g.load64(RAX, R9, 24)
+	g.jmpRax()
+	g.bindLabel(uncaught)
+	msgOff := g.addRoBytes(const []byte("panic: uncaught panic\n"))
+	g.movRI64(RAX, 1) // SYS_write
+	g.movRI64(RDI, 2) // stderr
+	g.movRoAddr(RSI, msgOff)
+	g.movRI64(RDX, 22)
+	g.syscall()
+	g.movRI64(RAX, 231) // SYS_exit_group
+	g.movRI64(RDI, 2)
+	g.syscall()
+	g.recordFuncRec(RtPanicUnwind, puOff, u32(g.CodeLen), const []byte("runtime.panic_unwind"), 0, 0)
 }
 
 func (g *CodeGen) emitUtf8Runtime() {
@@ -2547,10 +2594,10 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 	}
 
 	// 3. Compile-time `fmt.Println` / `fmt.Print` / `fmt.Printf` specialization (ZERO reflect!)
-	if callee.Kind == goast.NKSelector && cs != 0 && cx.Env.Syms[cs].Kind == gotype.SymPkg {
-		pkgNm := cx.P.StrSlice(cx.Env.Syms[cs].Name)
+	if callee.Kind == goast.NKSelector && cs != 0 && (cx.Env.Syms[cs].Kind == gotype.SymPkg || (cx.Env.Syms[cs].Kind == gotype.SymFunc && cx.Env.Syms[cs].PkgID != 0 && gopool.BytesEqStr(cx.P.StrSlice(cx.Env.Pkgs[cx.Env.Syms[cs].PkgID].PkgNameStr), "fmt"))) {
+		isFmt := cx.Env.Syms[cs].Kind == gotype.SymFunc || gopool.BytesEqStr(cx.P.StrSlice(cx.Env.Syms[cs].Name), "fmt")
 		fnNm := cx.P.StrSlice(callee.Name)
-		if gopool.BytesEqStr(pkgNm, "fmt") {
+		if isFmt {
 			if gopool.BytesEqStr(fnNm, "Println") {
 				cx.emitFmtPrintln(n.B, n.C, true)
 				return
@@ -2564,7 +2611,9 @@ func (cx *GenCtx) emitCall(en u32) decreases(MaxGenDepth - cx.G.depth) {
 				return
 			}
 		}
-		return
+		if cx.Env.Syms[cs].Kind == gotype.SymPkg {
+			return
+		}
 	}
 
 	// 3b. Interface method call: Whole-Program Devirtualization (1 impl -> direct call!)
