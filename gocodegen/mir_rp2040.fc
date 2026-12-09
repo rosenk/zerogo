@@ -1,0 +1,1233 @@
+// Native Zero-Toolchain ARMv6-M (Cortex-M0+ / Raspberry Pi Pico RP2040) Thumb-16
+// Machine Code + Microsoft UF2 Backend (`--target=rp2040`).
+//
+// Translates ZeroGo's optimized `gomir.Program` directly to bootable RP2040 `.uf2`
+// firmware (RP2040 boot2 generic 03h XIP with exact MPEG-2 CRC32, 48-entry ARMv6-M
+// Vector Table, Reset_Handler, SIO hardware 8-cycle divider at 0xD0000060,
+// memcpy/memset, and 512-byte UF2 blocks with RP2040 Family ID 0xE48BFF56) —
+// ZERO LLVM, ZERO arm-none-eabi-gcc, ZERO TinyGo, ZERO GC!
+package gocodegen pure
+
+import (
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/goast"
+	"github.com/rosenk/zerogo/gotype"
+	"github.com/rosenk/zerogo/gomir"
+)
+
+const (
+	RP2040FlashBase u32 = 0x10000000
+	RP2040SramBase  u32 = 0x20000000
+	RP2040SramTop   u32 = 0x20042000 // 264 KiB SRAM
+	RP2040SramMax   u32 = 270336     // 264 * 1024
+	RP2040Boot2Size u32 = 0x100      // 256 bytes
+	RP2040VecBase   u32 = 0x10000100 // 48 vectors * 4 = 192 bytes
+	RP2040RetBuf    u32 = 0x20000000 // 64 bytes reserved at SRAM base for multi-return
+
+	MaxThumbFlash  usize = 262144 // 256 KiB firmware image
+	MaxThumbLabels usize = 8192
+	MaxThumbFixups usize = 16384
+	MaxThumbLits   usize = 256
+	MaxThumbUF2    usize = 524288 // up to 1024 UF2 blocks
+
+	// ARMv6-M condition codes for Bcc
+	ThCondEQ u8 = 0
+	ThCondNE u8 = 1
+	ThCondCS u8 = 2 // unsigned >=
+	ThCondCC u8 = 3 // unsigned <
+	ThCondMI u8 = 4
+	ThCondPL u8 = 5
+	ThCondHI u8 = 8  // unsigned >
+	ThCondLS u8 = 9  // unsigned <=
+	ThCondGE u8 = 10 // signed >=
+	ThCondLT u8 = 11 // signed <
+	ThCondGT u8 = 12 // signed >
+	ThCondLE u8 = 13 // signed <=
+
+	// Fixup kinds
+	ThFixB11   u8 = 1 // 16-bit unconditional B (±2048 B)
+	ThFixBcc8  u8 = 2 // 16-bit conditional Bcc (±254 B)
+	ThFixBL22  u8 = 3 // 32-bit BL (±16 MiB)
+	ThFixAbs32 u8 = 4 // 32-bit absolute Flash address
+	ThFixThumb u8 = 5 // 32-bit absolute Flash address | 1 (Thumb entry)
+)
+
+// RP2040State holds the complete Thumb-16 + UF2 backend arena (pointer-free for BSS).
+type RP2040State struct {
+	FlashBuf [MaxThumbFlash]byte
+	Pos      u32
+	UF2Buf   [MaxThumbUF2]byte
+	UF2Len   usize
+
+	// Labels & fixups
+	LabelOff   [MaxThumbLabels]u32
+	LabelBound [MaxThumbLabels]bool
+	LabelCount u32
+
+	FixPos   [MaxThumbFixups]u32
+	FixLbl   [MaxThumbFixups]u32
+	FixKind  [MaxThumbFixups]u8
+	FixCond  [MaxThumbFixups]u8
+	FixCount u32
+
+	// PC-relative 32-bit literal pool
+	LitPatchPos [MaxThumbLits]u32
+	LitVal      [MaxThumbLits]u32
+	LitLbl      [MaxThumbLits]u32
+	LitThumb    [MaxThumbLits]bool
+	LitCount    u32
+
+	// Runtime labels
+	LblReset      u32
+	LblDefaultIRQ u32
+	LblUdivmod    u32
+	LblSdivmod    u32
+	LblMemcpy     u32
+	LblMemset     u32
+	LblPanic      u32
+	LblInit       u32
+
+	// Symbol & function mappings
+	SymGlobAddr [gotype.MaxSyms]u32
+	SymIsGlob   [gotype.MaxSyms]bool
+	SymLocalOff [gotype.MaxSyms]u32 // stored +4 so 0 = unallocated
+	SymFuncLbl  [gotype.MaxSyms]u32
+	SramBssLen  u32 // bytes starting at RP2040SramBase (includes 64B ret buf)
+	WcseBytes   u32 // static worst-case stack estimate
+
+	// Per-function scratch
+	BlkLbl   [512]u32
+	ValOff   [8192]u32 // stored +4 so 0 = unallocated
+	ValConst [8192]bool
+	ValImm   [8192]i64
+	ValBase  u32
+	FrameSz  u32
+	CurRetLbl u32
+
+	// Metrics
+	ElidedBCE  u32
+	EmittedBCE u32
+}
+
+func (t *RP2040State) Reset() {
+	t.Pos = 0
+	t.UF2Len = 0
+	t.LabelCount = 0
+	t.FixCount = 0
+	t.LitCount = 0
+	t.SramBssLen = 64 // first 64 bytes reserved for RP2040RetBuf
+	t.WcseBytes = 0
+	t.ElidedBCE = 0
+	t.EmittedBCE = 0
+	for i := usize(0); i < 512; i++ { t.FlashBuf[i] = 0 }
+	for i := usize(0); i < gotype.MaxSyms; i++ {
+		t.SymGlobAddr[i] = 0
+		t.SymIsGlob[i] = false
+		t.SymLocalOff[i] = 0
+		t.SymFuncLbl[i] = 0
+	}
+}
+
+func (t *RP2040State) newLabel() u32 {
+	if usize(t.LabelCount)+1 >= MaxThumbLabels { return 0 }
+	t.LabelCount++
+	t.LabelBound[t.LabelCount] = false
+	t.LabelOff[t.LabelCount] = 0
+	return t.LabelCount
+}
+
+func (t *RP2040State) bindLabel(lbl u32) {
+	if lbl > 0 && usize(lbl) < MaxThumbLabels {
+		t.LabelOff[lbl] = t.Pos
+		t.LabelBound[lbl] = true
+	}
+}
+
+func (t *RP2040State) addFixup(pos u32, lbl u32, kind u8, cond u8) {
+	if usize(t.FixCount) < MaxThumbFixups {
+		t.FixPos[t.FixCount] = pos
+		t.FixLbl[t.FixCount] = lbl
+		t.FixKind[t.FixCount] = kind
+		t.FixCond[t.FixCount] = cond
+		t.FixCount++
+	}
+}
+
+func (t *RP2040State) putU16At(off u32, v u16) {
+	if usize(off)+2 <= MaxThumbFlash {
+		t.FlashBuf[off] = byte(v & 0xFF)
+		t.FlashBuf[off+1] = byte((v >> 8) & 0xFF)
+	}
+}
+
+func (t *RP2040State) putU32At(off u32, v u32) {
+	if usize(off)+4 <= MaxThumbFlash {
+		t.FlashBuf[off] = byte(v & 0xFF)
+		t.FlashBuf[off+1] = byte((v >> 8) & 0xFF)
+		t.FlashBuf[off+2] = byte((v >> 16) & 0xFF)
+		t.FlashBuf[off+3] = byte((v >> 24) & 0xFF)
+	}
+}
+
+func (t *RP2040State) emit8(v u8) {
+	if usize(t.Pos) < MaxThumbFlash {
+		t.FlashBuf[t.Pos] = v
+		t.Pos++
+	}
+}
+
+func (t *RP2040State) emit16(v u16) {
+	t.putU16At(t.Pos, v)
+	t.Pos += 2
+}
+
+func (t *RP2040State) emit32(v u32) {
+	t.putU32At(t.Pos, v)
+	t.Pos += 4
+}
+
+func (t *RP2040State) align4() {
+	if (t.Pos & 1) != 0 { t.emit8(0) }
+	if (t.Pos & 2) != 0 { t.emit16(0x46C0) } // NOP
+}
+
+// ---------------------------------------------------------------------------
+// ARMv6-M Thumb-16 Instruction Encoders (ported from FinCore thumb_emit.fc)
+
+func (t *RP2040State) push(mask u8, lr bool) {
+	var v u16 = 0xB400 | u16(mask)
+	if lr { v |= 0x0100 }
+	t.emit16(v)
+}
+
+func (t *RP2040State) pop(mask u8, pc bool) {
+	var v u16 = 0xBC00 | u16(mask)
+	if pc { v |= 0x0100 }
+	t.emit16(v)
+}
+
+func (t *RP2040State) movImm(rd u8, imm8 u8) { t.emit16(0x2000 | (u16(rd&7) << 8) | u16(imm8)) }
+func (t *RP2040State) movReg(rd u8, rs u8) { t.emit16(0x4600 | (u16(rd&8) << 4) | (u16(rs&15) << 3) | u16(rd&7)) }
+func (t *RP2040State) addReg(rd u8, rn u8, rm u8) { t.emit16(0x1800 | (u16(rm&7) << 6) | (u16(rn&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) subReg(rd u8, rn u8, rm u8) { t.emit16(0x1A00 | (u16(rm&7) << 6) | (u16(rn&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) addImm3(rd u8, rn u8, imm3 u8) { t.emit16(0x1C00 | (u16(imm3&7) << 6) | (u16(rn&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) subImm3(rd u8, rn u8, imm3 u8) { t.emit16(0x1E00 | (u16(imm3&7) << 6) | (u16(rn&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) addImm8(rd u8, imm8 u8) { t.emit16(0x3000 | (u16(rd&7) << 8) | u16(imm8)) }
+
+func (t *RP2040State) addSP(bytes u32) {
+	rem := (bytes + 3) & ^u32(3)
+	for step := u32(0); step < 256 && rem > 0; step++ {
+		chunk := rem
+		if chunk > 508 { chunk = 508 }
+		t.emit16(0xB000 | u16(chunk>>2))
+		rem -= chunk
+	}
+}
+
+func (t *RP2040State) subSP(bytes u32) {
+	rem := (bytes + 3) & ^u32(3)
+	for step := u32(0); step < 256 && rem > 0; step++ {
+		chunk := rem
+		if chunk > 508 { chunk = 508 }
+		t.emit16(0xB080 | u16(chunk>>2))
+		rem -= chunk
+	}
+}
+
+func (t *RP2040State) ldr(rt u8, rn u8, immBytes u32)  { t.emit16(0x6800 | (u16((immBytes>>2)&31) << 6) | (u16(rn&7) << 3) | u16(rt&7)) }
+func (t *RP2040State) str(rt u8, rn u8, immBytes u32)  { t.emit16(0x6000 | (u16((immBytes>>2)&31) << 6) | (u16(rn&7) << 3) | u16(rt&7)) }
+func (t *RP2040State) ldrh(rt u8, rn u8, immBytes u32) { t.emit16(0x8800 | (u16((immBytes>>1)&31) << 6) | (u16(rn&7) << 3) | u16(rt&7)) }
+func (t *RP2040State) strh(rt u8, rn u8, immBytes u32) { t.emit16(0x8000 | (u16((immBytes>>1)&31) << 6) | (u16(rn&7) << 3) | u16(rt&7)) }
+func (t *RP2040State) ldrb(rt u8, rn u8, immBytes u32) { t.emit16(0x7800 | (u16(immBytes&31) << 6) | (u16(rn&7) << 3) | u16(rt&7)) }
+func (t *RP2040State) strb(rt u8, rn u8, immBytes u32) { t.emit16(0x7000 | (u16(immBytes&31) << 6) | (u16(rn&7) << 3) | u16(rt&7)) }
+func (t *RP2040State) strReg(rt u8, rn u8, rm u8)      { t.emit16(0x5000 | (u16(rm&7) << 6) | (u16(rn&7) << 3) | u16(rt&7)) }
+func (t *RP2040State) lslImm(rd u8, rm u8, imm5 u8)    { t.emit16(0x0000 | (u16(imm5&31) << 6) | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) andR(rd u8, rm u8)               { t.emit16(0x4000 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) eorR(rd u8, rm u8)               { t.emit16(0x4040 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) lslReg(rd u8, rm u8)             { t.emit16(0x4080 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) lsrReg(rd u8, rm u8)             { t.emit16(0x40C0 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) asrReg(rd u8, rm u8)             { t.emit16(0x4100 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) negR(rd u8, rm u8)               { t.emit16(0x4240 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) cmpReg(rn u8, rm u8)             { t.emit16(0x4280 | (u16(rm&7) << 3) | u16(rn&7)) }
+func (t *RP2040State) orrR(rd u8, rm u8)               { t.emit16(0x4300 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) mulR(rd u8, rm u8)               { t.emit16(0x4340 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) mvnR(rd u8, rm u8)               { t.emit16(0x43C0 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) cmpImm(rn u8, imm8 u8)           { t.emit16(0x2800 | (u16(rn&7) << 8) | u16(imm8)) }
+func (t *RP2040State) sxth(rd u8, rm u8)               { t.emit16(0xB200 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) sxtb(rd u8, rm u8)               { t.emit16(0xB240 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) uxth(rd u8, rm u8)               { t.emit16(0xB280 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) uxtb(rd u8, rm u8)               { t.emit16(0xB2C0 | (u16(rm&7) << 3) | u16(rd&7)) }
+func (t *RP2040State) bx(rm u8)                        { t.emit16(0x4700 | (u16(rm&15) << 3)) }
+func (t *RP2040State) wfi()                            { t.emit16(0xBF30) }
+func (t *RP2040State) msrMSP(rn u8)                    { t.emit16(0xF380 | u16(rn&15)); t.emit16(0x8808) }
+
+func (t *RP2040State) br(lbl u32) {
+	t.addFixup(t.Pos, lbl, ThFixB11, 0)
+	t.emit16(0xE000)
+}
+
+func (t *RP2040State) bcc(cond u8, lbl u32) {
+	inv := cond ^ 1
+	t.emit16(0xD000 | (u16(inv&15) << 8))
+	t.br(lbl)
+}
+
+func (t *RP2040State) bccShort(cond u8, lbl u32) {
+	t.addFixup(t.Pos, lbl, ThFixBcc8, cond)
+	t.emit16(0xD000 | (u16(cond&15) << 8))
+}
+
+func (t *RP2040State) bl(lbl u32) {
+	t.addFixup(t.Pos, lbl, ThFixBL22, 0)
+	t.emit16(0xF000)
+	t.emit16(0xF800)
+}
+
+// PC-relative 32-bit literal pool
+func (t *RP2040State) maybeFlushLitPool() {
+	if t.LitCount == 0 { return }
+	if t.Pos >= t.LitPatchPos[0]+720 || usize(t.LitCount) >= MaxThumbLits-8 {
+		t.flushLitPool(true)
+	}
+}
+
+func (t *RP2040State) loadU32(rd u8, val u32) {
+	if val <= 255 {
+		t.movImm(rd, u8(val))
+		return
+	}
+	t.maybeFlushLitPool()
+	if usize(t.LitCount) < MaxThumbLits {
+		t.LitPatchPos[t.LitCount] = t.Pos
+		t.LitVal[t.LitCount] = val
+		t.LitLbl[t.LitCount] = 0
+		t.LitThumb[t.LitCount] = false
+		t.LitCount++
+	}
+	t.emit16(0x4800 | (u16(rd&7) << 8))
+}
+
+func (t *RP2040State) flushLitPool(branchOver bool) {
+	if t.LitCount == 0 { return }
+	var skipLbl u32 = 0
+	if branchOver {
+		skipLbl = t.newLabel()
+		t.br(skipLbl)
+	}
+	t.align4()
+	var emittedOff [MaxThumbLits]u32
+	for i := u32(0); i < t.LitCount; i++ {
+		found := false
+		if t.LitLbl[i] == 0 {
+			for j := u32(0); j < i; j++ {
+				if t.LitLbl[j] == 0 && t.LitVal[j] == t.LitVal[i] {
+					emittedOff[i] = emittedOff[j]
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			emittedOff[i] = t.Pos
+			if t.LitLbl[i] != 0 {
+				var fk u8 = ThFixAbs32
+				if t.LitThumb[i] { fk = ThFixThumb }
+				t.addFixup(t.Pos, t.LitLbl[i], fk, 0)
+				t.emit32(0)
+			} else {
+				t.emit32(t.LitVal[i])
+			}
+		}
+		ppos := t.LitPatchPos[i]
+		pcAligned := (ppos + 4) & ^u32(3)
+		dispWords := (emittedOff[i] - pcAligned) >> 2
+		orig := u16(t.FlashBuf[ppos]) | (u16(t.FlashBuf[ppos+1]) << 8)
+		t.putU16At(ppos, (orig&0xFF00)|u16(dispWords&0xFF))
+	}
+	t.LitCount = 0
+	if branchOver { t.bindLabel(skipLbl) }
+}
+
+func (t *RP2040State) addrBase(rd u8, baseReg u8, off u32) {
+	if off == 0 {
+		if rd != baseReg { t.movReg(rd, baseReg) }
+		return
+	}
+	if off <= 7 {
+		t.addImm3(rd, baseReg, u8(off))
+		return
+	}
+	if off <= 255 {
+		if rd != baseReg { t.movReg(rd, baseReg) }
+		t.addImm8(rd, u8(off))
+		return
+	}
+	t.loadU32(rd, off)
+	t.addReg(rd, rd, baseReg)
+}
+
+// ---------------------------------------------------------------------------
+// RP2040 Boot2 (generic 03h XIP + MPEG-2 CRC32), Vector Table & Runtime
+
+func Rp2040Boot2CRC32(data const []byte) u32 {
+	var crc u32 = 0xFFFFFFFF
+	for i := usize(0); i < len(data); i++ {
+		crc ^= u32(data[i]) << 24
+		for b := u32(0); b < 8; b++ {
+			if (crc & 0x80000000) != 0 {
+				crc = (crc << 1) ^ 0x04C11DB7
+			} else {
+				crc = crc << 1
+			}
+		}
+	}
+	return crc
+}
+
+func (t *RP2040State) emitBoot2AndVectors() {
+	t.Pos = 0
+	t.loadU32(3, 0x18000000) // XIP_SSI_BASE
+	t.movImm(0, 0)
+	t.str(0, 3, 0x08) // SSI_SSIENR = 0
+	t.movImm(1, 4)
+	t.str(1, 3, 0x14) // SSI_BAUDR = 4
+	t.loadU32(1, 0x001F0300)
+	t.str(1, 3, 0x00) // SSI_CTRLR0
+	t.str(0, 3, 0x04) // SSI_CTRLR1
+	t.loadU32(1, 0x03000218)
+	t.loadU32(2, 0xF4)
+	t.strReg(1, 3, 2) // SSI_SPI_CTRLR0
+	t.movImm(1, 1)
+	t.str(1, 3, 0x08) // SSI_SSIENR = 1
+
+	t.loadU32(0, RP2040VecBase)
+	t.loadU32(1, 0xE000ED08) // PPB_VTOR
+	t.str(0, 1, 0)
+	t.ldr(1, 0, 0) // MSP
+	t.msrMSP(1)
+	t.ldr(1, 0, 4) // Reset_Handler | 1
+	t.bx(1)
+	t.flushLitPool(false)
+
+	for step := u32(0); step < 252 && t.Pos < 252; step++ {
+		t.emit8(0)
+	}
+	crc := Rp2040Boot2CRC32(t.FlashBuf[:252])
+	t.putU32At(252, crc)
+	t.Pos = RP2040Boot2Size
+
+	// 48-entry ARMv6-M Vector Table at 0x10000100
+	t.LblReset = t.newLabel()
+	t.LblDefaultIRQ = t.newLabel()
+	t.emit32(RP2040SramTop)
+	t.addFixup(t.Pos, t.LblReset, ThFixThumb, 0)
+	t.emit32(0)
+	for i := u32(2); i < 48; i++ {
+		t.addFixup(t.Pos, t.LblDefaultIRQ, ThFixThumb, 0)
+		t.emit32(0)
+	}
+}
+
+func (t *RP2040State) emitRuntimeHelpers(initLbl u32, mainLbl u32) {
+	t.LblUdivmod = t.newLabel()
+	t.LblSdivmod = t.newLabel()
+	t.LblMemcpy = t.newLabel()
+	t.LblMemset = t.newLabel()
+	t.LblPanic = t.newLabel()
+
+	// DefaultIRQ / Panic: WFI halt loop
+	t.bindLabel(t.LblDefaultIRQ)
+	t.bindLabel(t.LblPanic)
+	haltL := t.newLabel()
+	t.bindLabel(haltL)
+	t.wfi()
+	t.br(haltL)
+
+	// Reset_Handler: zero SRAM .bss, call _zg_init (if any), call main.main, halt in WFI
+	t.bindLabel(t.LblReset)
+	if t.SramBssLen > 0 {
+		t.loadU32(0, RP2040SramBase)
+		t.movImm(1, 0)
+		t.loadU32(2, t.SramBssLen)
+		t.bl(t.LblMemset)
+	}
+	if initLbl != 0 {
+		t.bl(initLbl)
+	}
+	t.bl(mainLbl)
+	doneL := t.newLabel()
+	t.bindLabel(doneL)
+	t.wfi()
+	t.br(doneL)
+	t.flushLitPool(false)
+
+	// _zg_th_udivmod(r0=num, r1=den) -> (r0=quot, r1=rem) via RP2040 SIO HW Divider (0xD0000060)
+	t.bindLabel(t.LblUdivmod)
+	t.cmpImm(1, 0)
+	t.bccShort(ThCondEQ, t.LblPanic)
+	t.loadU32(2, 0xD0000060)
+	t.str(0, 2, 0x00)
+	t.str(1, 2, 0x04)
+	uWait := t.newLabel()
+	t.bindLabel(uWait)
+	t.ldr(3, 2, 0x18)
+	t.lslImm(3, 3, 31)
+	t.bccShort(ThCondPL, uWait)
+	t.ldr(1, 2, 0x14) // REMAINDER before QUOTIENT per RP2040 datasheet
+	t.ldr(0, 2, 0x10) // QUOTIENT
+	t.bx(14)
+
+	// _zg_th_sdivmod(r0=num, r1=den) -> (r0=quot, r1=rem)
+	t.bindLabel(t.LblSdivmod)
+	t.cmpImm(1, 0)
+	t.bccShort(ThCondEQ, t.LblPanic)
+	t.loadU32(2, 0xD0000060)
+	t.str(0, 2, 0x08)
+	t.str(1, 2, 0x0C)
+	sWait := t.newLabel()
+	t.bindLabel(sWait)
+	t.ldr(3, 2, 0x18)
+	t.lslImm(3, 3, 31)
+	t.bccShort(ThCondPL, sWait)
+	t.ldr(1, 2, 0x14)
+	t.ldr(0, 2, 0x10)
+	t.bx(14)
+
+	// _zg_th_memcpy(r0=dst, r1=src, r2=len)
+	t.bindLabel(t.LblMemcpy)
+	mcL := t.newLabel()
+	mcD := t.newLabel()
+	t.bindLabel(mcL)
+	t.cmpImm(2, 0)
+	t.bccShort(ThCondEQ, mcD)
+	t.ldrb(3, 1, 0)
+	t.strb(3, 0, 0)
+	t.addImm3(0, 0, 1)
+	t.addImm3(1, 1, 1)
+	t.subImm3(2, 2, 1)
+	t.br(mcL)
+	t.bindLabel(mcD)
+	t.bx(14)
+
+	// _zg_th_memset(r0=dst, r1=byteVal, r2=len)
+	t.bindLabel(t.LblMemset)
+	msL := t.newLabel()
+	msD := t.newLabel()
+	t.bindLabel(msL)
+	t.cmpImm(2, 0)
+	t.bccShort(ThCondEQ, msD)
+	t.strb(1, 0, 0)
+	t.addImm3(0, 0, 1)
+	t.subImm3(2, 2, 1)
+	t.br(msL)
+	t.bindLabel(msD)
+	t.bx(14)
+	t.flushLitPool(false)
+}
+
+// ---------------------------------------------------------------------------
+// MIR -> Thumb-16 Translation
+
+func (t *RP2040State) vIdx(v u32) usize {
+	if v < t.ValBase { return 0 }
+	d := usize(v - t.ValBase)
+	if d >= 8192 { return 8191 }
+	return d
+}
+
+func (t *RP2040State) allocFrame(sz u32) u32 {
+	a := (sz + 3) & ^u32(3)
+	if a < 4 { a = 4 }
+	off := t.FrameSz
+	t.FrameSz += a
+	return off
+}
+
+func (t *RP2040State) ensureValSlot(v u32, sz u32) u32 {
+	vi := t.vIdx(v)
+	if t.ValOff[vi] == 0 {
+		t.ValOff[vi] = t.allocFrame(sz) + 4
+	}
+	return t.ValOff[vi] - 4
+}
+
+func (t *RP2040State) loadScalarTo(rd u8, v u32) {
+	if v == 0 {
+		t.movImm(rd, 0)
+		return
+	}
+	vi := t.vIdx(v)
+	if t.ValConst[vi] {
+		t.loadU32(rd, u32(t.ValImm[vi]))
+		return
+	}
+	if t.ValOff[vi] == 0 {
+		t.movImm(rd, 0)
+		return
+	}
+	off := t.ValOff[vi] - 4
+	if off <= 124 && (off&3) == 0 {
+		t.ldr(rd, 7, off)
+	} else {
+		t.addrBase(rd, 7, off)
+		t.ldr(rd, rd, 0)
+	}
+}
+
+func (t *RP2040State) storeRegToVal(rs u8, v u32) {
+	off := t.ensureValSlot(v, 4)
+	if off <= 124 && (off&3) == 0 {
+		t.str(rs, 7, off)
+	} else {
+		var scratch u8 = 3
+		if rs == 3 { scratch = 2 }
+		t.addrBase(scratch, 7, off)
+		t.str(rs, scratch, 0)
+	}
+}
+
+// Load scalar/aggregate of `ty` from address in `addrReg` into MirVal `dst`
+func (t *RP2040State) loadFromAddr(env const *gotype.TypeEnv, dst u32, addrReg u8, ty u32) {
+	if dst == 0 { return }
+	u := env.Under(ty)
+	if u != 0 && (env.Types[u].Kind == gotype.TKStruct || env.Types[u].Kind == gotype.TKArray) {
+		sz := env.SizeOf(ty)
+		doff := t.ensureValSlot(dst, sz)
+		if addrReg != 1 { t.movReg(1, addrReg) }
+		t.addrBase(0, 7, doff)
+		t.loadU32(2, sz)
+		t.bl(t.LblMemcpy)
+		return
+	}
+	sz := env.SizeOf(ty)
+	if sz == 1 {
+		t.ldrb(0, addrReg, 0)
+		if !env.IsUnsigned(ty) && ty != gotype.TYBool { t.sxtb(0, 0) }
+	} else if sz == 2 {
+		t.ldrh(0, addrReg, 0)
+		if !env.IsUnsigned(ty) { t.sxth(0, 0) }
+	} else {
+		t.ldr(0, addrReg, 0)
+	}
+	t.storeRegToVal(0, dst)
+}
+
+// Store MirVal `val` of `ty` into address in `addrReg` (must NOT be r0 or r1 if aggregate!)
+func (t *RP2040State) storeToAddr(env const *gotype.TypeEnv, addrReg u8, ty u32, val u32) {
+	u := env.Under(ty)
+	if u != 0 && (env.Types[u].Kind == gotype.TKStruct || env.Types[u].Kind == gotype.TKArray) {
+		sz := env.SizeOf(ty)
+		vi := t.vIdx(val)
+		if addrReg != 0 { t.movReg(0, addrReg) }
+		if val == 0 || t.ValOff[vi] == 0 {
+			t.movImm(1, 0)
+			t.loadU32(2, sz)
+			t.bl(t.LblMemset)
+		} else {
+			t.addrBase(1, 7, t.ValOff[vi]-4)
+			t.loadU32(2, sz)
+			t.bl(t.LblMemcpy)
+		}
+		return
+	}
+	if addrReg != 3 { t.movReg(3, addrReg) }
+	t.loadScalarTo(0, val)
+	sz := env.SizeOf(ty)
+	if sz == 1 {
+		t.strb(0, 3, 0)
+	} else if sz == 2 {
+		t.strh(0, 3, 0)
+	} else {
+		t.str(0, 3, 0)
+	}
+}
+
+func (t *RP2040State) emitInst(tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, fn gomir.Func, bi u32, ins gomir.Inst) {
+	t.maybeFlushLitPool()
+	op := ins.Op
+	if op == gomir.OpNop || op == gomir.OpClose || op == gomir.OpDrop || op == gomir.OpRCInc || op == gomir.OpRCDec || op == gomir.OpDefer || op == gomir.OpFmtCall {
+		return
+	}
+	if op == gomir.OpConst {
+		vi := t.vIdx(ins.Dst)
+		t.ValConst[vi] = true
+		t.ValImm[vi] = mir.ConstPool[ins.A]
+		return
+	}
+	if op == gomir.OpCopy {
+		if ins.Dst == fn.RetVal { return }
+		ty := ins.Type
+		if ty == 0 { ty = mir.ValType[ins.A] }
+		t.loadScalarTo(0, ins.A)
+		sz := env.SizeOf(ty)
+		if env.IsInt(ty) {
+			if sz == 1 {
+				if env.IsUnsigned(ty) { t.uxtb(0, 0) } else { t.sxtb(0, 0) }
+			} else if sz == 2 {
+				if env.IsUnsigned(ty) { t.uxth(0, 0) } else { t.sxth(0, 0) }
+			}
+		}
+		t.storeRegToVal(0, ins.Dst)
+		return
+	}
+	if op == gomir.OpSymLoad {
+		sid := ins.A
+		ty := env.Syms[sid].TypeID
+		if t.SymIsGlob[sid] {
+			t.loadU32(3, t.SymGlobAddr[sid])
+		} else {
+			t.addrBase(3, 7, t.SymLocalOff[sid]-4)
+		}
+		t.loadFromAddr(env, ins.Dst, 3, ty)
+		return
+	}
+	if op == gomir.OpSymStore {
+		sid := ins.A
+		ty := env.Syms[sid].TypeID
+		if t.SymIsGlob[sid] {
+			t.loadU32(3, t.SymGlobAddr[sid])
+		} else {
+			t.addrBase(3, 7, t.SymLocalOff[sid]-4)
+		}
+		t.storeToAddr(env, 3, ty, ins.B)
+		return
+	}
+	if op == gomir.OpAddrSym {
+		sid := ins.A
+		if t.SymIsGlob[sid] {
+			t.loadU32(0, t.SymGlobAddr[sid])
+		} else {
+			t.addrBase(0, 7, t.SymLocalOff[sid]-4)
+		}
+		t.storeRegToVal(0, ins.Dst)
+		return
+	}
+	if op == gomir.OpAlloc {
+		al := mir.Allocs[ins.A]
+		sz := env.SizeOf(al.TypeID)
+		if sz == 0 { sz = 4 }
+		off := t.allocFrame(sz)
+		t.addrBase(0, 7, off)
+		t.movImm(1, 0)
+		t.loadU32(2, sz)
+		t.bl(t.LblMemset)
+		t.addrBase(0, 7, off)
+		t.storeRegToVal(0, ins.Dst)
+		return
+	}
+	if op == gomir.OpStackSlot {
+		sz := ins.A
+		if sz < 4 { sz = 4 }
+		off := t.allocFrame(sz)
+		t.addrBase(0, 7, off)
+		t.movImm(1, 0)
+		t.loadU32(2, sz)
+		t.bl(t.LblMemset)
+		t.addrBase(0, 7, off)
+		t.storeRegToVal(0, ins.Dst)
+		return
+	}
+	if op == gomir.OpZeroSlot {
+		t.loadScalarTo(0, ins.A)
+		t.movImm(1, 0)
+		t.loadU32(2, ins.B)
+		t.bl(t.LblMemset)
+		return
+	}
+	if op == gomir.OpFieldAddr {
+		t.loadScalarTo(0, ins.A)
+		if ins.B > 0 {
+			t.loadU32(1, ins.B)
+			t.addReg(0, 0, 1)
+		}
+		t.storeRegToVal(0, ins.Dst)
+		return
+	}
+	if op == gomir.OpIndexAddr {
+		ub := env.Under(ins.C)
+		if ub != 0 && env.Types[ub].Kind == gotype.TKArray {
+			elemSz := env.SizeOf(env.Types[ub].A)
+			arrLen := env.Types[ub].B
+			t.loadScalarTo(0, ins.B) // idx
+			if ins.Aux == 1 {
+				t.ElidedBCE++
+			} else {
+				t.EmittedBCE++
+				t.loadU32(1, arrLen)
+				t.cmpReg(0, 1)
+				okL := t.newLabel()
+				t.bcc(ThCondCC, okL)
+				t.bl(t.LblPanic)
+				t.bindLabel(okL)
+			}
+			if elemSz != 1 {
+				t.loadU32(1, elemSz)
+				t.mulR(0, 1)
+			}
+			t.loadScalarTo(1, ins.A)
+			t.addReg(0, 0, 1)
+			t.storeRegToVal(0, ins.Dst)
+		}
+		return
+	}
+	if op == gomir.OpLoad {
+		t.loadScalarTo(3, ins.A)
+		t.loadFromAddr(env, ins.Dst, 3, ins.Type)
+		return
+	}
+	if op == gomir.OpStore {
+		t.loadScalarTo(3, ins.A)
+		t.storeToAddr(env, 3, ins.Type, ins.B)
+		return
+	}
+	if op == gomir.OpUn {
+		t.loadScalarTo(0, ins.A)
+		if ins.Aux == golex.TokMinus {
+			t.negR(0, 0)
+		} else if ins.Aux == golex.TokCaret {
+			t.mvnR(0, 0)
+		} else if ins.Aux == golex.TokBang {
+			t.cmpImm(0, 0)
+			tL := t.newLabel(); dL := t.newLabel()
+			t.bccShort(ThCondEQ, tL)
+			t.movImm(0, 0); t.br(dL)
+			t.bindLabel(tL); t.movImm(0, 1)
+			t.bindLabel(dL)
+		}
+		t.storeRegToVal(0, ins.Dst)
+		return
+	}
+	if op == gomir.OpBin {
+		isUns := env.IsUnsigned(mir.ValType[ins.A])
+		t.loadScalarTo(0, ins.A)
+		t.loadScalarTo(1, ins.B)
+		if ins.Aux == golex.TokPlus { t.addReg(0, 0, 1) } else if ins.Aux == golex.TokMinus { t.subReg(0, 0, 1) } else if ins.Aux == golex.TokStar { t.mulR(0, 1) } else if ins.Aux == golex.TokSlash {
+			if isUns { t.bl(t.LblUdivmod) } else { t.bl(t.LblSdivmod) }
+		} else if ins.Aux == golex.TokPercent {
+			if isUns { t.bl(t.LblUdivmod) } else { t.bl(t.LblSdivmod) }
+			t.movReg(0, 1)
+		} else if ins.Aux == golex.TokAmp { t.andR(0, 1) } else if ins.Aux == golex.TokPipe { t.orrR(0, 1) } else if ins.Aux == golex.TokCaret { t.eorR(0, 1) } else if ins.Aux == golex.TokAmpCaret {
+			t.mvnR(1, 1); t.andR(0, 1)
+		} else if ins.Aux == golex.TokShl { t.lslReg(0, 1) } else if ins.Aux == golex.TokShr {
+			if isUns { t.lsrReg(0, 1) } else { t.asrReg(0, 1) }
+		} else {
+			t.cmpReg(0, 1)
+			var cond u8 = ThCondEQ
+			if ins.Aux == golex.TokEqEq { cond = ThCondEQ } else if ins.Aux == golex.TokNotEq { cond = ThCondNE } else if ins.Aux == golex.TokLt {
+				if isUns { cond = ThCondCC } else { cond = ThCondLT }
+			} else if ins.Aux == golex.TokLe {
+				if isUns { cond = ThCondLS } else { cond = ThCondLE }
+			} else if ins.Aux == golex.TokGt {
+				if isUns { cond = ThCondHI } else { cond = ThCondGT }
+			} else {
+				if isUns { cond = ThCondCS } else { cond = ThCondGE }
+			}
+			tL := t.newLabel(); dL := t.newLabel()
+			t.bccShort(cond, tL)
+			t.movImm(0, 0); t.br(dL)
+			t.bindLabel(tL); t.movImm(0, 1)
+			t.bindLabel(dL)
+		}
+		if env.IsInt(ins.Type) {
+			sz := env.SizeOf(ins.Type)
+			if sz == 1 {
+				if env.IsUnsigned(ins.Type) { t.uxtb(0, 0) } else { t.sxtb(0, 0) }
+			} else if sz == 2 {
+				if env.IsUnsigned(ins.Type) { t.uxth(0, 0) } else { t.sxth(0, 0) }
+			}
+		}
+		t.storeRegToVal(0, ins.Dst)
+		return
+	}
+	if op == gomir.OpBuiltin {
+		if ins.Aux == gotype.BiPanic {
+			t.bl(t.LblPanic)
+		} else if ins.Aux == gotype.BiLen && ins.C == 1 {
+			av := mir.Args[ins.B]
+			at := ins.A
+			if at == 0 { at = mir.ValType[av] }
+			ua := env.Under(at)
+			if ua != 0 && env.Types[ua].Kind == gotype.TKArray {
+				t.loadU32(0, env.Types[ua].B)
+				t.storeRegToVal(0, ins.Dst)
+			}
+		}
+		return
+	}
+	if op == gomir.OpCall {
+		cs := ins.A
+		if cs == 0 || t.SymFuncLbl[cs] == 0 { return }
+		isMeth := (env.Syms[cs].Flags & 8) != 0
+		sigT := env.Types[env.Syms[cs].TypeID]
+		fnDecl := tr.Nodes[env.Syms[cs].DeclNode]
+		var argOffs [16]u32
+		var argTys [16]u32
+		var totalArg u32 = 0
+		aIdx := usize(0)
+		if isMeth && fnDecl.A != 0 {
+			rty := env.NodeType[fnDecl.A]
+			rsz := (env.SizeOf(rty) + 3) & ^u32(3)
+			if rsz < 4 { rsz = 4 }
+			argOffs[0] = 0; argTys[0] = rty; totalArg += rsz; aIdx = 1
+		}
+		for i := u32(0); i < sigT.B && aIdx < 16; i++ {
+			pty := env.TypeList[sigT.A+i]
+			psz := (env.SizeOf(pty) + 3) & ^u32(3)
+			if psz < 4 { psz = 4 }
+			argOffs[aIdx] = totalArg; argTys[aIdx] = pty; totalArg += psz; aIdx++
+		}
+		if totalArg > 0 {
+			t.subSP(totalArg)
+			t.movReg(6, 13) // r6 = SP arg frame base
+			for i := u32(0); i < ins.C && usize(i) < aIdx; i++ {
+				t.addrBase(3, 6, argOffs[i])
+				t.storeToAddr(env, 3, argTys[i], mir.Args[ins.B+i])
+			}
+		}
+		t.bl(t.SymFuncLbl[cs])
+		if totalArg > 0 { t.addSP(totalArg) }
+		if ins.Dst != 0 && ins.Aux >= 1 {
+			for rk := u32(0); rk < u32(ins.Aux) && rk < 8; rk++ {
+				rkty := mir.ValType[ins.Dst+rk]
+				if rk == 0 && ins.Type != 0 { rkty = ins.Type }
+				t.loadU32(3, RP2040RetBuf+rk*8)
+				t.loadFromAddr(env, ins.Dst+rk, 3, rkty)
+			}
+		}
+		return
+	}
+	if op == gomir.OpReturn {
+		retAux := ins.Aux & 127
+		if retAux == 1 && ins.A != 0 {
+			t.loadU32(3, RP2040RetBuf)
+			t.storeToAddr(env, 3, mir.ValType[ins.A], ins.A)
+			t.loadScalarTo(0, ins.A)
+		} else if retAux >= 2 {
+			var rvs [8]u32
+			rc := u32(retAux)
+			if rc > 8 { rc = 8 }
+			if retAux >= 4 {
+				for rk := u32(0); rk < rc; rk++ { rvs[rk] = mir.Args[ins.A+rk] }
+			} else {
+				rvs[0] = ins.A; rvs[1] = ins.B; rvs[2] = ins.C
+			}
+			for rk := u32(0); rk < rc; rk++ {
+				t.loadU32(3, RP2040RetBuf+rk*8)
+				t.storeToAddr(env, 3, mir.ValType[rvs[rk]], rvs[rk])
+			}
+		}
+		t.br(t.CurRetLbl)
+		return
+	}
+	if op == gomir.OpJump {
+		if ins.A != bi+1 {
+			t.br(t.BlkLbl[ins.A-fn.BlockStart])
+		}
+		return
+	}
+	if op == gomir.OpBranch {
+		t.loadScalarTo(0, ins.A)
+		t.cmpImm(0, 0)
+		t.bcc(ThCondNE, t.BlkLbl[ins.B-fn.BlockStart])
+		if ins.C != bi+1 {
+			t.br(t.BlkLbl[ins.C-fn.BlockStart])
+		}
+		return
+	}
+}
+
+func (t *RP2040State) compileFunc(tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, fi u32) u32 {
+	fn := mir.Funcs[fi]
+	var minV u32 = 0xFFFFFFFF
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		pv := mir.ParamVals[fn.ParamStart+pi]
+		if pv != 0 && pv < minV { minV = pv }
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			if mir.Insts[ii].Dst != 0 && mir.Insts[ii].Dst < minV { minV = mir.Insts[ii].Dst }
+		}
+	}
+	if minV == 0xFFFFFFFF { minV = 1 }
+	t.ValBase = minV
+	t.FrameSz = 0
+	for i := usize(0); i < 8192; i++ {
+		t.ValOff[i] = 0
+		t.ValConst[i] = false
+	}
+
+	// Pre-allocate local symbol & MirVal frame slots
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		if psym != 0 && !t.SymIsGlob[psym] {
+			t.SymLocalOff[psym] = t.allocFrame(env.SizeOf(env.Syms[psym].TypeID)) + 4
+		}
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if (ins.Op == gomir.OpSymLoad || ins.Op == gomir.OpSymStore || ins.Op == gomir.OpAddrSym) && ins.A != 0 && !t.SymIsGlob[ins.A] {
+				if t.SymLocalOff[ins.A] == 0 {
+					t.SymLocalOff[ins.A] = t.allocFrame(env.SizeOf(env.Syms[ins.A].TypeID)) + 4
+				}
+			}
+			if ins.Dst != 0 && ins.Op != gomir.OpConst && ins.Op != gomir.OpStrLit {
+				sz := env.SizeOf(ins.Type)
+				if sz == 0 { sz = env.SizeOf(mir.ValType[ins.Dst]) }
+				if sz < 4 { sz = 4 }
+				_ = t.ensureValSlot(ins.Dst, sz)
+			}
+		}
+	}
+	// Extra padding for any OpAlloc/OpStackSlot inside body (pre-reserve exact bytes)
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if ins.Op == gomir.OpAlloc {
+				sz := env.SizeOf(mir.Allocs[ins.A].TypeID)
+				if sz < 4 { sz = 4 }
+				t.FrameSz += (sz + 3) & ^u32(3)
+			} else if ins.Op == gomir.OpStackSlot {
+				sz := ins.A
+				if sz < 4 { sz = 4 }
+				t.FrameSz += (sz + 3) & ^u32(3)
+			}
+		}
+	}
+	totalFrame := (t.FrameSz + 3) & ^u32(3)
+	// Rewind FrameSz to start of alloc slots for emit pass (local/val slots already assigned!)
+	// Wait: we already assigned local/val slots in [0..valEnd), so keep FrameSz at totalFrame?
+	// Even cleaner: restore FrameSz to before the alloc reservation loop so OpAlloc uses exact reserved space!
+	allocExtra := u32(0)
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if ins.Op == gomir.OpAlloc {
+				sz := env.SizeOf(mir.Allocs[ins.A].TypeID)
+				if sz < 4 { sz = 4 }
+				allocExtra += (sz + 3) & ^u32(3)
+			} else if ins.Op == gomir.OpStackSlot {
+				sz := ins.A
+				if sz < 4 { sz = 4 }
+				allocExtra += (sz + 3) & ^u32(3)
+			}
+		}
+	}
+	t.FrameSz = totalFrame - allocExtra
+
+	t.align4()
+	if fn.SymID != 0 {
+		t.bindLabel(t.SymFuncLbl[fn.SymID])
+	} else {
+		t.bindLabel(t.LblInit)
+	}
+	t.push(0xF0, true) // push {r4, r5, r6, r7, lr} (20 bytes)
+	t.movReg(5, 13)    // r5 = SP anchor (incoming args at r5 + 20 + argOff)
+	if totalFrame > 0 {
+		t.subSP(totalFrame)
+	}
+	t.movReg(7, 13) // r7 = local frame base
+
+	// Zero local frame & copy incoming arguments from [r5 + 20 + argOff]
+	if totalFrame > 0 {
+		t.movReg(0, 7)
+		t.movImm(1, 0)
+		t.loadU32(2, totalFrame)
+		t.bl(t.LblMemset)
+	}
+	var argOff u32 = 20
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		sz := env.SizeOf(env.Syms[psym].TypeID)
+		if sz == 0 { sz = 4 }
+		t.addrBase(0, 7, t.SymLocalOff[psym]-4)
+		t.addrBase(1, 5, argOff)
+		t.loadU32(2, sz)
+		t.bl(t.LblMemcpy)
+		argOff += (sz + 3) & ^u32(3)
+	}
+
+	t.CurRetLbl = t.newLabel()
+	for k := u32(0); k < fn.BlockCount && usize(k) < 512; k++ {
+		t.BlkLbl[k] = t.newLabel()
+	}
+	for k := u32(0); k < fn.BlockCount && usize(k) < 512; k++ {
+		t.bindLabel(t.BlkLbl[k])
+		bi := fn.BlockStart + k
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			t.emitInst(tr, env, mir, fn, bi, mir.Insts[ii])
+		}
+	}
+
+	t.bindLabel(t.CurRetLbl)
+	if totalFrame > 0 {
+		t.addSP(totalFrame)
+	}
+	t.pop(0xF0, true) // pop {r4, r5, r6, r7, pc}
+	t.flushLitPool(false)
+
+	// Clear local sym offsets
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		if psym != 0 && !t.SymIsGlob[psym] { t.SymLocalOff[psym] = 0 }
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if (ins.Op == gomir.OpSymLoad || ins.Op == gomir.OpSymStore || ins.Op == gomir.OpAddrSym) && ins.A != 0 && !t.SymIsGlob[ins.A] {
+				t.SymLocalOff[ins.A] = 0
+			}
+		}
+	}
+	return totalFrame + 20
+}
+
+// ---------------------------------------------------------------------------
+// Fixup Resolver & Microsoft UF2 Packager (RP2040 Family ID 0xE48BFF56)
+
+func (t *RP2040State) resolveFixups() bool {
+	for i := u32(0); i < t.FixCount; i++ {
+		lbl := t.FixLbl[i]
+		if lbl == 0 || usize(lbl) >= MaxThumbLabels || !t.LabelBound[lbl] {
+			return false
+		}
+		pos := t.FixPos[i]
+		tgt := t.LabelOff[lbl]
+		kind := t.FixKind[i]
+		if kind == ThFixB11 {
+			delta := i32(tgt) - i32(pos+4)
+			if delta < -2048 || delta > 2046 { return false }
+			t.putU16At(pos, 0xE000|u16((delta>>1)&0x7FF))
+		} else if kind == ThFixBcc8 {
+			delta := i32(tgt) - i32(pos+4)
+			if delta < -256 || delta > 254 { return false }
+			t.putU16At(pos, 0xD000|(u16(t.FixCond[i]&15)<<8)|u16((delta>>1)&0xFF))
+		} else if kind == ThFixBL22 {
+			delta := i32(tgt) - i32(pos+4)
+			u := u32(delta)
+			s := (u >> 24) & 1
+			i1 := (u >> 23) & 1
+			i2 := (u >> 22) & 1
+			j1 := (i1 ^ s) ^ 1
+			j2 := (i2 ^ s) ^ 1
+			hw1 := u16(0xF000 | (s << 10) | ((u >> 12) & 0x3FF))
+			hw2 := u16(0xD000 | (j1 << 13) | (j2 << 11) | ((u >> 1) & 0x7FF))
+			t.putU16At(pos, hw1)
+			t.putU16At(pos+2, hw2)
+		} else if kind == ThFixAbs32 {
+			t.putU32At(pos, RP2040FlashBase+tgt)
+		} else if kind == ThFixThumb {
+			t.putU32At(pos, (RP2040FlashBase+tgt)|1)
+		}
+	}
+	return true
+}
+
+func (t *RP2040State) uf2PutU32(off usize, v u32) {
+	t.UF2Buf[off] = byte(v & 0xFF)
+	t.UF2Buf[off+1] = byte((v >> 8) & 0xFF)
+	t.UF2Buf[off+2] = byte((v >> 16) & 0xFF)
+	t.UF2Buf[off+3] = byte((v >> 24) & 0xFF)
+}
+
+func (t *RP2040State) buildUF2() usize {
+	numBlocks := (t.Pos + 255) / 256
+	if numBlocks == 0 { numBlocks = 1 }
+	totalBytes := usize(numBlocks) * 512
+	if totalBytes > MaxThumbUF2 { return 0 }
+	for b := u32(0); b < numBlocks; b++ {
+		boff := usize(b) * 512
+		for z := usize(0); z < 512; z++ { t.UF2Buf[boff+z] = 0 }
+		t.uf2PutU32(boff+0, 0x0A324655)            // "UF2\n"
+		t.uf2PutU32(boff+4, 0x9E5D5157)
+		t.uf2PutU32(boff+8, 0x00002000)            // FAMILY_ID_PRESENT
+		t.uf2PutU32(boff+12, RP2040FlashBase+b*256)
+		t.uf2PutU32(boff+16, 256)
+		t.uf2PutU32(boff+20, b)
+		t.uf2PutU32(boff+24, numBlocks)
+		t.uf2PutU32(boff+28, 0xE48BFF56)           // RP2040 Family ID
+		srcOff := usize(b) * 256
+		for k := usize(0); k < 256; k++ {
+			if srcOff+k < usize(t.Pos) {
+				t.UF2Buf[boff+32+k] = t.FlashBuf[srcOff+k]
+			}
+		}
+		t.uf2PutU32(boff+508, 0x0AB16F30)
+	}
+	t.UF2Len = totalBytes
+	return totalBytes
+}
+
+func CompilePackageToRP2040(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, t *RP2040State, fileNodes const []u32) bool {
+	t.Reset()
+	var mainSym u32 = 0
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fnode := fileNodes[fi]
+		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile { continue }
+		fn := tr.Nodes[fnode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 {
+					sz := env.SizeOf(env.Syms[sid].TypeID)
+					if sz < 4 { sz = 4 }
+					t.SramBssLen = (t.SramBssLen + 3) & ^u32(3)
+					t.SymGlobAddr[sid] = RP2040SramBase + t.SramBssLen
+					t.SymIsGlob[sid] = true
+					t.SramBssLen += sz
+				}
+			} else if nd.Kind == goast.NKFuncDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 && (env.Syms[sid].Flags&8) == 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), "main") {
+					mainSym = sid
+				}
+			}
+		}
+	}
+	if mainSym == 0 { return false }
+
+	for fi := u32(0); fi < mir.FuncCount; fi++ {
+		if mir.FuncReachable[fi] && mir.Funcs[fi].SymID != 0 {
+			t.SymFuncLbl[mir.Funcs[fi].SymID] = t.newLabel()
+		}
+	}
+	if t.SymFuncLbl[mainSym] == 0 { return false }
+
+	var initLbl u32 = 0
+	if mir.InitFuncID >= 0 && u32(mir.InitFuncID) < mir.FuncCount {
+		initSym := mir.Funcs[mir.InitFuncID].SymID
+		if initSym != 0 {
+			initLbl = t.SymFuncLbl[initSym]
+		} else {
+			t.LblInit = t.newLabel()
+			initLbl = t.LblInit
+		}
+	}
+
+	t.emitBoot2AndVectors()
+	t.emitRuntimeHelpers(initLbl, t.SymFuncLbl[mainSym])
+
+	var sumFrames u32 = 0
+	for fi := u32(0); fi < mir.FuncCount; fi++ {
+		if mir.FuncReachable[fi] && (mir.Funcs[fi].SymID != 0 || (mir.InitFuncID >= 0 && fi == u32(mir.InitFuncID))) {
+			sumFrames += t.compileFunc(tr, env, mir, fi)
+		}
+	}
+	t.WcseBytes = sumFrames + 64 // conservative upper bound across acyclic call chains
+	if t.SramBssLen+t.WcseBytes > RP2040SramMax {
+		return false
+	}
+	if !t.resolveFixups() {
+		return false
+	}
+	return t.buildUF2() > 0
+}

@@ -1,0 +1,1298 @@
+// Native Zero-Toolchain AVR (ATmega32U4 / Arduino Micro / Leonardo) Machine Code
+// + Intel HEX (.hex) Backend (`--target=avr`).
+//
+// Translates ZeroGo's optimized `gomir.Program` directly to ATmega32U4 Flash
+// machine code + Intel HEX (43-entry interrupt vector table, Reset_Handler with
+// WDT disable & .bss zero, 32-bit software mul/div/shift, linker-level branch/call
+// relaxation, and 28 KiB Flash / 2560 B SRAM budget verification) —
+// ZERO LLVM, ZERO avr-gcc, ZERO avr-libc, ZERO TinyGo, ZERO GC!
+package gocodegen pure
+
+import (
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/goast"
+	"github.com/rosenk/zerogo/gotype"
+	"github.com/rosenk/zerogo/gomir"
+)
+
+const (
+	AVRFlashMaxBytes u32 = 28672 // 28 KiB usable Flash (0x0000..0x6FFF)
+	AVRSramBase      u32 = 0x0100
+	AVRRetBuf        u16 = 0x0100 // 32 bytes reserved for return values (8 x 4B)
+	AVRSramTop       u32 = 0x0AFF // 2560 bytes SRAM (0x0100..0x0AFF)
+	AVRSramTotal     u32 = 2560
+	AVRVecCount      u32 = 43
+
+	MaxAVRLabels usize = 4096
+	MaxAVRFixups usize = 8192
+	MaxAVRHex    usize = 98304
+
+	// AVR register aliases
+	AR0  u8 = 0
+	AR1  u8 = 1  // Permanently 0
+	AR14 u8 = 14 // Caller arg-frame base low
+	AR15 u8 = 15 // Caller arg-frame base high
+	AR16 u8 = 16
+	AR17 u8 = 17
+	AR18 u8 = 18 // Secondary 32-bit operand B[0..3]
+	AR19 u8 = 19
+	AR20 u8 = 20
+	AR21 u8 = 21
+	AR22 u8 = 22 // Primary 32-bit accumulator A[0..3]
+	AR23 u8 = 23
+	AR24 u8 = 24
+	AR25 u8 = 25
+	AR26 u8 = 26 // XL
+	AR27 u8 = 27 // XH
+	AR28 u8 = 28 // YL (local frame base)
+	AR29 u8 = 29 // YH
+	AR30 u8 = 30 // ZL
+	AR31 u8 = 31 // ZH
+
+	// AVR I/O & SFR addresses
+	AVRIoSPL     u8  = 0x3D
+	AVRIoSPH     u8  = 0x3E
+	AVRIoSREG    u8  = 0x3F
+	AVRIoMCUSR   u8  = 0x34
+	AVRSfrWDTCSR u16 = 0x0060
+
+	// AVR SREG bits
+	AVRBitC u8 = 0
+	AVRBitZ u8 = 1
+	AVRBitN u8 = 2
+	AVRBitV u8 = 3
+	AVRBitS u8 = 4
+
+	// Fixup kinds
+	AVRFixJmp22   u8 = 1
+	AVRFixCall22  u8 = 2
+	AVRFixRjmp12  u8 = 3
+	AVRFixBrbs7   u8 = 4
+	AVRFixBrbc7   u8 = 5
+	AVRFixRcall12 u8 = 10
+)
+
+// AVRState holds the complete ATmega32U4 AVR + Intel HEX backend arena (pointer-free for BSS).
+type AVRState struct {
+	FlashBuf [32768]byte
+	Pos      u32
+	HexBuf   [MaxAVRHex]byte
+	HexLen   usize
+
+	LabelOff   [MaxAVRLabels]u32
+	LabelBound [MaxAVRLabels]bool
+	LabelCount u32
+
+	FixPos   [MaxAVRFixups]u32
+	FixLbl   [MaxAVRFixups]u32
+	FixKind  [MaxAVRFixups]u8
+	FixExtra [MaxAVRFixups]u8
+	FixCount u32
+
+	LblReset      u32
+	LblDefaultIRQ u32
+	LblPanic      u32
+	LblMul32      u32
+	LblUdivmod32  u32
+	LblSdivmod32  u32
+	LblInit       u32
+
+	SymGlobAddr [gotype.MaxSyms]u16
+	SymIsGlob   [gotype.MaxSyms]bool
+	SymLocalOff [gotype.MaxSyms]u16 // stored +4 so 0 = unallocated
+	SymFuncLbl  [gotype.MaxSyms]u32
+	SramNext    u32
+	WcseBytes   u32
+
+	BlkLbl    [512]u32
+	ValOff    [4096]u16 // stored +4 so 0 = unallocated
+	ValConst  [4096]bool
+	ValImm    [4096]i64
+	ValBase   u32
+	FrameSz   u16
+	CurRetLbl u32
+
+	ElidedBCE  u32
+	EmittedBCE u32
+}
+
+func (a *AVRState) Reset() {
+	a.Pos = 0
+	a.HexLen = 0
+	a.LabelCount = 0
+	a.FixCount = 0
+	a.SramNext = AVRSramBase + 32 // 32B reserved for AVRRetBuf
+	a.WcseBytes = 0
+	a.ElidedBCE = 0
+	a.EmittedBCE = 0
+	for i := usize(0); i < 256; i++ { a.FlashBuf[i] = 0 }
+	for i := usize(0); i < gotype.MaxSyms; i++ {
+		a.SymGlobAddr[i] = 0
+		a.SymIsGlob[i] = false
+		a.SymLocalOff[i] = 0
+		a.SymFuncLbl[i] = 0
+	}
+}
+
+func (a *AVRState) newLabel() u32 {
+	if usize(a.LabelCount)+1 >= MaxAVRLabels { return 0 }
+	a.LabelCount++
+	a.LabelBound[a.LabelCount] = false
+	a.LabelOff[a.LabelCount] = 0
+	return a.LabelCount
+}
+
+func (a *AVRState) bindLabel(lbl u32) {
+	if lbl > 0 && usize(lbl) < MaxAVRLabels {
+		a.LabelOff[lbl] = a.Pos
+		a.LabelBound[lbl] = true
+	}
+}
+
+func (a *AVRState) addFixup(pos u32, lbl u32, kind u8, extra u8) {
+	if usize(a.FixCount) < MaxAVRFixups {
+		a.FixPos[a.FixCount] = pos
+		a.FixLbl[a.FixCount] = lbl
+		a.FixKind[a.FixCount] = kind
+		a.FixExtra[a.FixCount] = extra
+		a.FixCount++
+	}
+}
+
+func (a *AVRState) emit16(w u16) {
+	if usize(a.Pos)+2 <= len(a.FlashBuf) {
+		a.FlashBuf[usize(a.Pos)] = byte(w & 0xFF)
+		a.FlashBuf[usize(a.Pos)+1] = byte((w >> 8) & 0xFF)
+	}
+	a.Pos += 2
+}
+
+// ---------------------------------------------------------------------------
+// Exact ATmega32U4 AVR Instruction Encoders (ported from FinCore avr_emit.fc)
+
+func (a *AVRState) ret()  { a.emit16(0x9508) }
+func (a *AVRState) reti() { a.emit16(0x9518) }
+func (a *AVRState) cli()  { a.emit16(0x94F8) }
+func (a *AVRState) wdr()  { a.emit16(0x95A8) }
+
+func (a *AVRState) opDR(base u16, d u8, r u8) {
+	a.emit16(base | (u16(r&0x10) << 5) | (u16(d&0x1F) << 4) | u16(r&0x0F))
+}
+
+func (a *AVRState) opDK(base u16, d u8, k u8) {
+	a.emit16(base | (u16(k&0xF0) << 4) | (u16(d&0x0F) << 4) | u16(k&0x0F))
+}
+
+func (a *AVRState) add(d u8, r u8)  { a.opDR(0x0C00, d, r) }
+func (a *AVRState) adc(d u8, r u8)  { a.opDR(0x1C00, d, r) }
+func (a *AVRState) sub(d u8, r u8)  { a.opDR(0x1800, d, r) }
+func (a *AVRState) sbc(d u8, r u8)  { a.opDR(0x0800, d, r) }
+func (a *AVRState) and(d u8, r u8)  { a.opDR(0x2000, d, r) }
+func (a *AVRState) eor(d u8, r u8)  { a.opDR(0x2400, d, r) }
+func (a *AVRState) or(d u8, r u8)   { a.opDR(0x2800, d, r) }
+func (a *AVRState) mov(d u8, r u8)  { a.opDR(0x2C00, d, r) }
+func (a *AVRState) cp(d u8, r u8)   { a.opDR(0x1400, d, r) }
+func (a *AVRState) cpc(d u8, r u8)  { a.opDR(0x0400, d, r) }
+func (a *AVRState) mul(d u8, r u8)  { a.opDR(0x9C00, d, r) }
+func (a *AVRState) movw(d u8, r u8) { a.emit16(0x0100 | (u16((d>>1)&0x0F) << 4) | u16((r>>1)&0x0F)) }
+
+func (a *AVRState) ldi(d u8, k u8)  { a.opDK(0xE000, d, k) }
+func (a *AVRState) cpi(d u8, k u8)  { a.opDK(0x3000, d, k) }
+func (a *AVRState) subi(d u8, k u8) { a.opDK(0x5000, d, k) }
+func (a *AVRState) sbci(d u8, k u8) { a.opDK(0x4000, d, k) }
+func (a *AVRState) clr(d u8)        { a.eor(d, d) }
+func (a *AVRState) lsl(d u8)        { a.add(d, d) }
+func (a *AVRState) rol(d u8)        { a.adc(d, d) }
+func (a *AVRState) com(d u8)        { a.emit16(0x9400 | (u16(d&0x1F) << 4)) }
+func (a *AVRState) asr(d u8)        { a.emit16(0x9405 | (u16(d&0x1F) << 4)) }
+func (a *AVRState) lsr(d u8)        { a.emit16(0x9406 | (u16(d&0x1F) << 4)) }
+func (a *AVRState) ror(d u8)        { a.emit16(0x9407 | (u16(d&0x1F) << 4)) }
+func (a *AVRState) dec(d u8)        { a.emit16(0x940A | (u16(d&0x1F) << 4)) }
+func (a *AVRState) push(r u8)       { a.emit16(0x920F | (u16(r&0x1F) << 4)) }
+func (a *AVRState) pop(d u8)        { a.emit16(0x900F | (u16(d&0x1F) << 4)) }
+
+func (a *AVRState) in(d u8, ioA u8)  { a.emit16(0xB000 | (u16(ioA&0x30) << 5) | (u16(d&0x1F) << 4) | u16(ioA&0x0F)) }
+func (a *AVRState) out(ioA u8, r u8) { a.emit16(0xB800 | (u16(ioA&0x30) << 5) | (u16(r&0x1F) << 4) | u16(ioA&0x0F)) }
+func (a *AVRState) sts(addr u16, r u8) { a.emit16(0x9200 | (u16(r&0x1F) << 4)); a.emit16(addr) }
+
+func (a *AVRState) ldZ(d u8)     { a.emit16(0x8000 | (u16(d&0x1F) << 4)) }
+func (a *AVRState) ldZInc(d u8)  { a.emit16(0x9001 | (u16(d&0x1F) << 4)) }
+func (a *AVRState) stZ(r u8)     { a.emit16(0x8200 | (u16(r&0x1F) << 4)) }
+func (a *AVRState) stZInc(r u8)  { a.emit16(0x9201 | (u16(r&0x1F) << 4)) }
+func (a *AVRState) stXInc(r u8)  { a.emit16(0x920D | (u16(r&0x1F) << 4)) }
+
+func (a *AVRState) lddY(d u8, q u8) {
+	a.emit16(0x8008 | (u16(q&0x20) << 8) | (u16(q&0x18) << 7) | (u16(d&0x1F) << 4) | u16(q&0x07))
+}
+
+func (a *AVRState) stdY(q u8, r u8) {
+	a.emit16(0x8208 | (u16(q&0x20) << 8) | (u16(q&0x18) << 7) | (u16(r&0x1F) << 4) | u16(q&0x07))
+}
+
+func (a *AVRState) jmp(lbl u32)  { a.addFixup(a.Pos, lbl, AVRFixJmp22, 0); a.emit16(0x940C); a.emit16(0x0000) }
+func (a *AVRState) call(lbl u32) { a.addFixup(a.Pos, lbl, AVRFixCall22, 0); a.emit16(0x940E); a.emit16(0x0000) }
+func (a *AVRState) rjmp(lbl u32) { a.addFixup(a.Pos, lbl, AVRFixRjmp12, 0); a.emit16(0xC000) }
+func (a *AVRState) brbs(bit u8, lbl u32) { a.addFixup(a.Pos, lbl, AVRFixBrbs7, bit&7); a.emit16(0xF000 | u16(bit&7)) }
+func (a *AVRState) brbc(bit u8, lbl u32) { a.addFixup(a.Pos, lbl, AVRFixBrbc7, bit&7); a.emit16(0xF400 | u16(bit&7)) }
+
+func (a *AVRState) jcc(bit u8, onSet bool, lbl u32) {
+	skip := a.newLabel()
+	if onSet { a.brbc(bit, skip) } else { a.brbs(bit, skip) }
+	a.jmp(lbl)
+	a.bindLabel(skip)
+}
+
+func (a *AVRState) loadImm32A(v u32) {
+	a.ldi(AR22, u8(v&0xFF))
+	a.ldi(AR23, u8((v>>8)&0xFF))
+	a.ldi(AR24, u8((v>>16)&0xFF))
+	a.ldi(AR25, u8((v>>24)&0xFF))
+}
+
+func (a *AVRState) loadImm32B(v u32) {
+	a.ldi(AR18, u8(v&0xFF))
+	a.ldi(AR19, u8((v>>8)&0xFF))
+	a.ldi(AR20, u8((v>>16)&0xFF))
+	a.ldi(AR21, u8((v>>24)&0xFF))
+}
+
+func (a *AVRState) negA() {
+	// A = 0 - A (two's complement 32-bit)
+	a.com(AR25); a.com(AR24); a.com(AR23); a.com(AR22)
+	a.subi(AR22, 0xFF); a.sbci(AR23, 0xFF); a.sbci(AR24, 0xFF); a.sbci(AR25, 0xFF)
+}
+
+func (a *AVRState) leaYToZ(off u16) {
+	a.movw(AR30, AR28)
+	if off > 0 {
+		neg := u16(0) - off
+		a.subi(AR30, u8(neg&0xFF))
+		a.sbci(AR31, u8((neg>>8)&0xFF))
+	}
+}
+
+func (a *AVRState) leaArgToZ(off u16) {
+	a.movw(AR30, AR14)
+	if off > 0 {
+		neg := u16(0) - off
+		a.subi(AR30, u8(neg&0xFF))
+		a.sbci(AR31, u8((neg>>8)&0xFF))
+	}
+}
+
+func (a *AVRState) subSP(n u16) {
+	if n == 0 { return }
+	a.in(AR30, AVRIoSPL)
+	a.in(AR31, AVRIoSPH)
+	a.subi(AR30, u8(n&0xFF))
+	a.sbci(AR31, u8((n>>8)&0xFF))
+	a.out(AVRIoSPH, AR31)
+	a.out(AVRIoSPL, AR30)
+}
+
+func (a *AVRState) addSP(n u16) {
+	if n == 0 { return }
+	neg := u16(0) - n
+	a.in(AR30, AVRIoSPL)
+	a.in(AR31, AVRIoSPH)
+	a.subi(AR30, u8(neg&0xFF))
+	a.sbci(AR31, u8((neg>>8)&0xFF))
+	a.out(AVRIoSPH, AR31)
+	a.out(AVRIoSPL, AR30)
+}
+
+// ---------------------------------------------------------------------------
+// ATmega32U4 Vector Table, Reset_Handler, and 32-bit Math Runtime
+
+func (a *AVRState) emitVectorsAndRuntime(initLbl u32, mainLbl u32) {
+	a.LblReset = a.newLabel()
+	a.LblDefaultIRQ = a.newLabel()
+	a.LblPanic = a.newLabel()
+	a.LblMul32 = a.newLabel()
+	a.LblUdivmod32 = a.newLabel()
+	a.LblSdivmod32 = a.newLabel()
+
+	// 43-entry ATmega32U4 interrupt vector table (172 bytes)
+	a.jmp(a.LblReset)
+	for v := u32(1); v < AVRVecCount; v++ {
+		a.jmp(a.LblDefaultIRQ)
+	}
+
+	// DefaultIRQ: reti
+	a.bindLabel(a.LblDefaultIRQ)
+	a.reti()
+
+	// Panic: infinite self-jump halt (`rjmp .-2` = 0xCFFF)
+	a.bindLabel(a.LblPanic)
+	a.emit16(0xCFFF)
+
+	// Reset_Handler: r1=0, disable WDT, set SP=0x0AFF, zero SRAM .bss, call _zg_init + main, halt!
+	a.bindLabel(a.LblReset)
+	a.cli()
+	a.clr(AR1)
+	a.out(AVRIoSREG, AR1)
+	// Disable watchdog timer
+	a.wdr()
+	a.out(AVRIoMCUSR, AR1)
+	a.ldi(AR16, 0x18)
+	a.sts(AVRSfrWDTCSR, AR16)
+	a.sts(AVRSfrWDTCSR, AR1)
+	// SP = AVRSramTop (0x0AFF)
+	a.ldi(AR16, u8(AVRSramTop&0xFF))
+	a.out(AVRIoSPL, AR16)
+	a.ldi(AR16, u8((AVRSramTop>>8)&0xFF))
+	a.out(AVRIoSPH, AR16)
+
+	// Zero SRAM .bss [AVRSramBase .. SramNext)
+	if a.SramNext > AVRSramBase {
+		a.ldi(AR30, u8(AVRSramBase&0xFF))
+		a.ldi(AR31, u8((AVRSramBase>>8)&0xFF))
+		zLoop := a.newLabel()
+		zDone := a.newLabel()
+		a.bindLabel(zLoop)
+		a.cpi(AR30, u8(a.SramNext&0xFF))
+		a.ldi(AR16, u8((a.SramNext>>8)&0xFF))
+		a.cpc(AR31, AR16)
+		a.brbs(AVRBitZ, zDone)
+		a.stZInc(AR1)
+		a.rjmp(zLoop)
+		a.bindLabel(zDone)
+	}
+	if initLbl != 0 {
+		a.call(initLbl)
+	}
+	a.call(mainLbl)
+	// Clean halt (`rjmp .-2` = 0xCFFF)
+	a.emit16(0xCFFF)
+
+	// _zg_avr_mul32: A(r22:25) = A * B(r18:21) (shift-and-add loop, 0 extra regs needed!)
+	a.bindLabel(a.LblMul32)
+	// Save product in r26:27 (lo) and r30:31 (hi)
+	a.clr(AR26); a.clr(AR27); a.clr(AR30); a.clr(AR31)
+	a.ldi(AR16, 32)
+	mLoop := a.newLabel(); mSkip := a.newLabel()
+	a.bindLabel(mLoop)
+	a.lsr(AR21); a.ror(AR20); a.ror(AR19); a.ror(AR18)
+	a.brbc(AVRBitC, mSkip)
+	a.add(AR26, AR22); a.adc(AR27, AR23); a.adc(AR30, AR24); a.adc(AR31, AR25)
+	a.bindLabel(mSkip)
+	a.lsl(AR22); a.rol(AR23); a.rol(AR24); a.rol(AR25)
+	a.dec(AR16)
+	a.brbc(AVRBitZ, mLoop)
+	a.movw(AR22, AR26); a.movw(AR24, AR30)
+	a.ret()
+
+	// _zg_avr_udivmod32: A(r22:25) / B(r18:21) -> quot in A(r22:25), rem in r26:27,r30:31
+	a.bindLabel(a.LblUdivmod32)
+	a.clr(AR26); a.clr(AR27); a.clr(AR30); a.clr(AR31)
+	a.ldi(AR16, 32)
+	uLoop := a.newLabel(); uNoSub := a.newLabel()
+	a.bindLabel(uLoop)
+	a.lsl(AR22); a.rol(AR23); a.rol(AR24); a.rol(AR25)
+	a.rol(AR26); a.rol(AR27); a.rol(AR30); a.rol(AR31)
+	a.cp(AR26, AR18); a.cpc(AR27, AR19); a.cpc(AR30, AR20); a.cpc(AR31, AR21)
+	a.brbs(AVRBitC, uNoSub)
+	a.sub(AR26, AR18); a.sbc(AR27, AR19); a.sbc(AR30, AR20); a.sbc(AR31, AR21)
+	a.ldi(AR17, 1); a.or(AR22, AR17)
+	a.bindLabel(uNoSub)
+	a.dec(AR16)
+	a.brbc(AVRBitZ, uLoop)
+	a.ret()
+
+	// _zg_avr_sdivmod32: signed A / B -> quot in A, rem in r26:27,r30:31
+	a.bindLabel(a.LblSdivmod32)
+	// Track signs in AR17 (bit 7 = quot sign, bit 6 = rem sign)
+	a.mov(AR17, AR25); a.eor(AR17, AR21)
+	a.push(AR17)
+	a.push(AR25)
+	// abs(A)
+	a.cpi(AR25, 0x80)
+	aPos := a.newLabel()
+	a.brbs(AVRBitC, aPos)
+	a.negA()
+	a.bindLabel(aPos)
+	// abs(B)
+	a.cpi(AR21, 0x80)
+	bPos := a.newLabel()
+	a.brbs(AVRBitC, bPos)
+	a.com(AR21); a.com(AR20); a.com(AR19); a.com(AR18)
+	a.subi(AR18, 0xFF); a.sbci(AR19, 0xFF); a.sbci(AR20, 0xFF); a.sbci(AR21, 0xFF)
+	a.bindLabel(bPos)
+	a.call(a.LblUdivmod32)
+	a.pop(AR17) // orig A sign
+	a.cpi(AR17, 0x80)
+	rPos := a.newLabel()
+	a.brbs(AVRBitC, rPos)
+	a.com(AR31); a.com(AR30); a.com(AR27); a.com(AR26)
+	a.subi(AR26, 0xFF); a.sbci(AR27, 0xFF); a.sbci(AR30, 0xFF); a.sbci(AR31, 0xFF)
+	a.bindLabel(rPos)
+	a.pop(AR17) // quot sign
+	a.cpi(AR17, 0x80)
+	qPos := a.newLabel()
+	a.brbs(AVRBitC, qPos)
+	a.negA()
+	a.bindLabel(qPos)
+	a.ret()
+}
+
+// ---------------------------------------------------------------------------
+// MIR -> AVR Translation
+
+func (a *AVRState) vIdx(v u32) usize {
+	if v < a.ValBase { return 0 }
+	d := usize(v - a.ValBase)
+	if d >= 4096 { return 4095 }
+	return d
+}
+
+func (a *AVRState) allocFrame(sz u32) u16 {
+	if sz == 0 { sz = 4 }
+	off := a.FrameSz
+	a.FrameSz += u16(sz)
+	return off
+}
+
+func (a *AVRState) ensureValSlot(v u32, sz u32) u16 {
+	vi := a.vIdx(v)
+	if a.ValOff[vi] == 0 {
+		a.ValOff[vi] = a.allocFrame(sz) + 4
+	}
+	return a.ValOff[vi] - 4
+}
+
+func (a *AVRState) loadScalarToA(v u32) {
+	if v == 0 {
+		a.clr(AR22); a.clr(AR23); a.clr(AR24); a.clr(AR25)
+		return
+	}
+	vi := a.vIdx(v)
+	if a.ValConst[vi] {
+		a.loadImm32A(u32(a.ValImm[vi]))
+		return
+	}
+	if a.ValOff[vi] == 0 {
+		a.clr(AR22); a.clr(AR23); a.clr(AR24); a.clr(AR25)
+		return
+	}
+	off := a.ValOff[vi] - 4
+	if off+3 <= 63 {
+		a.lddY(AR22, u8(off))
+		a.lddY(AR23, u8(off+1))
+		a.lddY(AR24, u8(off+2))
+		a.lddY(AR25, u8(off+3))
+	} else {
+		a.leaYToZ(off)
+		a.ldZInc(AR22); a.ldZInc(AR23); a.ldZInc(AR24); a.ldZ(AR25)
+	}
+}
+
+func (a *AVRState) loadScalarToB(v u32) {
+	if v == 0 {
+		a.clr(AR18); a.clr(AR19); a.clr(AR20); a.clr(AR21)
+		return
+	}
+	vi := a.vIdx(v)
+	if a.ValConst[vi] {
+		a.loadImm32B(u32(a.ValImm[vi]))
+		return
+	}
+	if a.ValOff[vi] == 0 {
+		a.clr(AR18); a.clr(AR19); a.clr(AR20); a.clr(AR21)
+		return
+	}
+	off := a.ValOff[vi] - 4
+	if off+3 <= 63 {
+		a.lddY(AR18, u8(off))
+		a.lddY(AR19, u8(off+1))
+		a.lddY(AR20, u8(off+2))
+		a.lddY(AR21, u8(off+3))
+	} else {
+		a.leaYToZ(off)
+		a.ldZInc(AR18); a.ldZInc(AR19); a.ldZInc(AR20); a.ldZ(AR21)
+	}
+}
+
+func (a *AVRState) storeAToVal(v u32) {
+	off := a.ensureValSlot(v, 4)
+	if off+3 <= 63 {
+		a.stdY(u8(off), AR22)
+		a.stdY(u8(off+1), AR23)
+		a.stdY(u8(off+2), AR24)
+		a.stdY(u8(off+3), AR25)
+	} else {
+		a.leaYToZ(off)
+		a.stZInc(AR22); a.stZInc(AR23); a.stZInc(AR24); a.stZ(AR25)
+	}
+}
+
+// Copy `sz` bytes from Z to X (clobbers AR16, AR17, X, Z)
+func (a *AVRState) copyZToX(sz u32) {
+	if sz == 0 { return }
+	for k := u32(0); k < sz && k < 8; k++ {
+		a.ldZInc(AR16); a.stXInc(AR16)
+	}
+	if sz > 8 {
+		rem := sz - 8
+		a.ldi(AR17, u8(rem&0xFF))
+		cL := a.newLabel()
+		a.bindLabel(cL)
+		a.ldZInc(AR16); a.stXInc(AR16)
+		a.dec(AR17)
+		a.brbc(AVRBitZ, cL)
+	}
+}
+
+// Load value of type `ty` from address in Z into MirVal `dst`
+func (a *AVRState) loadFromZ(env const *gotype.TypeEnv, dst u32, ty u32) {
+	if dst == 0 { return }
+	u := env.Under(ty)
+	if u != 0 && (env.Types[u].Kind == gotype.TKStruct || env.Types[u].Kind == gotype.TKArray) {
+		sz := env.SizeOf(ty)
+		doff := a.ensureValSlot(dst, sz)
+		a.movw(AR26, AR28) // X = Y + doff
+		if doff > 0 {
+			neg := u16(0) - doff
+			a.subi(AR26, u8(neg&0xFF)); a.sbci(AR27, u8((neg>>8)&0xFF))
+		}
+		a.copyZToX(sz)
+		return
+	}
+	sz := env.SizeOf(ty)
+	if sz == 1 {
+		a.ldZ(AR22)
+		if !env.IsUnsigned(ty) && ty != gotype.TYBool {
+			a.mov(AR23, AR22); a.add(AR23, AR23); a.sbc(AR23, AR23)
+			a.mov(AR24, AR23); a.mov(AR25, AR23)
+		} else {
+			a.clr(AR23); a.clr(AR24); a.clr(AR25)
+		}
+	} else if sz == 2 {
+		a.ldZInc(AR22); a.ldZ(AR23)
+		if !env.IsUnsigned(ty) {
+			a.mov(AR24, AR23); a.add(AR24, AR24); a.sbc(AR24, AR24)
+			a.mov(AR25, AR24)
+		} else {
+			a.clr(AR24); a.clr(AR25)
+		}
+	} else {
+		a.ldZInc(AR22); a.ldZInc(AR23); a.ldZInc(AR24); a.ldZ(AR25)
+	}
+	a.storeAToVal(dst)
+}
+
+// Store MirVal `val` of type `ty` to address in X (r26:r27)
+func (a *AVRState) storeToX(env const *gotype.TypeEnv, ty u32, val u32) {
+	u := env.Under(ty)
+	if u != 0 && (env.Types[u].Kind == gotype.TKStruct || env.Types[u].Kind == gotype.TKArray) {
+		sz := env.SizeOf(ty)
+		vi := a.vIdx(val)
+		if val == 0 || a.ValOff[vi] == 0 {
+			for k := u32(0); k < sz && k < 64; k++ { a.stXInc(AR1) }
+		} else {
+			a.leaYToZ(a.ValOff[vi] - 4)
+			a.copyZToX(sz)
+		}
+		return
+	}
+	a.loadScalarToA(val)
+	a.movw(AR30, AR26)
+	sz := env.SizeOf(ty)
+	if sz == 1 {
+		a.stZ(AR22)
+	} else if sz == 2 {
+		a.stZInc(AR22); a.stZ(AR23)
+	} else {
+		a.stZInc(AR22); a.stZInc(AR23); a.stZInc(AR24); a.stZ(AR25)
+	}
+}
+
+func (a *AVRState) emitInst(tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, fn gomir.Func, bi u32, ins gomir.Inst) {
+	op := ins.Op
+	if op == gomir.OpNop || op == gomir.OpClose || op == gomir.OpDrop || op == gomir.OpRCInc || op == gomir.OpRCDec || op == gomir.OpDefer || op == gomir.OpFmtCall {
+		return
+	}
+	if op == gomir.OpConst {
+		vi := a.vIdx(ins.Dst)
+		a.ValConst[vi] = true
+		a.ValImm[vi] = mir.ConstPool[ins.A]
+		return
+	}
+	if op == gomir.OpCopy {
+		if ins.Dst == fn.RetVal { return }
+		ty := ins.Type
+		if ty == 0 { ty = mir.ValType[ins.A] }
+		a.loadScalarToA(ins.A)
+		sz := env.SizeOf(ty)
+		if env.IsInt(ty) {
+			if sz == 1 {
+				if env.IsUnsigned(ty) {
+					a.clr(AR23); a.clr(AR24); a.clr(AR25)
+				} else {
+					a.mov(AR23, AR22); a.add(AR23, AR23); a.sbc(AR23, AR23)
+					a.mov(AR24, AR23); a.mov(AR25, AR23)
+				}
+			} else if sz == 2 {
+				if env.IsUnsigned(ty) {
+					a.clr(AR24); a.clr(AR25)
+				} else {
+					a.mov(AR24, AR23); a.add(AR24, AR24); a.sbc(AR24, AR24)
+					a.mov(AR25, AR24)
+				}
+			}
+		}
+		a.storeAToVal(ins.Dst)
+		return
+	}
+	if op == gomir.OpSymLoad {
+		sid := ins.A
+		ty := env.Syms[sid].TypeID
+		if a.SymIsGlob[sid] {
+			ga := a.SymGlobAddr[sid]
+			a.ldi(AR30, u8(ga&0xFF)); a.ldi(AR31, u8((ga>>8)&0xFF))
+		} else {
+			a.leaYToZ(a.SymLocalOff[sid] - 4)
+		}
+		a.loadFromZ(env, ins.Dst, ty)
+		return
+	}
+	if op == gomir.OpSymStore {
+		sid := ins.A
+		ty := env.Syms[sid].TypeID
+		if a.SymIsGlob[sid] {
+			ga := a.SymGlobAddr[sid]
+			a.ldi(AR26, u8(ga&0xFF)); a.ldi(AR27, u8((ga>>8)&0xFF))
+		} else {
+			a.leaYToZ(a.SymLocalOff[sid] - 4)
+			a.movw(AR26, AR30)
+		}
+		a.storeToX(env, ty, ins.B)
+		return
+	}
+	if op == gomir.OpAddrSym {
+		sid := ins.A
+		if a.SymIsGlob[sid] {
+			ga := a.SymGlobAddr[sid]
+			a.loadImm32A(u32(ga))
+		} else {
+			a.leaYToZ(a.SymLocalOff[sid] - 4)
+			a.movw(AR22, AR30); a.clr(AR24); a.clr(AR25)
+		}
+		a.storeAToVal(ins.Dst)
+		return
+	}
+	if op == gomir.OpAlloc {
+		sz := env.SizeOf(mir.Allocs[ins.A].TypeID)
+		if sz == 0 { sz = 4 }
+		off := a.allocFrame(sz)
+		a.leaYToZ(off)
+		a.movw(AR22, AR30); a.clr(AR24); a.clr(AR25)
+		a.storeAToVal(ins.Dst)
+		return
+	}
+	if op == gomir.OpStackSlot {
+		sz := ins.A
+		if sz < 4 { sz = 4 }
+		off := a.allocFrame(sz)
+		a.leaYToZ(off)
+		a.movw(AR22, AR30); a.clr(AR24); a.clr(AR25)
+		a.storeAToVal(ins.Dst)
+		return
+	}
+	if op == gomir.OpZeroSlot {
+		a.loadScalarToA(ins.A)
+		a.movw(AR30, AR22)
+		for k := u32(0); k < ins.B && k < 64; k++ { a.stZInc(AR1) }
+		return
+	}
+	if op == gomir.OpFieldAddr {
+		a.loadScalarToA(ins.A)
+		if ins.B > 0 {
+			a.loadImm32B(ins.B)
+			a.add(AR22, AR18); a.adc(AR23, AR19); a.adc(AR24, AR20); a.adc(AR25, AR21)
+		}
+		a.storeAToVal(ins.Dst)
+		return
+	}
+	if op == gomir.OpIndexAddr {
+		ub := env.Under(ins.C)
+		if ub != 0 && env.Types[ub].Kind == gotype.TKArray {
+			elemSz := env.SizeOf(env.Types[ub].A)
+			arrLen := env.Types[ub].B
+			a.loadScalarToA(ins.B)
+			if ins.Aux == 1 {
+				a.ElidedBCE++
+			} else {
+				a.EmittedBCE++
+				a.loadImm32B(arrLen)
+				a.cp(AR22, AR18); a.cpc(AR23, AR19); a.cpc(AR24, AR20); a.cpc(AR25, AR21)
+				okL := a.newLabel()
+				a.jcc(AVRBitC, true, okL)
+				a.jmp(a.LblPanic)
+				a.bindLabel(okL)
+			}
+			if elemSz != 1 {
+				a.loadImm32B(elemSz)
+				a.call(a.LblMul32)
+			}
+			a.loadScalarToB(ins.A)
+			a.add(AR22, AR18); a.adc(AR23, AR19); a.adc(AR24, AR20); a.adc(AR25, AR21)
+			a.storeAToVal(ins.Dst)
+		}
+		return
+	}
+	if op == gomir.OpLoad {
+		a.loadScalarToA(ins.A)
+		a.movw(AR30, AR22)
+		a.loadFromZ(env, ins.Dst, ins.Type)
+		return
+	}
+	if op == gomir.OpStore {
+		a.loadScalarToA(ins.A)
+		a.movw(AR26, AR22)
+		a.storeToX(env, ins.Type, ins.B)
+		return
+	}
+	if op == gomir.OpUn {
+		a.loadScalarToA(ins.A)
+		if ins.Aux == golex.TokMinus {
+			a.negA()
+		} else if ins.Aux == golex.TokCaret {
+			a.com(AR22); a.com(AR23); a.com(AR24); a.com(AR25)
+		} else if ins.Aux == golex.TokBang {
+			a.or(AR22, AR23); a.or(AR22, AR24); a.or(AR22, AR25)
+			tL := a.newLabel(); dL := a.newLabel()
+			a.brbs(AVRBitZ, tL)
+			a.clr(AR22); a.rjmp(dL)
+			a.bindLabel(tL); a.ldi(AR22, 1)
+			a.bindLabel(dL); a.clr(AR23); a.clr(AR24); a.clr(AR25)
+		}
+		a.storeAToVal(ins.Dst)
+		return
+	}
+	if op == gomir.OpBin {
+		isUns := env.IsUnsigned(mir.ValType[ins.A])
+		a.loadScalarToA(ins.A)
+		a.loadScalarToB(ins.B)
+		if ins.Aux == golex.TokPlus {
+			a.add(AR22, AR18); a.adc(AR23, AR19); a.adc(AR24, AR20); a.adc(AR25, AR21)
+		} else if ins.Aux == golex.TokMinus {
+			a.sub(AR22, AR18); a.sbc(AR23, AR19); a.sbc(AR24, AR20); a.sbc(AR25, AR21)
+		} else if ins.Aux == golex.TokStar {
+			a.call(a.LblMul32)
+		} else if ins.Aux == golex.TokSlash {
+			if isUns { a.call(a.LblUdivmod32) } else { a.call(a.LblSdivmod32) }
+		} else if ins.Aux == golex.TokPercent {
+			if isUns { a.call(a.LblUdivmod32) } else { a.call(a.LblSdivmod32) }
+			a.movw(AR22, AR26); a.movw(AR24, AR30)
+		} else if ins.Aux == golex.TokAmp {
+			a.and(AR22, AR18); a.and(AR23, AR19); a.and(AR24, AR20); a.and(AR25, AR21)
+		} else if ins.Aux == golex.TokPipe {
+			a.or(AR22, AR18); a.or(AR23, AR19); a.or(AR24, AR20); a.or(AR25, AR21)
+		} else if ins.Aux == golex.TokCaret {
+			a.eor(AR22, AR18); a.eor(AR23, AR19); a.eor(AR24, AR20); a.eor(AR25, AR21)
+		} else if ins.Aux == golex.TokAmpCaret {
+			a.com(AR18); a.com(AR19); a.com(AR20); a.com(AR21)
+			a.and(AR22, AR18); a.and(AR23, AR19); a.and(AR24, AR20); a.and(AR25, AR21)
+		} else if ins.Aux == golex.TokShl {
+			sL := a.newLabel(); sD := a.newLabel()
+			a.bindLabel(sL)
+			a.cpi(AR18, 0); a.brbs(AVRBitZ, sD)
+			a.lsl(AR22); a.rol(AR23); a.rol(AR24); a.rol(AR25)
+			a.dec(AR18); a.rjmp(sL)
+			a.bindLabel(sD)
+		} else if ins.Aux == golex.TokShr {
+			sL := a.newLabel(); sD := a.newLabel()
+			a.bindLabel(sL)
+			a.cpi(AR18, 0); a.brbs(AVRBitZ, sD)
+			if isUns { a.lsr(AR25) } else { a.asr(AR25) }
+			a.ror(AR24); a.ror(AR23); a.ror(AR22)
+			a.dec(AR18); a.rjmp(sL)
+			a.bindLabel(sD)
+		} else {
+			// Comparisons: compare A vs B (or B vs A for > / <=)
+			tL := a.newLabel(); dL := a.newLabel()
+			if ins.Aux == golex.TokEqEq {
+				a.cp(AR22, AR18); a.cpc(AR23, AR19); a.cpc(AR24, AR20); a.cpc(AR25, AR21)
+				a.brbs(AVRBitZ, tL)
+			} else if ins.Aux == golex.TokNotEq {
+				a.cp(AR22, AR18); a.cpc(AR23, AR19); a.cpc(AR24, AR20); a.cpc(AR25, AR21)
+				a.brbc(AVRBitZ, tL)
+			} else if ins.Aux == golex.TokLt {
+				a.cp(AR22, AR18); a.cpc(AR23, AR19); a.cpc(AR24, AR20); a.cpc(AR25, AR21)
+				if isUns { a.brbs(AVRBitC, tL) } else { a.brbs(AVRBitS, tL) }
+			} else if ins.Aux == golex.TokGe {
+				a.cp(AR22, AR18); a.cpc(AR23, AR19); a.cpc(AR24, AR20); a.cpc(AR25, AR21)
+				if isUns { a.brbc(AVRBitC, tL) } else { a.brbc(AVRBitS, tL) }
+			} else if ins.Aux == golex.TokGt {
+				a.cp(AR18, AR22); a.cpc(AR19, AR23); a.cpc(AR20, AR24); a.cpc(AR21, AR25)
+				if isUns { a.brbs(AVRBitC, tL) } else { a.brbs(AVRBitS, tL) }
+			} else { // TokLe: !(B < A)
+				a.cp(AR18, AR22); a.cpc(AR19, AR23); a.cpc(AR20, AR24); a.cpc(AR21, AR25)
+				if isUns { a.brbc(AVRBitC, tL) } else { a.brbc(AVRBitS, tL) }
+			}
+			a.clr(AR22); a.rjmp(dL)
+			a.bindLabel(tL); a.ldi(AR22, 1)
+			a.bindLabel(dL); a.clr(AR23); a.clr(AR24); a.clr(AR25)
+		}
+		if env.IsInt(ins.Type) {
+			sz := env.SizeOf(ins.Type)
+			if sz == 1 {
+				if env.IsUnsigned(ins.Type) {
+					a.clr(AR23); a.clr(AR24); a.clr(AR25)
+				} else {
+					a.mov(AR23, AR22); a.add(AR23, AR23); a.sbc(AR23, AR23)
+					a.mov(AR24, AR23); a.mov(AR25, AR23)
+				}
+			} else if sz == 2 {
+				if env.IsUnsigned(ins.Type) {
+					a.clr(AR24); a.clr(AR25)
+				} else {
+					a.mov(AR24, AR23); a.add(AR24, AR24); a.sbc(AR24, AR24)
+					a.mov(AR25, AR24)
+				}
+			}
+		}
+		a.storeAToVal(ins.Dst)
+		return
+	}
+	if op == gomir.OpBuiltin {
+		if ins.Aux == gotype.BiPanic {
+			a.jmp(a.LblPanic)
+		} else if ins.Aux == gotype.BiLen && ins.C == 1 {
+			av := mir.Args[ins.B]
+			at := ins.A
+			if at == 0 { at = mir.ValType[av] }
+			ua := env.Under(at)
+			if ua != 0 && env.Types[ua].Kind == gotype.TKArray {
+				a.loadImm32A(env.Types[ua].B)
+				a.storeAToVal(ins.Dst)
+			}
+		}
+		return
+	}
+	if op == gomir.OpCall {
+		cs := ins.A
+		if cs == 0 || a.SymFuncLbl[cs] == 0 { return }
+		isMeth := (env.Syms[cs].Flags & 8) != 0
+		sigT := env.Types[env.Syms[cs].TypeID]
+		fnDecl := tr.Nodes[env.Syms[cs].DeclNode]
+		var argOffs [16]u16
+		var argTys [16]u32
+		var totalArg u16 = 0
+		aIdx := usize(0)
+		if isMeth && fnDecl.A != 0 {
+			rty := env.NodeType[fnDecl.A]
+			rsz := u16(env.SizeOf(rty))
+			if rsz < 4 { rsz = 4 }
+			argOffs[0] = 0; argTys[0] = rty; totalArg += rsz; aIdx = 1
+		}
+		for i := u32(0); i < sigT.B && aIdx < 16; i++ {
+			pty := env.TypeList[sigT.A+i]
+			psz := u16(env.SizeOf(pty))
+			if psz < 4 { psz = 4 }
+			argOffs[aIdx] = totalArg; argTys[aIdx] = pty; totalArg += psz; aIdx++
+		}
+		// Save caller's AR14:AR15 across call
+		a.push(AR14); a.push(AR15)
+		if totalArg > 0 {
+			a.subSP(totalArg)
+			// New arg-frame base = SP + 1 (AVR SP is post-decrement!)
+			a.in(AR16, AVRIoSPL); a.in(AR17, AVRIoSPH)
+			a.subi(AR16, 0xFF); a.sbci(AR17, 0xFF) // +1
+			a.movw(AR14, AR16)
+			for i := u32(0); i < ins.C && usize(i) < aIdx; i++ {
+				a.leaArgToZ(argOffs[i])
+				a.movw(AR26, AR30)
+				a.storeToX(env, argTys[i], mir.Args[ins.B+i])
+			}
+		}
+		a.call(a.SymFuncLbl[cs])
+		if totalArg > 0 { a.addSP(totalArg) }
+		a.pop(AR15); a.pop(AR14)
+		if ins.Dst != 0 && ins.Aux >= 1 {
+			for rk := u32(0); rk < u32(ins.Aux) && rk < 8; rk++ {
+				rkty := mir.ValType[ins.Dst+rk]
+				if rk == 0 && ins.Type != 0 { rkty = ins.Type }
+				ra := AVRRetBuf + u16(rk*4)
+				a.ldi(AR30, u8(ra&0xFF)); a.ldi(AR31, u8((ra>>8)&0xFF))
+				a.loadFromZ(env, ins.Dst+rk, rkty)
+			}
+		}
+		return
+	}
+	if op == gomir.OpReturn {
+		retAux := ins.Aux & 127
+		if retAux == 1 && ins.A != 0 {
+			a.ldi(AR26, u8(AVRRetBuf&0xFF)); a.ldi(AR27, u8((AVRRetBuf>>8)&0xFF))
+			a.storeToX(env, mir.ValType[ins.A], ins.A)
+		} else if retAux >= 2 {
+			var rvs [8]u32
+			rc := u32(retAux)
+			if rc > 8 { rc = 8 }
+			if retAux >= 4 {
+				for rk := u32(0); rk < rc; rk++ { rvs[rk] = mir.Args[ins.A+rk] }
+			} else {
+				rvs[0] = ins.A; rvs[1] = ins.B; rvs[2] = ins.C
+			}
+			for rk := u32(0); rk < rc; rk++ {
+				ra := AVRRetBuf + u16(rk*4)
+				a.ldi(AR26, u8(ra&0xFF)); a.ldi(AR27, u8((ra>>8)&0xFF))
+				a.storeToX(env, mir.ValType[rvs[rk]], rvs[rk])
+			}
+		}
+		a.jmp(a.CurRetLbl)
+		return
+	}
+	if op == gomir.OpJump {
+		if ins.A != bi+1 {
+			a.jmp(a.BlkLbl[ins.A-fn.BlockStart])
+		}
+		return
+	}
+	if op == gomir.OpBranch {
+		a.loadScalarToA(ins.A)
+		a.or(AR22, AR23); a.or(AR22, AR24); a.or(AR22, AR25)
+		a.jcc(AVRBitZ, false, a.BlkLbl[ins.B-fn.BlockStart])
+		if ins.C != bi+1 {
+			a.jmp(a.BlkLbl[ins.C-fn.BlockStart])
+		}
+		return
+	}
+}
+
+func (a *AVRState) compileFunc(tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, fi u32) u32 {
+	fn := mir.Funcs[fi]
+	var minV u32 = 0xFFFFFFFF
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		pv := mir.ParamVals[fn.ParamStart+pi]
+		if pv != 0 && pv < minV { minV = pv }
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			if mir.Insts[ii].Dst != 0 && mir.Insts[ii].Dst < minV { minV = mir.Insts[ii].Dst }
+		}
+	}
+	if minV == 0xFFFFFFFF { minV = 1 }
+	a.ValBase = minV
+	a.FrameSz = 0
+	for i := usize(0); i < 4096; i++ {
+		a.ValOff[i] = 0
+		a.ValConst[i] = false
+	}
+
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		if psym != 0 && !a.SymIsGlob[psym] {
+			a.SymLocalOff[psym] = a.allocFrame(env.SizeOf(env.Syms[psym].TypeID)) + 4
+		}
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if (ins.Op == gomir.OpSymLoad || ins.Op == gomir.OpSymStore || ins.Op == gomir.OpAddrSym) && ins.A != 0 && !a.SymIsGlob[ins.A] {
+				if a.SymLocalOff[ins.A] == 0 {
+					a.SymLocalOff[ins.A] = a.allocFrame(env.SizeOf(env.Syms[ins.A].TypeID)) + 4
+				}
+			}
+			if ins.Dst != 0 && ins.Op != gomir.OpConst && ins.Op != gomir.OpStrLit {
+				sz := env.SizeOf(ins.Type)
+				if sz == 0 { sz = env.SizeOf(mir.ValType[ins.Dst]) }
+				if sz < 4 { sz = 4 }
+				_ = a.ensureValSlot(ins.Dst, sz)
+			}
+		}
+	}
+	var allocExtra u16 = 0
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if ins.Op == gomir.OpAlloc {
+				sz := env.SizeOf(mir.Allocs[ins.A].TypeID)
+				if sz < 4 { sz = 4 }
+				allocExtra += u16(sz)
+			} else if ins.Op == gomir.OpStackSlot {
+				sz := ins.A
+				if sz < 4 { sz = 4 }
+				allocExtra += u16(sz)
+			}
+		}
+	}
+	totalFrame := a.FrameSz + allocExtra
+
+	if fn.SymID != 0 {
+		a.bindLabel(a.SymFuncLbl[fn.SymID])
+	} else {
+		a.bindLabel(a.LblInit)
+	}
+	a.push(AR28); a.push(AR29)
+	if totalFrame > 0 {
+		a.subSP(totalFrame)
+	}
+	// Y = SP + 1
+	a.in(AR28, AVRIoSPL); a.in(AR29, AVRIoSPH)
+	a.subi(AR28, 0xFF); a.sbci(AR29, 0xFF)
+
+	// Zero local frame
+	if totalFrame > 0 {
+		a.movw(AR30, AR28)
+		a.ldi(AR16, u8(totalFrame&0xFF))
+		a.ldi(AR17, u8((totalFrame>>8)&0xFF))
+		zL := a.newLabel(); zD := a.newLabel()
+		a.bindLabel(zL)
+		a.cpi(AR16, 0); a.cpc(AR17, AR1); a.brbs(AVRBitZ, zD)
+		a.stZInc(AR1)
+		a.subi(AR16, 1); a.sbci(AR17, 0)
+		a.rjmp(zL)
+		a.bindLabel(zD)
+	}
+
+	// Copy incoming params from [AR14:AR15 + argOff] into local slots
+	var argOff u16 = 0
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		sz := env.SizeOf(env.Syms[psym].TypeID)
+		if sz == 0 { sz = 4 }
+		a.leaYToZ(a.SymLocalOff[psym] - 4)
+		a.movw(AR26, AR30) // X = dst
+		a.leaArgToZ(argOff)
+		a.copyZToX(sz)
+		psz := u16(sz)
+		if psz < 4 { psz = 4 }
+		argOff += psz
+	}
+
+	a.CurRetLbl = a.newLabel()
+	for k := u32(0); k < fn.BlockCount && usize(k) < 512; k++ {
+		a.BlkLbl[k] = a.newLabel()
+	}
+	for k := u32(0); k < fn.BlockCount && usize(k) < 512; k++ {
+		a.bindLabel(a.BlkLbl[k])
+		bi := fn.BlockStart + k
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			a.emitInst(tr, env, mir, fn, bi, mir.Insts[ii])
+		}
+	}
+
+	a.bindLabel(a.CurRetLbl)
+	if totalFrame > 0 {
+		a.addSP(totalFrame)
+	}
+	a.pop(AR29); a.pop(AR28)
+	a.ret()
+
+	// Clear local sym offsets
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		if psym != 0 && !a.SymIsGlob[psym] { a.SymLocalOff[psym] = 0 }
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if (ins.Op == gomir.OpSymLoad || ins.Op == gomir.OpSymStore || ins.Op == gomir.OpAddrSym) && ins.A != 0 && !a.SymIsGlob[ins.A] {
+				a.SymLocalOff[ins.A] = 0
+			}
+		}
+	}
+	return u32(totalFrame) + 6
+}
+
+// ---------------------------------------------------------------------------
+// Linker Branch/Call Relaxation, Fixup Patcher & Intel HEX Formatter
+
+func (a *AVRState) deleteRange(cutPos u32, cutBytes u32) {
+	if cutBytes == 0 || cutPos+cutBytes > a.Pos { return }
+	end := a.Pos - cutBytes
+	for p := cutPos; p < end; p++ {
+		a.FlashBuf[usize(p)] = a.FlashBuf[usize(p+cutBytes)]
+	}
+	a.Pos = end
+	for l := u32(1); l <= a.LabelCount; l++ {
+		if a.LabelBound[l] && a.LabelOff[l] > cutPos { a.LabelOff[l] -= cutBytes }
+	}
+	for fi := u32(0); fi < a.FixCount; fi++ {
+		if a.FixKind[fi] != 0 && a.FixPos[fi] > cutPos { a.FixPos[fi] -= cutBytes }
+	}
+}
+
+func (a *AVRState) relaxAndCompact() {
+	vecEnd := AVRVecCount * 4
+	for pass := u32(0); pass < 6; pass++ {
+		changed := false
+		for i := u32(0); i < a.FixCount; i++ {
+			kind := a.FixKind[i]
+			if kind == 0 { continue }
+			pos := a.FixPos[i]
+			if pos < vecEnd { continue }
+			lbl := a.FixLbl[i]
+			if lbl == 0 || usize(lbl) >= MaxAVRLabels || !a.LabelBound[lbl] { continue }
+			targetWord := a.LabelOff[lbl] >> 1
+			if kind == AVRFixCall22 {
+				delta := i32(targetWord) - i32((pos>>1)+1)
+				if delta >= -2040 && delta <= 2040 {
+					a.FixKind[i] = AVRFixRcall12
+					a.deleteRange(pos+2, 2)
+					changed = true
+				}
+			} else if kind == AVRFixJmp22 {
+				delta := i32(targetWord) - i32((pos>>1)+1)
+				if delta >= -2040 && delta <= 2040 {
+					a.FixKind[i] = AVRFixRjmp12
+					a.deleteRange(pos+2, 2)
+					changed = true
+				}
+			}
+		}
+		if !changed { break }
+	}
+}
+
+func (a *AVRState) patchFixups() bool {
+	for i := u32(0); i < a.FixCount; i++ {
+		kind := a.FixKind[i]
+		if kind == 0 { continue }
+		pos := a.FixPos[i]
+		lbl := a.FixLbl[i]
+		extra := a.FixExtra[i]
+		if lbl == 0 || usize(lbl) >= MaxAVRLabels || !a.LabelBound[lbl] { return false }
+		targetWord := a.LabelOff[lbl] >> 1
+		if kind == AVRFixJmp22 || kind == AVRFixCall22 {
+			w0 := u16(0x940C)
+			if kind == AVRFixCall22 { w0 = 0x940E }
+			w0 |= (u16((targetWord>>17)&0x1F) << 4) | u16((targetWord>>16)&1)
+			w1 := u16(targetWord & 0xFFFF)
+			a.FlashBuf[usize(pos)] = byte(w0 & 0xFF)
+			a.FlashBuf[usize(pos)+1] = byte((w0 >> 8) & 0xFF)
+			a.FlashBuf[usize(pos)+2] = byte(w1 & 0xFF)
+			a.FlashBuf[usize(pos)+3] = byte((w1 >> 8) & 0xFF)
+		} else if kind == AVRFixRjmp12 || kind == AVRFixRcall12 {
+			delta := i32(targetWord) - i32((pos>>1)+1)
+			if delta < -2048 || delta > 2047 { return false }
+			var base u16 = 0xC000
+			if kind == AVRFixRcall12 { base = 0xD000 }
+			w := base | u16(delta&0x0FFF)
+			a.FlashBuf[usize(pos)] = byte(w & 0xFF)
+			a.FlashBuf[usize(pos)+1] = byte((w >> 8) & 0xFF)
+		} else if kind == AVRFixBrbs7 || kind == AVRFixBrbc7 {
+			delta := i32(targetWord) - i32((pos>>1)+1)
+			if delta < -64 || delta > 63 { return false }
+			var base u16 = 0xF000
+			if kind == AVRFixBrbc7 { base = 0xF400 }
+			w := base | (u16(delta&0x7F) << 3) | u16(extra&7)
+			a.FlashBuf[usize(pos)] = byte(w & 0xFF)
+			a.FlashBuf[usize(pos)+1] = byte((w >> 8) & 0xFF)
+		}
+	}
+	return true
+}
+
+func (a *AVRState) hexPutB(b byte) {
+	if a.HexLen < len(a.HexBuf) {
+		a.HexBuf[a.HexLen] = b
+		a.HexLen++
+	}
+}
+
+func (a *AVRState) hexPut8(v u8) {
+	dig := const []byte("0123456789ABCDEF")
+	a.hexPutB(dig[usize((v>>4)&0x0F)])
+	a.hexPutB(dig[usize(v&0x0F)])
+}
+
+func (a *AVRState) buildIntelHex() bool {
+	a.HexLen = 0
+	for off := u32(0); off < a.Pos; off += 16 {
+		chunk := a.Pos - off
+		if chunk > 16 { chunk = 16 }
+		var sum u8 = u8(chunk)
+		hi := u8((off >> 8) & 0xFF)
+		lo := u8(off & 0xFF)
+		sum += hi + lo
+		a.hexPutB(':')
+		a.hexPut8(u8(chunk))
+		a.hexPut8(hi)
+		a.hexPut8(lo)
+		a.hexPut8(0x00)
+		for i := u32(0); i < chunk; i++ {
+			b := a.FlashBuf[usize(off+i)]
+			sum += b
+			a.hexPut8(b)
+		}
+		a.hexPut8(u8(0) - sum)
+		a.hexPutB('\n')
+	}
+	eof := const []byte(":00000001FF\n")
+	for i := usize(0); i < len(eof); i++ { a.hexPutB(eof[i]) }
+	return a.HexLen > 0
+}
+
+func CompilePackageToAVR(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, a *AVRState, fileNodes const []u32) bool {
+	a.Reset()
+	var mainSym u32 = 0
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fnode := fileNodes[fi]
+		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile { continue }
+		fn := tr.Nodes[fnode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 {
+					sz := env.SizeOf(env.Syms[sid].TypeID)
+					if sz < 4 { sz = 4 }
+					a.SymGlobAddr[sid] = u16(a.SramNext)
+					a.SymIsGlob[sid] = true
+					a.SramNext += sz
+				}
+			} else if nd.Kind == goast.NKFuncDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 && (env.Syms[sid].Flags&8) == 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), "main") {
+					mainSym = sid
+				}
+			}
+		}
+	}
+	if mainSym == 0 { return false }
+
+	for fi := u32(0); fi < mir.FuncCount; fi++ {
+		if mir.FuncReachable[fi] && mir.Funcs[fi].SymID != 0 {
+			a.SymFuncLbl[mir.Funcs[fi].SymID] = a.newLabel()
+		}
+	}
+	if a.SymFuncLbl[mainSym] == 0 { return false }
+
+	var initLbl u32 = 0
+	if mir.InitFuncID >= 0 && u32(mir.InitFuncID) < mir.FuncCount {
+		initSym := mir.Funcs[mir.InitFuncID].SymID
+		if initSym != 0 {
+			initLbl = a.SymFuncLbl[initSym]
+		} else {
+			a.LblInit = a.newLabel()
+			initLbl = a.LblInit
+		}
+	}
+
+	a.emitVectorsAndRuntime(initLbl, a.SymFuncLbl[mainSym])
+
+	var sumFrames u32 = 0
+	for fi := u32(0); fi < mir.FuncCount; fi++ {
+		if mir.FuncReachable[fi] && (mir.Funcs[fi].SymID != 0 || (mir.InitFuncID >= 0 && fi == u32(mir.InitFuncID))) {
+			sumFrames += a.compileFunc(tr, env, mir, fi)
+		}
+	}
+	a.WcseBytes = sumFrames + 32
+	if a.Pos > AVRFlashMaxBytes || (a.SramNext-AVRSramBase)+a.WcseBytes > AVRSramTotal {
+		return false
+	}
+	a.relaxAndCompact()
+	if !a.patchFixups() {
+		return false
+	}
+	return a.buildIntelHex()
+}

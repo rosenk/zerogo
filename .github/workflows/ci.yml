@@ -16,6 +16,11 @@ jobs:
         with:
           go-version: "1.27.5"
 
+      - name: Setup Node.js (for Wasm32 WASI execution verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Checkout FinCore compiler
         uses: actions/checkout@v4
         with:
@@ -92,3 +97,24 @@ jobs:
           ./bin/zerogo lint --strict /tmp/zg_ci_mod/...
           ./bin/zerogo build --no-heap -o /tmp/zg_ci_app /tmp/zg_ci_mod/cmd/app
           test "$(/tmp/zg_ci_app)" = "42"
+
+      - name: Verify multi-device targets (Wasm32 WASI on Node, RP2040 UF2, AVR Intel HEX)
+        run: |
+          set -euo pipefail
+          for ex in hello.go fib.go quicksort.go linear_drop.go bibop_cache.go shapes stdlib_demo.go upstream_stdlib.go closures_and_encoding.go iterators_and_crypto.go; do
+            echo "=== Wasm32 WASI: $ex ==="
+            ./bin/zerogo build --target=wasm32 -v -o "/tmp/zg_$ex.wasm" "examples/$ex"
+            node --no-warnings -e '
+              const fs = require("fs");
+              const { WASI } = require("node:wasi");
+              const wasi = new WASI({ version: "preview1" });
+              const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+              wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject()));
+            ' "/tmp/zg_$ex.wasm" > "/tmp/zg_wasm_$ex.out"
+            diff -u <("/tmp/go_$ex") "/tmp/zg_wasm_$ex.out"
+            echo "Wasm32 $ex: EXACT MATCH!"
+          done
+          ./bin/zerogo build --target=rp2040 --no-heap -v -o /tmp/pico_blink.uf2 examples/rp2040_blink.go
+          test -s /tmp/pico_blink.uf2
+          ./bin/zerogo build --target=avr --no-heap -v -o /tmp/micro_blink.hex examples/avr_blink.go
+          grep -q "^:00000001FF$" /tmp/micro_blink.hex

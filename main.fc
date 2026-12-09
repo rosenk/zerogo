@@ -23,6 +23,9 @@ var gTree goast.Tree
 var gEnv gotype.TypeEnv
 var gMir gomir.Program
 var gCG gocodegen.CodeGen
+var gWasm gocodegen.WasmState
+var gRP2040 gocodegen.RP2040State
+var gAVR gocodegen.AVRState
 var gReadBuf [262144]byte
 var gDirBuf [32768]byte
 var gFileRoots [128]u32
@@ -604,8 +607,76 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 	return nil
 }
 
-func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, emitDbg bool, verbose bool, noHeap bool) error {
+func startsWith(b const []byte, pre string) bool {
+	pb := const []byte(pre)
+	if len(b) < len(pb) {
+		return false
+	}
+	for i := usize(0); i < len(pb); i++ {
+		if b[i] != pb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) error {
 	if !loadAndCheck(io, fs, env, srcPath, noHeap) {
+		return ErrIO
+	}
+	tb := const []byte(target)
+	if gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm") {
+		if !gocodegen.CompilePackageToWasm32(&gPool, &gTree, &gEnv, &gMir, &gWasm, gFileRoots[:gFileRootCnt]) {
+			_ = io.WriteStderr(const []byte("zerogo: wasm32 codegen failed (missing func main?)\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gWasm.OutBuf[:gWasm.OutLen])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=wasm32, %d bytes, %d funcs, %d exports, bce-elided=%d/%d)\n",
+				outPath, u64(gWasm.OutLen), u64(gWasm.GoFuncCnt), u64(gWasm.ExportCnt),
+				u64(gWasm.ElidedBCE), u64(gWasm.ElidedBCE+gWasm.EmittedBCE))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb") {
+		if !gocodegen.CompilePackageToRP2040(&gPool, &gTree, &gEnv, &gMir, &gRP2040, gFileRoots[:gFileRootCnt]) {
+			_ = io.WriteStderr(const []byte("zerogo: rp2040 Thumb-16 codegen failed (missing func main or SRAM/Flash budget exceeded)\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gRP2040.UF2Buf[:gRP2040.UF2Len])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=rp2040, UF2=%d bytes, Flash=%d B, SRAM=%d+%d WCSE / 270336 B, bce-elided=%d/%d)\n",
+				outPath, u64(gRP2040.UF2Len), u64(gRP2040.Pos), u64(gRP2040.SramBssLen), u64(gRP2040.WcseBytes),
+				u64(gRP2040.ElidedBCE), u64(gRP2040.ElidedBCE+gRP2040.EmittedBCE))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if gopool.BytesEqStr(tb, "avr") || gopool.BytesEqStr(tb, "arduino") || gopool.BytesEqStr(tb, "atmega32u4") {
+		if !gocodegen.CompilePackageToAVR(&gPool, &gTree, &gEnv, &gMir, &gAVR, gFileRoots[:gFileRootCnt]) {
+			_ = io.WriteStderr(const []byte("zerogo: avr ATmega32U4 codegen failed (missing func main or 28KiB Flash / 2560B SRAM budget exceeded)\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gAVR.HexBuf[:gAVR.HexLen])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=avr, HEX=%d bytes, Flash=%d/28672 B, SRAM=%d+%d WCSE / 2560 B, bce-elided=%d/%d)\n",
+				outPath, u64(gAVR.HexLen), u64(gAVR.Pos), u64(gAVR.SramNext-gocodegen.AVRSramBase), u64(gAVR.WcseBytes),
+				u64(gAVR.ElidedBCE), u64(gAVR.ElidedBCE+gAVR.EmittedBCE))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") {
+		var eb [256]byte
+		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, wasm32, rp2040, avr)\n", target)
+		_ = io.WriteStderr(eb[:en])
 		return ErrIO
 	}
 	gCG.EmitDebug = emitDbg
@@ -640,12 +711,12 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.13.0 — zero-GC native Go compiler & static linter (MIR + Relational VRange + Andersen + Linear + Effects/Fibers + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.14.0 — zero-GC multi-target native Go compiler & static linter (x86-64 ELF64, Wasm32 WASI, RP2040 Thumb-16 UF2, AVR ATmega32U4 HEX)\nUsage:\n  zerogo build [--target=linux-amd64|wasm32|rp2040|avr] [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.13.0 (Go 1.27.5 target, Flix-style Lattice Datalog relational dependent types & BCE, cooperative epoll fibers, chan/select/context/errgroup, 68 embedded stdlib pkgs)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.14.0 (Go 1.27.5 target, multi-device: linux-amd64 ELF64 + wasm32 WASI + rp2040 ARM Thumb-16 UF2 + avr ATmega32U4 HEX, Relational VRange + BCE, epoll fibers, 68 stdlib pkgs)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "lint") {
@@ -689,17 +760,26 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 		emitDbg := false
 		verbose := false
 		noHeap := false
-		outPath := "a.out"
+		target := "linux-amd64"
+		outPath := ""
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := env.Arg(i)
-			if gopool.BytesEqStr(const []byte(a), "-g") {
+			ab := const []byte(a)
+			if gopool.BytesEqStr(ab, "-g") {
 				emitDbg = true
-			} else if gopool.BytesEqStr(const []byte(a), "-v") {
+			} else if gopool.BytesEqStr(ab, "-v") {
 				verbose = true
-			} else if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+			} else if gopool.BytesEqStr(ab, "--no-heap") {
 				noHeap = true
-			} else if gopool.BytesEqStr(const []byte(a), "-o") && i+1 < argc {
+			} else if (gopool.BytesEqStr(ab, "--target") || gopool.BytesEqStr(ab, "-target")) && i+1 < argc {
+				i++
+				target = env.Arg(i)
+			} else if startsWith(ab, "--target=") {
+				target = a[9:]
+			} else if startsWith(ab, "-target=") {
+				target = a[8:]
+			} else if gopool.BytesEqStr(ab, "-o") && i+1 < argc {
 				i++
 				outPath = env.Arg(i)
 			} else {
@@ -710,7 +790,19 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			_ = io.WriteStderr(const []byte("zerogo build: missing <file.go|pkg-dir>\n"))
 			return ErrIO
 		}
-		return runBuild(io, fs, env, sys, srcPath, outPath, emitDbg, verbose, noHeap)
+		if len(outPath) == 0 {
+			tb := const []byte(target)
+			if gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm") {
+				outPath = "out.wasm"
+			} else if gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb") {
+				outPath = "firmware.uf2"
+			} else if gopool.BytesEqStr(tb, "avr") || gopool.BytesEqStr(tb, "arduino") || gopool.BytesEqStr(tb, "atmega32u4") {
+				outPath = "firmware.hex"
+			} else {
+				outPath = "a.out"
+			}
+		}
+		return runBuild(io, fs, env, sys, srcPath, outPath, target, emitDbg, verbose, noHeap)
 	}
 	_ = io.WriteStderr(const []byte("zerogo: unknown command (use build, audit, version)\n"))
 	return ErrIO

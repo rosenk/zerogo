@@ -2,9 +2,15 @@
 
 An independent, from-scratch, **zero-GC**, **zero-external-toolchain** native compiler for **100% standard Go** (zero extra syntax), written in [FinCore](https://github.com/fincore-lang/fincore).
 
-ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 ELF64 binaries with DWARF v4 debug info (no GCC, no LLVM, no `as`/`ld`, no tracing garbage collector) while catching classes of bugs at compile time that official `go build` silently accepts.
+ZeroGo compiles unmodified Go packages directly into tiny zero-GC native executables — **Linux x86-64 ELF64** (with DWARF v4 debug info), **WebAssembly 1.0 + WASI Preview 1 (`.wasm`)**, **Raspberry Pi Pico RP2040 ARMv6-M Thumb-16 (`.uf2`)**, and **Arduino Micro / ATmega32U4 8-bit AVR (`.hex`)** — with **no GCC, no LLVM, no TinyGo, no `as`/`ld`, and no tracing garbage collector**, while catching classes of bugs at compile time that official `go build` silently accepts.
 
-## Highlights (`v0.13.0` — Go 1.27.5 Target)
+## Highlights (`v0.14.0` — Go 1.27.5 Target + Multi-Device TinyGo Alternative)
+
+- **Multi-Device Zero-LLVM, Zero-GC Backends Directly From ZeroGo MIR (`--target=linux-amd64|wasm32|rp2040|avr`):**
+  - **`--target=wasm32` (`gocodegen/mir_wasm.fc`):** native WebAssembly 1.0 + WASI Preview 1 `.wasm` emitter with structured CFG dispatch, 64-bit Go value semantics (zero struct-offset divergence!), `call_indirect` closure table, maps, interfaces, `fmt.Print*`, UTF-8 runes, `defer`, and automatic JS-callable exports for PascalCase Go functions. **10/10 unmodified Go 1.27.5 examples** (including `encoding/base64`, `encoding/hex`, `encoding/binary`, `crypto/sha256`, `crypto/sha512`, `bufio`, `slices`, `maps`, `iter.Seq` iterators, closures, generics, interfaces) execute on Node.js V8 WASI with **100% bit-for-bit identical stdout vs Go 1.27.5** — with `hello.go` at **2,003 bytes (2.0 KB)** (**>1,000× smaller** than Go WASI `2.1 MB`, **10× smaller** than TinyGo)!
+  - **`--target=rp2040` (`gocodegen/mir_rp2040.fc`):** native ARMv6-M Cortex-M0+ Thumb-16 emitter + PC-relative literal pool + RP2040 `boot2_generic_03h` (exact MPEG-2 CRC32) + 48-entry Vector Table + `Reset_Handler` + RP2040 SIO 8-cycle hardware divider (`0xD0000060`) + Microsoft **UF2** packager (RP2040 Family ID `0xE48BFF56`) + compile-time **264 KiB SRAM / WCSE** verification! Compiles unmodified bare-metal Go MMIO ([examples/rp2040_blink.go](examples/rp2040_blink.go)) to **1,052 B Flash / 2,560 B UF2** with `--no-heap`, verified by an in-process ARMv6-M Thumb-16 VM!
+  - **`--target=avr` (`gocodegen/mir_avr.fc`):** native ATmega32U4 (Arduino Micro/Leonardo) 8-bit AVR emitter + 43-entry Vector Table + `Reset_Handler` (WDT disable + `.bss` zero) + 32-bit software math + linker-level branch/call relaxation (`CALL→RCALL`, `JMP→RJMP`) + **Intel HEX (`.hex`)** packager + compile-time **28 KiB Flash & 2560 B SRAM** verification! Compiles unmodified bare-metal Go MMIO ([examples/avr_blink.go](examples/avr_blink.go)) to **1,896 B Flash / 305 B SRAM** with `--no-heap`, verified by a bit-accurate in-process ATmega32U4 AVR VM!
+  - **Same Static Verifier Across Every Target:** all 4 targets run ZeroGo's full relational `vrange.fc`, linear resource, typestate, termination, and `--no-heap` verifier before emitting a single byte!
 
 - **Flix-Style Lattice Datalog Relational Dependent Types & BCE (`gomir/vrange.fc`, ZERO new Go syntax!):**
   - Ported from FinCore's `compiler/mir/vrange.fc` directly onto ZeroGo's MIR: combines signed integer intervals `[lo, hi]`, relational orders (`LT`/`LE`/`EQ`), symbolic affine offsets (`dst == base ± k`), sequence `len`/`cap` bindings, Go BCE hint post-access refinement (`_ = b[7]`), and monotonic loop widening!
@@ -75,9 +81,14 @@ Requires [FinCore](https://github.com/fincore-lang/fincore) (`finc` v0.52.2+):
 make build
 make test
 
-# Compile a multi-file Go package with zero heap guarantee
+# Compile a multi-file Go package with zero heap guarantee (Linux x86-64)
 ./bin/zerogo build --no-heap -v -o /tmp/shapes examples/shapes
 /tmp/shapes
+
+# Multi-device targets (zero LLVM, zero TinyGo, zero GC!)
+./bin/zerogo build --target=wasm32 -v -o /tmp/hello.wasm examples/hello.go
+./bin/zerogo build --target=rp2040 --no-heap -v -o /tmp/pico_blink.uf2 examples/rp2040_blink.go
+./bin/zerogo build --target=avr --no-heap -v -o /tmp/micro_blink.hex examples/avr_blink.go
 
 # Run as a pure static Go linter (0 codegen, <2 ms, errors + ZGO-W001..W004 warnings)
 ./bin/zerogo lint examples/bibop_cache.go

@@ -1,0 +1,2924 @@
+// Native Zero-Toolchain WebAssembly 1.0 + WASI Preview 1 Backend (`--target=wasm32`).
+//
+// Translates ZeroGo's optimized `gomir.Program` directly to standalone `.wasm`
+// binary modules runnable on Node.js (`node:wasi`), Wasmtime, Wasmer, and browsers
+// with ZERO LLVM, ZERO TinyGo, ZERO external linker, and ZERO GC!
+//
+// Linear memory layout (exported as "memory"):
+//   0x000000..0x0000FF : WASI IOV scratch (0x10..0x1B) + fmt buffer (0x20..0x7F) + aux (0x80)
+//   0x000100..0x0002FF : Multi-return buffer (8 x 64-byte slots, identical to x86-64 ABI)
+//   0x000400..bssEnd   : Static .rodata (string literals) + .bss (package globals)
+//   spInit (downward)  : Shadow stack ($sp = global 0, 512 KiB headroom)
+//   hpInit (upward)    : Zero-GC bump heap ($hp = global 1, auto-grows via memory.grow)
+package gocodegen pure
+
+import (
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/goast"
+	"github.com/rosenk/zerogo/gotype"
+	"github.com/rosenk/zerogo/gomir"
+)
+
+const (
+	WasmValI32 u8 = 0x7F
+	WasmValI64 u8 = 0x7E
+	WasmValF32 u8 = 0x7D
+	WasmValF64 u8 = 0x7C
+	WasmVoid   u8 = 0x40
+
+	WasmSecType   u8 = 1
+	WasmSecImport u8 = 2
+	WasmSecFunc   u8 = 3
+	WasmSecTable  u8 = 4
+	WasmSecMemory u8 = 5
+	WasmSecGlobal u8 = 6
+	WasmSecExport u8 = 7
+	WasmSecElem   u8 = 9
+	WasmSecCode   u8 = 10
+	WasmSecData   u8 = 11
+
+	// WebAssembly 1.0 opcodes
+	WOpUnreachable u8 = 0x00
+	WOpNop         u8 = 0x01
+	WOpBlock       u8 = 0x02
+	WOpLoop        u8 = 0x03
+	WOpIf          u8 = 0x04
+	WOpElse        u8 = 0x05
+	WOpEnd         u8 = 0x0B
+	WOpBr          u8 = 0x0C
+	WOpBrIf        u8 = 0x0D
+	WOpBrTable     u8 = 0x0E
+	WOpReturn      u8 = 0x0F
+	WOpCall        u8 = 0x10
+	WOpCallInd     u8 = 0x11
+	WOpDrop        u8 = 0x1A
+	WOpLocalGet    u8 = 0x20
+	WOpLocalSet    u8 = 0x21
+	WOpLocalTee    u8 = 0x22
+	WOpGlobalGet   u8 = 0x23
+	WOpGlobalSet   u8 = 0x24
+	WOpI32Load     u8 = 0x28
+	WOpI64Load     u8 = 0x29
+	WOpI64Load8S   u8 = 0x30
+	WOpI64Load8U   u8 = 0x31
+	WOpI64Load16S  u8 = 0x32
+	WOpI64Load16U  u8 = 0x33
+	WOpI64Load32S  u8 = 0x34
+	WOpI64Load32U  u8 = 0x35
+	WOpI32Load8U   u8 = 0x2D
+	WOpI32Store    u8 = 0x36
+	WOpI64Store    u8 = 0x37
+	WOpI32Store8   u8 = 0x3A
+	WOpI64Store8   u8 = 0x3C
+	WOpI64Store16  u8 = 0x3D
+	WOpI64Store32  u8 = 0x3E
+	WOpMemSize     u8 = 0x3F
+	WOpMemGrow     u8 = 0x40
+	WOpI32Const    u8 = 0x41
+	WOpI64Const    u8 = 0x42
+	WOpI32Eqz      u8 = 0x45
+	WOpI32Eq       u8 = 0x46
+	WOpI32Ne       u8 = 0x47
+	WOpI32LtU      u8 = 0x49
+	WOpI32GtU      u8 = 0x4B
+	WOpI32GeU      u8 = 0x4F
+	WOpI64Eqz      u8 = 0x50
+	WOpI64Eq       u8 = 0x51
+	WOpI64Ne       u8 = 0x52
+	WOpI64LtS      u8 = 0x53
+	WOpI64LtU      u8 = 0x54
+	WOpI64GtS      u8 = 0x55
+	WOpI64GtU      u8 = 0x56
+	WOpI64LeS      u8 = 0x57
+	WOpI64LeU      u8 = 0x58
+	WOpI64GeS      u8 = 0x59
+	WOpI64GeU      u8 = 0x5A
+	WOpF32Eq       u8 = 0x5B
+	WOpF32Ne       u8 = 0x5C
+	WOpF32Lt       u8 = 0x5D
+	WOpF32Gt       u8 = 0x5E
+	WOpF32Le       u8 = 0x5F
+	WOpF32Ge       u8 = 0x60
+	WOpF64Eq       u8 = 0x61
+	WOpF64Ne       u8 = 0x62
+	WOpF64Lt       u8 = 0x63
+	WOpF64Gt       u8 = 0x64
+	WOpF64Le       u8 = 0x65
+	WOpF64Ge       u8 = 0x66
+	WOpI32Add      u8 = 0x6A
+	WOpI32Sub      u8 = 0x6B
+	WOpI32Mul      u8 = 0x6C
+	WOpI32And      u8 = 0x71
+	WOpI32Or       u8 = 0x72
+	WOpI32Shl      u8 = 0x74
+	WOpI32ShrU     u8 = 0x76
+	WOpI64Add      u8 = 0x7C
+	WOpI64Sub      u8 = 0x7D
+	WOpI64Mul      u8 = 0x7E
+	WOpI64DivS     u8 = 0x7F
+	WOpI64DivU     u8 = 0x80
+	WOpI64RemS     u8 = 0x81
+	WOpI64RemU     u8 = 0x82
+	WOpI64And      u8 = 0x83
+	WOpI64Or       u8 = 0x84
+	WOpI64Xor      u8 = 0x85
+	WOpI64Shl      u8 = 0x86
+	WOpI64ShrS     u8 = 0x87
+	WOpI64ShrU     u8 = 0x88
+	WOpF32Neg      u8 = 0x8C
+	WOpF32Add      u8 = 0x92
+	WOpF32Sub      u8 = 0x93
+	WOpF32Mul      u8 = 0x94
+	WOpF32Div      u8 = 0x95
+	WOpF64Neg      u8 = 0x9A
+	WOpF64Add      u8 = 0xA0
+	WOpF64Sub      u8 = 0xA1
+	WOpF64Mul      u8 = 0xA2
+	WOpF64Div      u8 = 0xA3
+	WOpI32WrapI64  u8 = 0xA7
+	WOpI64ExtI32S  u8 = 0xAC
+	WOpI64ExtI32U  u8 = 0xAD
+	WOpI64TruncF32S u8 = 0xAE
+	WOpI64TruncF64S u8 = 0xB0
+	WOpF32ConvI64S u8 = 0xB4
+	WOpF32DemoteF64 u8 = 0xB6
+	WOpF64ConvI64S u8 = 0xB9
+	WOpF64PromoteF32 u8 = 0xBB
+	WOpI32ReintF32 u8 = 0xBC
+	WOpI64ReintF64 u8 = 0xBD
+	WOpF32ReintI32 u8 = 0xBE
+	WOpF64ReintI64 u8 = 0xBF
+
+	// Fixed linear memory addresses
+	WasmIovAddr      u32 = 0x10
+	WasmFmtBufAddr   u32 = 0x20
+	WasmScratchAux   u32 = 0x80
+	WasmMultiRetAddr u32 = 0x100
+	WasmRodataStart  u32 = 0x400
+
+	// Fixed Wasm type indices
+	WTyFdWrite   u32 = 0 // (i32, i32, i32, i32) -> i32
+	WTyGoFunc    u32 = 1 // (i32, i64) -> ()
+	WTyStart     u32 = 2 // () -> ()
+	WTyI64ToI64  u32 = 3 // (i64) -> i64
+	WTyI32I32    u32 = 4 // (i32, i32) -> ()
+	WTyI64Void   u32 = 5 // (i64) -> ()
+	WTyI32x3     u32 = 6 // (i32, i32, i32) -> ()
+	WTyI64x4Ret  u32 = 7 // (i64, i64, i64, i64) -> i64
+	WTyI64x3Ret  u32 = 8 // (i64, i64, i64) -> i64
+	WTyI64x4Void u32 = 9 // (i64, i64, i64, i64) -> ()
+	WTyFirstExp  u32 = 10
+
+	// Fixed Wasm function indices
+	WFnFdWrite     u32 = 0 // import wasi_snapshot_preview1.fd_write
+	WFnAlloc       u32 = 1
+	WFnMemCopy     u32 = 2
+	WFnMemZero     u32 = 3
+	WFnWriteStdout u32 = 4
+	WFnPrintI64    u32 = 5
+	WFnPrintU64    u32 = 6
+	WFnPrintHex    u32 = 7
+	WFnPrintBool   u32 = 8
+	WFnStrCmp      u32 = 9
+	WFnStrConcat   u32 = 10
+	WFnUtf8Next    u32 = 11
+	WFnMapNew      u32 = 12
+	WFnMapGet      u32 = 13
+	WFnMapSet      u32 = 14
+	WFnMapDel      u32 = 15
+	WFnFirstGo     u32 = 16
+
+	// Fixed Wasm globals
+	WGlobSP u32 = 0
+	WGlobHP u32 = 1
+
+	// Fixed locals inside every Go function (params 0..1, temps 2..15)
+	WLArgPtr u32 = 0 // param i32
+	WLEnvPtr u32 = 1 // param i64
+	WLFP     u32 = 2 // i32 frame base
+	WLPC     u32 = 3 // i32 block dispatch index
+	WLTmpI32A u32 = 4 // i32
+	WLTmpI32B u32 = 5 // i32
+	WLTmpI32C u32 = 6 // i32
+	WLTmpI64A u32 = 7 // i64
+	WLTmpI64B u32 = 8 // i64
+	WLTmpI64C u32 = 9 // i64
+	WLTmpI64D u32 = 10 // i64
+	WLTmpI64E u32 = 11 // i64
+	WLTmpI64F u32 = 12 // i64
+
+	MaxWasmOut     usize = 524288
+	MaxWasmCode    usize = 393216
+	MaxWasmRodata  usize = 65536
+	MaxWasmGoFuncs usize = 1024
+	MaxWasmExports usize = 64
+)
+
+// WasmState holds the entire WebAssembly 1.0 + WASI backend arena (pointer-free for BSS).
+type WasmState struct {
+	OutBuf [MaxWasmOut]byte
+	OutLen usize
+
+	// Scratch section / function body assembly buffers
+	CodeBuf    [MaxWasmCode]byte
+	CodeLen    usize
+	BodyBuf    [65536]byte
+	BodyLen    usize
+	SecBuf     [65536]byte
+	SecLen     usize
+	RodataBuf  [MaxWasmRodata]byte
+	RodataLen  u32
+
+	// Deduplicated string literal table
+	StrRoOff [4096]u32
+	StrRoLen [4096]u32
+	StrRoID  [4096]u32
+	StrRoCnt usize
+
+	// Symbol mappings
+	SymGlobAddr [gotype.MaxSyms]u32
+	SymIsGlob   [gotype.MaxSyms]bool
+	SymLocalOff [gotype.MaxSyms]u32
+	SymFuncIdx  [gotype.MaxSyms]u32 // Wasm function index for SymFunc
+	SymTableIdx [gotype.MaxSyms]u32 // Wasm table index (1-based) for closures
+	BssEnd      u32
+
+	// Reachable Go function list
+	WantFunc   [gomir.MaxFuncs]bool
+	GoFuncMIR  [MaxWasmGoFuncs]u32 // index into gomir.Program.Funcs
+	GoFuncSym  [MaxWasmGoFuncs]u32
+	GoFuncCnt  u32
+
+	// Exported PascalCase Go functions (callable from JS/host)
+	ExpFuncSym   [MaxWasmExports]u32
+	ExpFuncGoIdx [MaxWasmExports]u32
+	ExpFuncNPar  [MaxWasmExports]u32
+	ExpFuncHasR  [MaxWasmExports]bool
+	ExpFuncCnt   u32
+
+	// Per-function value storage (indexed directly by MirVal ID — zero clamping!)
+	ValOff       [gomir.MaxVals]u32 // offset from WLFP (nonzero = allocated, 1-based +8)
+	ValConst     [gomir.MaxVals]bool
+	ValImm       [gomir.MaxVals]i64
+	ValStr       [gomir.MaxVals]u32
+	ValBase      u32
+	ValMax       u32
+	FrameSz      u32
+	DeferNodes   [16]u32
+	DeferCnt     usize
+	HasDynDefer  bool
+	DynDeferCntO u32 // frame offset of dyn defer count (i64)
+	DynDeferBufO u32 // frame offset of dyn defer ring (16 * 16B = 256B)
+
+	// Metrics
+	ElidedBCE  u32
+	EmittedBCE u32
+	ExportCnt  u32
+}
+
+func (w *WasmState) Reset() {
+	w.OutLen = 0
+	w.CodeLen = 0
+	w.BodyLen = 0
+	w.SecLen = 0
+	w.RodataLen = 0
+	w.StrRoCnt = 0
+	w.GoFuncCnt = 0
+	w.ExpFuncCnt = 0
+	w.BssEnd = WasmRodataStart
+	w.ElidedBCE = 0
+	w.EmittedBCE = 0
+	w.ExportCnt = 0
+	for i := usize(0); i < gotype.MaxSyms; i++ {
+		w.SymGlobAddr[i] = 0
+		w.SymIsGlob[i] = false
+		w.SymLocalOff[i] = 0
+		w.SymFuncIdx[i] = 0
+		w.SymTableIdx[i] = 0
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Wasm binary & LEB128 emitters
+
+func wPutB(buf []byte, pos *usize, b u8) {
+	if *pos < len(buf) {
+		buf[*pos] = b
+		*pos = *pos + 1
+	}
+}
+
+func wPutUleb(buf []byte, pos *usize, v u64) {
+	x := v
+	for step := u32(0); step < 12; step++ {
+		b := u8(x & 0x7F)
+		x >>= 7
+		if x != 0 {
+			wPutB(buf, pos, b|0x80)
+		} else {
+			wPutB(buf, pos, b)
+			return
+		}
+	}
+}
+
+func wPutSleb(buf []byte, pos *usize, v i64) {
+	x := v
+	for step := u32(0); step < 12; step++ {
+		b := u8(x & 0x7F)
+		x >>= 7
+		if (x == 0 && (b&0x40) == 0) || (x == -1 && (b&0x40) != 0) {
+			wPutB(buf, pos, b)
+			return
+		}
+		wPutB(buf, pos, b|0x80)
+	}
+}
+
+func wPutStr(buf []byte, pos *usize, s const []byte) {
+	wPutUleb(buf, pos, u64(len(s)))
+	for i := usize(0); i < len(s); i++ {
+		wPutB(buf, pos, s[i])
+	}
+}
+
+func (w *WasmState) bEmit(b u8) { wPutB(w.BodyBuf[:], &w.BodyLen, b) }
+func (w *WasmState) bUleb(v u64) { wPutUleb(w.BodyBuf[:], &w.BodyLen, v) }
+func (w *WasmState) bSleb(v i64) { wPutSleb(w.BodyBuf[:], &w.BodyLen, v) }
+func (w *WasmState) bI32(v i32) { w.bEmit(WOpI32Const); w.bSleb(i64(v)) }
+func (w *WasmState) bI64(v i64) { w.bEmit(WOpI64Const); w.bSleb(v) }
+func (w *WasmState) bLGet(idx u32) { w.bEmit(WOpLocalGet); w.bUleb(u64(idx)) }
+func (w *WasmState) bLSet(idx u32) { w.bEmit(WOpLocalSet); w.bUleb(u64(idx)) }
+func (w *WasmState) bLTee(idx u32) { w.bEmit(WOpLocalTee); w.bUleb(u64(idx)) }
+func (w *WasmState) bGGet(idx u32) { w.bEmit(WOpGlobalGet); w.bUleb(u64(idx)) }
+func (w *WasmState) bGSet(idx u32) { w.bEmit(WOpGlobalSet); w.bUleb(u64(idx)) }
+func (w *WasmState) bCall(fn u32) { w.bEmit(WOpCall); w.bUleb(u64(fn)) }
+func (w *WasmState) bMemOp(op u8, align u32, off u32) {
+	w.bEmit(op)
+	w.bUleb(u64(align))
+	w.bUleb(u64(off))
+}
+
+func (w *WasmState) commitFuncBody(nI32Locals u32, nI64Locals u32) {
+	// Prefix with local declarations
+	var hdr [32]byte
+	hl := usize(0)
+	var groups u64 = 0
+	if nI32Locals > 0 { groups++ }
+	if nI64Locals > 0 { groups++ }
+	wPutUleb(hdr[:], &hl, groups)
+	if nI32Locals > 0 {
+		wPutUleb(hdr[:], &hl, u64(nI32Locals))
+		wPutB(hdr[:], &hl, WasmValI32)
+	}
+	if nI64Locals > 0 {
+		wPutUleb(hdr[:], &hl, u64(nI64Locals))
+		wPutB(hdr[:], &hl, WasmValI64)
+	}
+	totalSz := hl + w.BodyLen + 1 // +1 for trailing WOpEnd
+	wPutUleb(w.CodeBuf[:], &w.CodeLen, u64(totalSz))
+	for i := usize(0); i < hl; i++ {
+		wPutB(w.CodeBuf[:], &w.CodeLen, hdr[i])
+	}
+	for i := usize(0); i < w.BodyLen; i++ {
+		wPutB(w.CodeBuf[:], &w.CodeLen, w.BodyBuf[i])
+	}
+	wPutB(w.CodeBuf[:], &w.CodeLen, WOpEnd)
+	w.BodyLen = 0
+}
+
+func (w *WasmState) emitSection(secID u8) {
+	wPutB(w.OutBuf[:], &w.OutLen, secID)
+	wPutUleb(w.OutBuf[:], &w.OutLen, u64(w.SecLen))
+	for i := usize(0); i < w.SecLen; i++ {
+		wPutB(w.OutBuf[:], &w.OutLen, w.SecBuf[i])
+	}
+	w.SecLen = 0
+}
+
+// ---------------------------------------------------------------------------
+// Rodata string interning
+
+func (w *WasmState) addRoBytes(b const []byte) u32 {
+	// Deduplicate small byte sequences
+	if len(b) > 0 && len(b) <= 64 {
+		for i := usize(0); i < w.StrRoCnt; i++ {
+			if w.StrRoLen[i] == u32(len(b)) {
+				off := w.StrRoOff[i] - WasmRodataStart
+				same := true
+				for k := usize(0); k < len(b); k++ {
+					if w.RodataBuf[usize(off)+k] != b[k] {
+						same = false
+						break
+					}
+				}
+				if same {
+					return w.StrRoOff[i]
+				}
+			}
+		}
+	}
+	addr := WasmRodataStart + w.RodataLen
+	for i := usize(0); i < len(b); i++ {
+		if usize(w.RodataLen) < MaxWasmRodata {
+			w.RodataBuf[w.RodataLen] = b[i]
+			w.RodataLen++
+		}
+	}
+	if w.StrRoCnt < 4096 {
+		w.StrRoOff[w.StrRoCnt] = addr
+		w.StrRoLen[w.StrRoCnt] = u32(len(b))
+		w.StrRoID[w.StrRoCnt] = 0
+		w.StrRoCnt++
+	}
+	return addr
+}
+
+func (w *WasmState) internPoolStr(p const *gopool.Pool, strID u32) (u32, u32) {
+	if strID == 0 {
+		return WasmRodataStart, 0
+	}
+	for i := usize(0); i < w.StrRoCnt; i++ {
+		if w.StrRoID[i] == strID {
+			return w.StrRoOff[i], w.StrRoLen[i]
+		}
+	}
+	sb := p.StrSlice(strID)
+	addr := WasmRodataStart + w.RodataLen
+	for i := usize(0); i < len(sb); i++ {
+		if usize(w.RodataLen) < MaxWasmRodata {
+			w.RodataBuf[w.RodataLen] = sb[i]
+			w.RodataLen++
+		}
+	}
+	if w.StrRoCnt < 4096 {
+		w.StrRoOff[w.StrRoCnt] = addr
+		w.StrRoLen[w.StrRoCnt] = u32(len(sb))
+		w.StrRoID[w.StrRoCnt] = strID
+		w.StrRoCnt++
+	}
+	return addr, u32(len(sb))
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Wasm32 WASI Runtime Helpers (Funcs 1..15)
+
+func (w *WasmState) emitWasmRuntimes() {
+	// Pre-intern "true", "false", " ", "\n" into rodata
+	roTrue := w.addRoBytes(const []byte("true"))
+	roFalse := w.addRoBytes(const []byte("false"))
+	roHexDig := w.addRoBytes(const []byte("0123456789abcdef"))
+
+	// Func 1: rtAlloc(sz i64) -> i64
+	//   Aligns sz up to 8, grows linear memory if hp+sz > memSize*65536, zeroes, returns ptr.
+	//   Locals: 0=sz(i64), 1=ptr(i32), 2=asz(i32), 3=end(i32), 4=needPages(i32)
+	w.BodyLen = 0
+	w.bLGet(0)
+	w.bEmit(WOpI32WrapI64)
+	w.bI32(7)
+	w.bEmit(WOpI32Add)
+	w.bI32(-8)
+	w.bEmit(WOpI32And)
+	w.bLTee(2) // asz
+	w.bEmit(WOpI32Eqz)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(8); w.bLSet(2)
+	w.bEmit(WOpEnd)
+	w.bGGet(WGlobHP)
+	w.bLTee(1) // ptr = hp
+	w.bLGet(2)
+	w.bEmit(WOpI32Add)
+	w.bLTee(3) // end = hp + asz
+	w.bEmit(WOpMemSize); w.bEmit(0)
+	w.bI32(16); w.bEmit(WOpI32Shl) // curBytes = pages << 16
+	w.bEmit(WOpI32GtU)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(3)
+	w.bEmit(WOpMemSize); w.bEmit(0)
+	w.bI32(16); w.bEmit(WOpI32Shl)
+	w.bEmit(WOpI32Sub)
+	w.bI32(65535); w.bEmit(WOpI32Add)
+	w.bI32(16); w.bEmit(WOpI32ShrU)
+	w.bEmit(WOpMemGrow); w.bEmit(0)
+	w.bEmit(WOpDrop)
+	w.bEmit(WOpEnd)
+	w.bLGet(3); w.bGSet(WGlobHP)
+	w.bLGet(1); w.bLGet(2); w.bCall(WFnMemZero)
+	w.bLGet(1); w.bEmit(WOpI64ExtI32U)
+	w.commitFuncBody(4, 0)
+
+	// Func 2: rtMemCopy(dst i32, src i32, n i32)
+	//   Locals: 0=dst, 1=src, 2=n, 3=i(i32)
+	w.BodyLen = 0
+	w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(3); w.bLGet(2); w.bEmit(WOpI32GeU); w.bEmit(WOpBrIf); w.bUleb(1)
+	w.bLGet(0); w.bLGet(3); w.bEmit(WOpI32Add)
+	w.bLGet(1); w.bLGet(3); w.bEmit(WOpI32Add); w.bMemOp(WOpI32Load8U, 0, 0)
+	w.bMemOp(WOpI32Store8, 0, 0)
+	w.bLGet(3); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(3)
+	w.bEmit(WOpBr); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.commitFuncBody(1, 0)
+
+	// Func 3: rtMemZero(dst i32, n i32)
+	//   Locals: 0=dst, 1=n, 2=i(i32)
+	w.BodyLen = 0
+	w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(2); w.bLGet(1); w.bEmit(WOpI32GeU); w.bEmit(WOpBrIf); w.bUleb(1)
+	w.bLGet(0); w.bLGet(2); w.bEmit(WOpI32Add)
+	w.bI32(0)
+	w.bMemOp(WOpI32Store8, 0, 0)
+	w.bLGet(2); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(2)
+	w.bEmit(WOpBr); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.commitFuncBody(1, 0)
+
+	// Func 4: rtWriteStdout(ptr i32, len i32)
+	w.BodyLen = 0
+	w.bI32(i32(WasmIovAddr)); w.bLGet(0); w.bMemOp(WOpI32Store, 2, 0)
+	w.bI32(i32(WasmIovAddr + 4)); w.bLGet(1); w.bMemOp(WOpI32Store, 2, 0)
+	w.bI32(1); w.bI32(i32(WasmIovAddr)); w.bI32(1); w.bI32(i32(WasmIovAddr + 8))
+	w.bCall(WFnFdWrite)
+	w.bEmit(WOpDrop)
+	w.commitFuncBody(0, 0)
+
+	// Func 5: rtPrintI64(v i64)
+	//   Locals: 0=v(i64), 1=pos(i32), 2=neg(i32), 3=u(i64)
+	w.BodyLen = 0
+	w.bI32(i32(WasmFmtBufAddr + 32)); w.bLSet(1)
+	w.bLGet(0); w.bI64(0); w.bEmit(WOpI64LtS)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(1); w.bLSet(2)
+	w.bI64(0); w.bLGet(0); w.bEmit(WOpI64Sub); w.bLSet(3)
+	w.bEmit(WOpElse)
+	w.bLGet(0); w.bLSet(3)
+	w.bEmit(WOpEnd)
+	// do-while loop writing decimal digits backward from buf+32
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(1); w.bI32(1); w.bEmit(WOpI32Sub); w.bLTee(1)
+	w.bLGet(3); w.bI64(10); w.bEmit(WOpI64RemU); w.bEmit(WOpI32WrapI64); w.bI32(48); w.bEmit(WOpI32Add)
+	w.bMemOp(WOpI32Store8, 0, 0)
+	w.bLGet(3); w.bI64(10); w.bEmit(WOpI64DivU); w.bLTee(3)
+	w.bI64(0); w.bEmit(WOpI64Ne); w.bEmit(WOpBrIf); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bLGet(2)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(1); w.bI32(1); w.bEmit(WOpI32Sub); w.bLTee(1)
+	w.bI32(45) // '-'
+	w.bMemOp(WOpI32Store8, 0, 0)
+	w.bEmit(WOpEnd)
+	w.bLGet(1)
+	w.bI32(i32(WasmFmtBufAddr + 32)); w.bLGet(1); w.bEmit(WOpI32Sub)
+	w.bCall(WFnWriteStdout)
+	w.commitFuncBody(2, 1)
+
+	// Func 6: rtPrintU64(v i64)
+	//   Locals: 0=v(i64), 1=pos(i32)
+	w.BodyLen = 0
+	w.bI32(i32(WasmFmtBufAddr + 32)); w.bLSet(1)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(1); w.bI32(1); w.bEmit(WOpI32Sub); w.bLTee(1)
+	w.bLGet(0); w.bI64(10); w.bEmit(WOpI64RemU); w.bEmit(WOpI32WrapI64); w.bI32(48); w.bEmit(WOpI32Add)
+	w.bMemOp(WOpI32Store8, 0, 0)
+	w.bLGet(0); w.bI64(10); w.bEmit(WOpI64DivU); w.bLTee(0)
+	w.bI64(0); w.bEmit(WOpI64Ne); w.bEmit(WOpBrIf); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bLGet(1)
+	w.bI32(i32(WasmFmtBufAddr + 32)); w.bLGet(1); w.bEmit(WOpI32Sub)
+	w.bCall(WFnWriteStdout)
+	w.commitFuncBody(1, 0)
+
+	// Func 7: rtPrintHex(v i64)
+	//   Locals: 0=v(i64), 1=pos(i32)
+	w.BodyLen = 0
+	w.bI32(i32(WasmFmtBufAddr + 32)); w.bLSet(1)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(1); w.bI32(1); w.bEmit(WOpI32Sub); w.bLTee(1)
+	w.bI32(i32(roHexDig))
+	w.bLGet(0); w.bI64(15); w.bEmit(WOpI64And); w.bEmit(WOpI32WrapI64)
+	w.bEmit(WOpI32Add); w.bMemOp(WOpI32Load8U, 0, 0)
+	w.bMemOp(WOpI32Store8, 0, 0)
+	w.bLGet(0); w.bI64(4); w.bEmit(WOpI64ShrU); w.bLTee(0)
+	w.bI64(0); w.bEmit(WOpI64Ne); w.bEmit(WOpBrIf); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bLGet(1)
+	w.bI32(i32(WasmFmtBufAddr + 32)); w.bLGet(1); w.bEmit(WOpI32Sub)
+	w.bCall(WFnWriteStdout)
+	w.commitFuncBody(1, 0)
+
+	// Func 8: rtPrintBool(v i64)
+	w.BodyLen = 0
+	w.bLGet(0); w.bI64(0); w.bEmit(WOpI64Ne)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(i32(roTrue)); w.bI32(4); w.bCall(WFnWriteStdout)
+	w.bEmit(WOpElse)
+	w.bI32(i32(roFalse)); w.bI32(5); w.bCall(WFnWriteStdout)
+	w.bEmit(WOpEnd)
+	w.commitFuncBody(0, 0)
+
+	// Func 9: rtStrCmp(p1 i64, l1 i64, p2 i64, l2 i64) -> i64 (-1 / 0 / +1)
+	//   Locals: 4=i(i32), 5=minL(i32), 6=b1(i32), 7=b2(i32)
+	w.BodyLen = 0
+	w.bLGet(1); w.bLGet(3); w.bEmit(WOpI64LtS)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(1); w.bEmit(WOpI32WrapI64); w.bLSet(5)
+	w.bEmit(WOpElse)
+	w.bLGet(3); w.bEmit(WOpI32WrapI64); w.bLSet(5)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(4); w.bLGet(5); w.bEmit(WOpI32GeU); w.bEmit(WOpBrIf); w.bUleb(1)
+	w.bLGet(0); w.bEmit(WOpI32WrapI64); w.bLGet(4); w.bEmit(WOpI32Add); w.bMemOp(WOpI32Load8U, 0, 0); w.bLSet(6)
+	w.bLGet(2); w.bEmit(WOpI32WrapI64); w.bLGet(4); w.bEmit(WOpI32Add); w.bMemOp(WOpI32Load8U, 0, 0); w.bLSet(7)
+	w.bLGet(6); w.bLGet(7); w.bEmit(WOpI32LtU)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(-1); w.bEmit(WOpReturn); w.bEmit(WOpEnd)
+	w.bLGet(6); w.bLGet(7); w.bEmit(WOpI32GtU)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(1); w.bEmit(WOpReturn); w.bEmit(WOpEnd)
+	w.bLGet(4); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(4)
+	w.bEmit(WOpBr); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bLGet(1); w.bLGet(3); w.bEmit(WOpI64LtS)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(-1); w.bEmit(WOpReturn); w.bEmit(WOpEnd)
+	w.bLGet(1); w.bLGet(3); w.bEmit(WOpI64GtS)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(1); w.bEmit(WOpReturn); w.bEmit(WOpEnd)
+	w.bI64(0)
+	w.commitFuncBody(4, 0)
+
+	// Func 10: rtStrConcat(p1 i64, l1 i64, p2 i64, l2 i64) -> i64 (newPtr)
+	//   Locals: 4=dst(i32)
+	w.BodyLen = 0
+	w.bLGet(1); w.bLGet(3); w.bEmit(WOpI64Add)
+	w.bCall(WFnAlloc); w.bEmit(WOpI32WrapI64); w.bLSet(4)
+	w.bLGet(4); w.bLGet(0); w.bEmit(WOpI32WrapI64); w.bLGet(1); w.bEmit(WOpI32WrapI64); w.bCall(WFnMemCopy)
+	w.bLGet(4); w.bLGet(1); w.bEmit(WOpI32WrapI64); w.bEmit(WOpI32Add)
+	w.bLGet(2); w.bEmit(WOpI32WrapI64); w.bLGet(3); w.bEmit(WOpI32WrapI64); w.bCall(WFnMemCopy)
+	w.bLGet(4); w.bEmit(WOpI64ExtI32U)
+	w.commitFuncBody(1, 0)
+
+	// Func 11: rtUtf8Next(p i64, l i64, idx i64) -> i64 (rune; stores step at WasmScratchAux)
+	//   Locals: 3=b0(i32), 4=base(i32), 5=rem(i32)
+	w.BodyLen = 0
+	w.bLGet(0); w.bLGet(2); w.bEmit(WOpI64Add); w.bEmit(WOpI32WrapI64); w.bLTee(4)
+	w.bMemOp(WOpI32Load8U, 0, 0); w.bLSet(3)
+	w.bLGet(1); w.bLGet(2); w.bEmit(WOpI64Sub); w.bEmit(WOpI32WrapI64); w.bLSet(5)
+	// 1-byte ASCII (< 0x80)
+	w.bLGet(3); w.bI32(0x80); w.bEmit(WOpI32LtU)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(i32(WasmScratchAux)); w.bI64(1); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(3); w.bEmit(WOpI64ExtI32U); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	// 2-byte (0xC0..0xDF)
+	w.bLGet(3); w.bI32(0xE0); w.bEmit(WOpI32LtU)
+	w.bLGet(5); w.bI32(2); w.bEmit(WOpI32GeU); w.bEmit(WOpI32And)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(i32(WasmScratchAux)); w.bI64(2); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(3); w.bI32(0x1F); w.bEmit(WOpI32And); w.bI32(6); w.bEmit(WOpI32Shl)
+	w.bLGet(4); w.bMemOp(WOpI32Load8U, 0, 1); w.bI32(0x3F); w.bEmit(WOpI32And)
+	w.bEmit(WOpI32Or); w.bEmit(WOpI64ExtI32U); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	// 3-byte (0xE0..0xEF)
+	w.bLGet(3); w.bI32(0xF0); w.bEmit(WOpI32LtU)
+	w.bLGet(5); w.bI32(3); w.bEmit(WOpI32GeU); w.bEmit(WOpI32And)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(i32(WasmScratchAux)); w.bI64(3); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(3); w.bI32(0x0F); w.bEmit(WOpI32And); w.bI32(12); w.bEmit(WOpI32Shl)
+	w.bLGet(4); w.bMemOp(WOpI32Load8U, 0, 1); w.bI32(0x3F); w.bEmit(WOpI32And); w.bI32(6); w.bEmit(WOpI32Shl)
+	w.bEmit(WOpI32Or)
+	w.bLGet(4); w.bMemOp(WOpI32Load8U, 0, 2); w.bI32(0x3F); w.bEmit(WOpI32And)
+	w.bEmit(WOpI32Or); w.bEmit(WOpI64ExtI32U); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	// 4-byte (0xF0..0xF7)
+	w.bLGet(5); w.bI32(4); w.bEmit(WOpI32GeU)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(i32(WasmScratchAux)); w.bI64(4); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(3); w.bI32(0x07); w.bEmit(WOpI32And); w.bI32(18); w.bEmit(WOpI32Shl)
+	w.bLGet(4); w.bMemOp(WOpI32Load8U, 0, 1); w.bI32(0x3F); w.bEmit(WOpI32And); w.bI32(12); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Or)
+	w.bLGet(4); w.bMemOp(WOpI32Load8U, 0, 2); w.bI32(0x3F); w.bEmit(WOpI32And); w.bI32(6); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Or)
+	w.bLGet(4); w.bMemOp(WOpI32Load8U, 0, 3); w.bI32(0x3F); w.bEmit(WOpI32And); w.bEmit(WOpI32Or)
+	w.bEmit(WOpI64ExtI32U); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	w.bI32(i32(WasmScratchAux)); w.bI64(1); w.bMemOp(WOpI64Store, 3, 0)
+	w.bI64(0xFFFD)
+	w.commitFuncBody(3, 0)
+
+	w.emitWasmMapRuntimes()
+}
+
+func (w *WasmState) emitWasmMapRuntimes() {
+	// Map layout (matches x86-64 rt_map.fc!):
+	//   Header (32 bytes): +0 entries(i64), +8 cap(i64), +16 len(i64), +24 isStr(i64)
+	//   Entry  (32 bytes): +0 state(0=empty,1=occ,2=tomb), +8 kLo(i64), +16 kHi(i64), +24 val(i64)
+
+	// Func 12: rtMapNew(isStr i64) -> i64
+	//   Locals: 0=isStr, 1=hdr(i32), 2=ent(i64)
+	w.BodyLen = 0
+	w.bI64(32); w.bCall(WFnAlloc); w.bEmit(WOpI32WrapI64); w.bLSet(1)
+	w.bI64(512); w.bCall(WFnAlloc); w.bLSet(2) // 16 * 32
+	w.bLGet(1); w.bLGet(2); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(1); w.bI64(16); w.bMemOp(WOpI64Store, 3, 8)
+	w.bLGet(1); w.bI64(0); w.bMemOp(WOpI64Store, 3, 16)
+	w.bLGet(1); w.bLGet(0); w.bMemOp(WOpI64Store, 3, 24)
+	w.bLGet(1); w.bEmit(WOpI64ExtI32U)
+	w.commitFuncBody(1, 1)
+
+	// Func 13: rtMapGet(m i64, kLo i64, kHi i64) -> i64 (val; stores ok at WasmScratchAux)
+	//   Linear scan over 0..cap-1 (simple, 100% deterministic, zero hash-collision bugs!)
+	//   Locals: 0=m, 1=kLo, 2=kHi | i32: 3=mh, 4=ent, 5=cap, 6=i, 7=ep, 8=isStr
+	w.BodyLen = 0
+	w.bI32(i32(WasmScratchAux)); w.bI64(0); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(0); w.bEmit(WOpI64Eqz)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(0); w.bEmit(WOpReturn); w.bEmit(WOpEnd)
+	w.bLGet(0); w.bEmit(WOpI32WrapI64); w.bLTee(3)
+	w.bMemOp(WOpI64Load, 3, 0); w.bEmit(WOpI32WrapI64); w.bLSet(4)
+	w.bLGet(3); w.bMemOp(WOpI64Load, 3, 8); w.bEmit(WOpI32WrapI64); w.bLSet(5)
+	w.bLGet(3); w.bMemOp(WOpI64Load, 3, 24); w.bEmit(WOpI32WrapI64); w.bLSet(8)
+	w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(6); w.bLGet(5); w.bEmit(WOpI32GeU); w.bEmit(WOpBrIf); w.bUleb(1)
+	w.bLGet(4); w.bLGet(6); w.bI32(5); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Add); w.bLTee(7)
+	w.bMemOp(WOpI64Load, 3, 0); w.bI64(1); w.bEmit(WOpI64Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(8)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	// String key compare
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 8)
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 16)
+	w.bLGet(1); w.bLGet(2); w.bCall(WFnStrCmp); w.bEmit(WOpI64Eqz)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(i32(WasmScratchAux)); w.bI64(1); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 24); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpElse)
+	// Integer key compare
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 8); w.bLGet(1); w.bEmit(WOpI64Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bI32(i32(WasmScratchAux)); w.bI64(1); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 24); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bLGet(6); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(6)
+	w.bEmit(WOpBr); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bI64(0)
+	w.commitFuncBody(6, 0)
+
+	// Func 14: rtMapSet(m i64, kLo i64, kHi i64, val i64)
+	//   Locals: 0=m, 1=kLo, 2=kHi, 3=val | i32: 4=mh, 5=ent, 6=cap, 7=i, 8=ep, 9=isStr, 10=freeSlot, 11=newCap, 12=newEnt
+	w.BodyLen = 0
+	w.bLGet(0); w.bEmit(WOpI64Eqz)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bEmit(WOpReturn); w.bEmit(WOpEnd)
+	w.bLGet(0); w.bEmit(WOpI32WrapI64); w.bLTee(4)
+	w.bMemOp(WOpI64Load, 3, 0); w.bEmit(WOpI32WrapI64); w.bLSet(5)
+	w.bLGet(4); w.bMemOp(WOpI64Load, 3, 8); w.bEmit(WOpI32WrapI64); w.bLSet(6)
+	w.bLGet(4); w.bMemOp(WOpI64Load, 3, 24); w.bEmit(WOpI32WrapI64); w.bLSet(9)
+	w.bI32(-1); w.bLSet(10) // freeSlot = -1
+	w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(7); w.bLGet(6); w.bEmit(WOpI32GeU); w.bEmit(WOpBrIf); w.bUleb(1)
+	w.bLGet(5); w.bLGet(7); w.bI32(5); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Add); w.bLTee(8)
+	w.bMemOp(WOpI64Load, 3, 0); w.bI64(1); w.bEmit(WOpI64Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(9)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(8); w.bMemOp(WOpI64Load, 3, 8)
+	w.bLGet(8); w.bMemOp(WOpI64Load, 3, 16)
+	w.bLGet(1); w.bLGet(2); w.bCall(WFnStrCmp); w.bEmit(WOpI64Eqz)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(8); w.bLGet(3); w.bMemOp(WOpI64Store, 3, 24); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpElse)
+	w.bLGet(8); w.bMemOp(WOpI64Load, 3, 8); w.bLGet(1); w.bEmit(WOpI64Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(8); w.bLGet(3); w.bMemOp(WOpI64Store, 3, 24); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpElse)
+	w.bLGet(10); w.bI32(-1); w.bEmit(WOpI32Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bLGet(7); w.bLSet(10); w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bLGet(7); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(7)
+	w.bEmit(WOpBr); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	// Grow table 2x if no freeSlot found
+	w.bLGet(10); w.bI32(-1); w.bEmit(WOpI32Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(6); w.bI32(1); w.bEmit(WOpI32Shl); w.bLTee(11)
+	w.bI32(5); w.bEmit(WOpI32Shl); w.bEmit(WOpI64ExtI32U); w.bCall(WFnAlloc); w.bEmit(WOpI32WrapI64); w.bLSet(12)
+	w.bLGet(12); w.bLGet(5); w.bLGet(6); w.bI32(5); w.bEmit(WOpI32Shl); w.bCall(WFnMemCopy)
+	w.bLGet(4); w.bLGet(12); w.bEmit(WOpI64ExtI32U); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(4); w.bLGet(11); w.bEmit(WOpI64ExtI32U); w.bMemOp(WOpI64Store, 3, 8)
+	w.bLGet(6); w.bLSet(10)
+	w.bLGet(12); w.bLSet(5)
+	w.bEmit(WOpEnd)
+	// Store into freeSlot
+	w.bLGet(5); w.bLGet(10); w.bI32(5); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Add); w.bLTee(8)
+	w.bI64(1); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(8); w.bLGet(1); w.bMemOp(WOpI64Store, 3, 8)
+	w.bLGet(8); w.bLGet(2); w.bMemOp(WOpI64Store, 3, 16)
+	w.bLGet(8); w.bLGet(3); w.bMemOp(WOpI64Store, 3, 24)
+	w.bLGet(4); w.bLGet(4); w.bMemOp(WOpI64Load, 3, 16); w.bI64(1); w.bEmit(WOpI64Add); w.bMemOp(WOpI64Store, 3, 16)
+	w.commitFuncBody(9, 0)
+
+	// Func 15: rtMapDel(m i64, kLo i64, kHi i64) -> i64
+	//   Locals: 0=m, 1=kLo, 2=kHi | i32: 3=mh, 4=ent, 5=cap, 6=i, 7=ep, 8=isStr
+	w.BodyLen = 0
+	w.bLGet(0); w.bEmit(WOpI64Eqz)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(0); w.bEmit(WOpReturn); w.bEmit(WOpEnd)
+	w.bLGet(0); w.bEmit(WOpI32WrapI64); w.bLTee(3)
+	w.bMemOp(WOpI64Load, 3, 0); w.bEmit(WOpI32WrapI64); w.bLSet(4)
+	w.bLGet(3); w.bMemOp(WOpI64Load, 3, 8); w.bEmit(WOpI32WrapI64); w.bLSet(5)
+	w.bLGet(3); w.bMemOp(WOpI64Load, 3, 24); w.bEmit(WOpI32WrapI64); w.bLSet(8)
+	w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	w.bLGet(6); w.bLGet(5); w.bEmit(WOpI32GeU); w.bEmit(WOpBrIf); w.bUleb(1)
+	w.bLGet(4); w.bLGet(6); w.bI32(5); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Add); w.bLTee(7)
+	w.bMemOp(WOpI64Load, 3, 0); w.bI64(1); w.bEmit(WOpI64Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(8)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 8)
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 16)
+	w.bLGet(1); w.bLGet(2); w.bCall(WFnStrCmp); w.bEmit(WOpI64Eqz)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(7); w.bI64(2); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(3); w.bLGet(3); w.bMemOp(WOpI64Load, 3, 16); w.bI64(1); w.bEmit(WOpI64Sub); w.bMemOp(WOpI64Store, 3, 16)
+	w.bI64(1); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpElse)
+	w.bLGet(7); w.bMemOp(WOpI64Load, 3, 8); w.bLGet(1); w.bEmit(WOpI64Eq)
+	w.bEmit(WOpIf); w.bEmit(WasmVoid)
+	w.bLGet(7); w.bI64(2); w.bMemOp(WOpI64Store, 3, 0)
+	w.bLGet(3); w.bLGet(3); w.bMemOp(WOpI64Load, 3, 16); w.bI64(1); w.bEmit(WOpI64Sub); w.bMemOp(WOpI64Store, 3, 16)
+	w.bI64(1); w.bEmit(WOpReturn)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bLGet(6); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(6)
+	w.bEmit(WOpBr); w.bUleb(0)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+	w.bI64(0)
+	w.commitFuncBody(6, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Per-function MIR -> Wasm32 Helpers
+
+func (w *WasmState) vIdx(v u32) usize {
+	if usize(v) >= gomir.MaxVals {
+		return gomir.MaxVals - 1
+	}
+	return usize(v)
+}
+
+func (w *WasmState) allocFrame(sz u32) u32 {
+	a := (sz + 7) & ^u32(7)
+	if a < 8 { a = 8 }
+	off := w.FrameSz
+	w.FrameSz += a
+	return off
+}
+
+func (w *WasmState) ensureValSlot(v u32, sz u32) u32 {
+	vi := w.vIdx(v)
+	if w.ValOff[vi] == 0 {
+		off := w.allocFrame(sz)
+		w.ValOff[vi] = off + 8 // stored +8 so 0 means unallocated
+	}
+	return w.ValOff[vi] - 8
+}
+
+// Push value of scalar MirVal onto Wasm stack as i64
+func (w *WasmState) pushScalar(v u32) {
+	if v == 0 {
+		w.bI64(0)
+		return
+	}
+	vi := w.vIdx(v)
+	if w.ValConst[vi] {
+		w.bI64(w.ValImm[vi])
+		return
+	}
+	if w.ValOff[vi] == 0 {
+		w.bI64(0)
+		return
+	}
+	w.bLGet(WLFP)
+	w.bMemOp(WOpI64Load, 3, w.ValOff[vi]-8)
+}
+
+// Store i64 on top of stack into scalar MirVal slot
+func (w *WasmState) storeScalar(v u32) {
+	w.bLSet(WLTmpI64A)
+	off := w.ensureValSlot(v, 8)
+	w.bLGet(WLFP)
+	w.bLGet(WLTmpI64A)
+	w.bMemOp(WOpI64Store, 3, off)
+}
+
+// Push (ptr i64, len i64) of string MirVal into WLTmpI64A, WLTmpI64B
+func (w *WasmState) loadStrToAB(p const *gopool.Pool, v u32) {
+	if v == 0 {
+		w.bI64(0); w.bLSet(WLTmpI64A)
+		w.bI64(0); w.bLSet(WLTmpI64B)
+		return
+	}
+	vi := w.vIdx(v)
+	if w.ValStr[vi] != 0 {
+		addr, slen := w.internPoolStr(p, w.ValStr[vi])
+		w.bI64(i64(addr)); w.bLSet(WLTmpI64A)
+		w.bI64(i64(slen)); w.bLSet(WLTmpI64B)
+		return
+	}
+	if w.ValOff[vi] == 0 {
+		w.bI64(0); w.bLSet(WLTmpI64A)
+		w.bI64(0); w.bLSet(WLTmpI64B)
+		return
+	}
+	off := w.ValOff[vi] - 8
+	w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, off); w.bLSet(WLTmpI64A)
+	w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, off+8); w.bLSet(WLTmpI64B)
+}
+
+// Load 2-word iface/func into WLTmpI64A, WLTmpI64B
+func (w *WasmState) loadPairToAB(v u32) {
+	if v == 0 {
+		w.bI64(0); w.bLSet(WLTmpI64A)
+		w.bI64(0); w.bLSet(WLTmpI64B)
+		return
+	}
+	vi := w.vIdx(v)
+	if w.ValOff[vi] == 0 {
+		w.bI64(0); w.bLSet(WLTmpI64A)
+		w.bI64(0); w.bLSet(WLTmpI64B)
+		return
+	}
+	off := w.ValOff[vi] - 8
+	w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, off); w.bLSet(WLTmpI64A)
+	w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, off+8); w.bLSet(WLTmpI64B)
+}
+
+// Load 3-word slice into WLTmpI64A (ptr), WLTmpI64B (len), WLTmpI64C (cap)
+func (w *WasmState) loadSliceToABC(v u32) {
+	if v == 0 {
+		w.bI64(0); w.bLSet(WLTmpI64A)
+		w.bI64(0); w.bLSet(WLTmpI64B)
+		w.bI64(0); w.bLSet(WLTmpI64C)
+		return
+	}
+	vi := w.vIdx(v)
+	if w.ValOff[vi] == 0 {
+		w.bI64(0); w.bLSet(WLTmpI64A)
+		w.bI64(0); w.bLSet(WLTmpI64B)
+		w.bI64(0); w.bLSet(WLTmpI64C)
+		return
+	}
+	off := w.ValOff[vi] - 8
+	w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, off); w.bLSet(WLTmpI64A)
+	w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, off+8); w.bLSet(WLTmpI64B)
+	w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, off+16); w.bLSet(WLTmpI64C)
+}
+
+// Narrow i64 on top of stack to Go integer width
+func (w *WasmState) emitNarrow(sz u32, isUns bool) {
+	if sz == 1 {
+		if isUns {
+			w.bI64(0xFF); w.bEmit(WOpI64And)
+		} else {
+			w.bI64(56); w.bEmit(WOpI64Shl)
+			w.bI64(56); w.bEmit(WOpI64ShrS)
+		}
+	} else if sz == 2 {
+		if isUns {
+			w.bI64(0xFFFF); w.bEmit(WOpI64And)
+		} else {
+			w.bI64(48); w.bEmit(WOpI64Shl)
+			w.bI64(48); w.bEmit(WOpI64ShrS)
+		}
+	} else if sz == 4 {
+		if isUns {
+			w.bI64(0xFFFFFFFF); w.bEmit(WOpI64And)
+		} else {
+			w.bI64(32); w.bEmit(WOpI64Shl)
+			w.bI64(32); w.bEmit(WOpI64ShrS)
+		}
+	}
+}
+
+// Load value of type `ty` from linear memory address in local `addrLoc` (i32) + `off` into MirVal `dst`
+func (w *WasmState) loadValFromMem(env const *gotype.TypeEnv, dst u32, addrLoc u32, off u32, ty u32) {
+	if dst == 0 { return }
+	u := env.Under(ty)
+	if env.IsString(ty) || env.IsIface(ty) || env.IsFunc(ty) {
+		doff := w.ensureValSlot(dst, 16)
+		w.bLGet(WLFP); w.bLGet(addrLoc); w.bMemOp(WOpI64Load, 3, off); w.bMemOp(WOpI64Store, 3, doff)
+		w.bLGet(WLFP); w.bLGet(addrLoc); w.bMemOp(WOpI64Load, 3, off+8); w.bMemOp(WOpI64Store, 3, doff+8)
+		return
+	}
+	if u != 0 && env.Types[u].Kind == gotype.TKSlice {
+		doff := w.ensureValSlot(dst, 24)
+		w.bLGet(WLFP); w.bLGet(addrLoc); w.bMemOp(WOpI64Load, 3, off); w.bMemOp(WOpI64Store, 3, doff)
+		w.bLGet(WLFP); w.bLGet(addrLoc); w.bMemOp(WOpI64Load, 3, off+8); w.bMemOp(WOpI64Store, 3, doff+8)
+		w.bLGet(WLFP); w.bLGet(addrLoc); w.bMemOp(WOpI64Load, 3, off+16); w.bMemOp(WOpI64Store, 3, doff+16)
+		return
+	}
+	if u != 0 && (env.Types[u].Kind == gotype.TKStruct || env.Types[u].Kind == gotype.TKArray) {
+		sz := env.SizeOf(ty)
+		doff := w.ensureValSlot(dst, sz)
+		w.bLGet(WLFP); w.bI32(i32(doff)); w.bEmit(WOpI32Add)
+		w.bLGet(addrLoc)
+		if off > 0 { w.bI32(i32(off)); w.bEmit(WOpI32Add) }
+		w.bI32(i32(sz))
+		w.bCall(WFnMemCopy)
+		return
+	}
+	sz := env.SizeOf(ty)
+	doff := w.ensureValSlot(dst, 8)
+	w.bLGet(WLFP)
+	w.bLGet(addrLoc)
+	if sz == 1 {
+		if env.IsUnsigned(ty) || ty == gotype.TYBool {
+			w.bMemOp(WOpI64Load8U, 0, off)
+		} else {
+			w.bMemOp(WOpI64Load8S, 0, off)
+		}
+	} else if sz == 2 {
+		if env.IsUnsigned(ty) {
+			w.bMemOp(WOpI64Load16U, 1, off)
+		} else {
+			w.bMemOp(WOpI64Load16S, 1, off)
+		}
+	} else if sz == 4 {
+		if env.IsUnsigned(ty) || env.IsFloat(ty) {
+			w.bMemOp(WOpI64Load32U, 2, off)
+		} else {
+			w.bMemOp(WOpI64Load32S, 2, off)
+		}
+	} else {
+		w.bMemOp(WOpI64Load, 3, off)
+	}
+	w.bMemOp(WOpI64Store, 3, doff)
+}
+
+// Store MirVal `val` of type `ty` into linear memory address in local `addrLoc` (i32) + `off`
+func (w *WasmState) storeValToMem(p const *gopool.Pool, env const *gotype.TypeEnv, addrLoc u32, off u32, ty u32, val u32) {
+	u := env.Under(ty)
+	if env.IsString(ty) {
+		w.loadStrToAB(p, val)
+		w.bLGet(addrLoc); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(addrLoc); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		return
+	}
+	if env.IsIface(ty) || env.IsFunc(ty) {
+		w.loadPairToAB(val)
+		w.bLGet(addrLoc); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(addrLoc); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		return
+	}
+	if u != 0 && env.Types[u].Kind == gotype.TKSlice {
+		w.loadSliceToABC(val)
+		w.bLGet(addrLoc); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(addrLoc); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		w.bLGet(addrLoc); w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store, 3, off+16)
+		return
+	}
+	if u != 0 && (env.Types[u].Kind == gotype.TKStruct || env.Types[u].Kind == gotype.TKArray) {
+		sz := env.SizeOf(ty)
+		vi := w.vIdx(val)
+		w.bLGet(addrLoc)
+		if off > 0 { w.bI32(i32(off)); w.bEmit(WOpI32Add) }
+		if val == 0 || w.ValOff[vi] == 0 {
+			w.bI32(i32(sz)); w.bCall(WFnMemZero)
+		} else {
+			w.bLGet(WLFP); w.bI32(i32(w.ValOff[vi] - 8)); w.bEmit(WOpI32Add)
+			w.bI32(i32(sz)); w.bCall(WFnMemCopy)
+		}
+		return
+	}
+	sz := env.SizeOf(ty)
+	w.bLGet(addrLoc)
+	w.pushScalar(val)
+	if sz == 1 {
+		w.bMemOp(WOpI64Store8, 0, off)
+	} else if sz == 2 {
+		w.bMemOp(WOpI64Store16, 1, off)
+	} else if sz == 4 {
+		w.bMemOp(WOpI64Store32, 2, off)
+	} else {
+		w.bMemOp(WOpI64Store, 3, off)
+	}
+}
+
+func (w *WasmState) emitPrintVal(p const *gopool.Pool, env const *gotype.TypeEnv, mir const *gomir.Program, v u32) {
+	ty := mir.ValType[v]
+	if env.IsString(ty) {
+		w.loadStrToAB(p, v)
+		w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64)
+		w.bLGet(WLTmpI64B); w.bEmit(WOpI32WrapI64)
+		w.bCall(WFnWriteStdout)
+	} else if ty == gotype.TYBool {
+		w.pushScalar(v); w.bCall(WFnPrintBool)
+	} else if env.IsUnsigned(ty) {
+		w.pushScalar(v); w.bCall(WFnPrintU64)
+	} else {
+		w.pushScalar(v); w.bCall(WFnPrintI64)
+	}
+}
+
+func (w *WasmState) emitCallRetLoad(env const *gotype.TypeEnv, mir const *gomir.Program, ins gomir.Inst, retCnt u32) {
+	if ins.Dst == 0 || retCnt == 0 {
+		return
+	}
+	for rk := u32(0); rk < retCnt && rk < 8; rk++ {
+		rkty := mir.ValType[ins.Dst+rk]
+		if rk == 0 && ins.Type != 0 { rkty = ins.Type }
+		w.bI32(i32(WasmMultiRetAddr + rk*64)); w.bLSet(WLTmpI32A)
+		w.loadValFromMem(env, ins.Dst+rk, WLTmpI32A, 0, rkty)
+	}
+}
+
+func (w *WasmState) emitDefers(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv) {
+	if w.HasDynDefer {
+		// Run dynamically pushed deferred closures in LIFO order
+		w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+		w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+		w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, w.DynDeferCntO); w.bLTee(WLTmpI64A)
+		w.bI64(0); w.bEmit(WOpI64LeS); w.bEmit(WOpBrIf); w.bUleb(1)
+		w.bLGet(WLTmpI64A); w.bI64(1); w.bEmit(WOpI64Sub); w.bLTee(WLTmpI64A)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, w.DynDeferCntO)
+		w.bLGet(WLFP); w.bI32(i32(w.DynDeferBufO)); w.bEmit(WOpI32Add)
+		w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64); w.bI32(4); w.bEmit(WOpI32Shl)
+		w.bEmit(WOpI32Add); w.bLSet(WLTmpI32C)
+		w.bI32(0) // argPtr = 0
+		w.bLGet(WLTmpI32C); w.bMemOp(WOpI64Load, 3, 8) // envPtr
+		w.bLGet(WLTmpI32C); w.bMemOp(WOpI64Load, 3, 0); w.bEmit(WOpI32WrapI64) // tableIdx
+		w.bEmit(WOpCallInd); w.bUleb(u64(WTyGoFunc)); w.bEmit(0)
+		w.bEmit(WOpBr); w.bUleb(0)
+		w.bEmit(WOpEnd)
+		w.bEmit(WOpEnd)
+	}
+	for i := w.DeferCnt; i > 0; i-- {
+		cnID := w.DeferNodes[i-1]
+		if cnID == 0 || tr.Nodes[cnID].Kind != goast.NKCall { continue }
+		cn := tr.Nodes[cnID]
+		cal := tr.Nodes[cn.A]
+		cs := env.NodeSym[cn.A]
+		if cal.Kind == goast.NKSelector && cs != 0 && env.Syms[cs].Kind == gotype.SymPkg && gopool.BytesEqStr(p.StrSlice(env.Syms[cs].Name), "fmt") {
+			fnm := p.StrSlice(cal.Name)
+			withNL := gopool.BytesEqStr(fnm, "Println")
+			if withNL || gopool.BytesEqStr(fnm, "Print") {
+				spRo := w.addRoBytes(const []byte(" "))
+				nlRo := w.addRoBytes(const []byte("\n"))
+				for k := u32(0); k < cn.C; k++ {
+					if k > 0 && withNL { w.bI32(i32(spRo)); w.bI32(1); w.bCall(WFnWriteStdout) }
+					an := tr.Nodes[tr.List[cn.B+k]]
+					if an.Kind == goast.NKStrLit {
+						addr, slen := w.internPoolStr(p, an.Name)
+						w.bI32(i32(addr)); w.bI32(i32(slen)); w.bCall(WFnWriteStdout)
+					}
+				}
+				if withNL { w.bI32(i32(nlRo)); w.bI32(1); w.bCall(WFnWriteStdout) }
+			}
+		} else if cs != 0 && env.Syms[cs].Kind == gotype.SymFunc && w.SymFuncIdx[cs] != 0 && cn.C == 0 {
+			w.bI32(0); w.bI64(0); w.bCall(w.SymFuncIdx[cs])
+		}
+	}
+}
+
+func (w *WasmState) emitEpilogueReturn() {
+	// Restore $sp = $fp + frameSz
+	w.bLGet(WLFP); w.bI32(i32(w.FrameSz)); w.bEmit(WOpI32Add); w.bGSet(WGlobSP)
+	w.bEmit(WOpReturn)
+}
+
+func (w *WasmState) emitInst(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, fn gomir.Func, ins gomir.Inst, singleBlock bool) {
+	op := ins.Op
+	if op == gomir.OpNop || op == gomir.OpClose || op == gomir.OpDrop || op == gomir.OpRCInc || op == gomir.OpRCDec {
+		return
+	}
+	if op == gomir.OpDefer {
+		if ins.Aux == 1 && w.HasDynDefer {
+			w.loadPairToAB(ins.A)
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, w.DynDeferCntO); w.bLSet(WLTmpI64D)
+			w.bLGet(WLFP); w.bI32(i32(w.DynDeferBufO)); w.bEmit(WOpI32Add)
+			w.bLGet(WLTmpI64D); w.bEmit(WOpI32WrapI64); w.bI32(4); w.bEmit(WOpI32Shl)
+			w.bEmit(WOpI32Add); w.bLSet(WLTmpI32A)
+			w.bLGet(WLTmpI32A); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, 0)
+			w.bLGet(WLTmpI32A); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, 8)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64D); w.bI64(1); w.bEmit(WOpI64Add); w.bMemOp(WOpI64Store, 3, w.DynDeferCntO)
+		} else if w.DeferCnt < len(w.DeferNodes) {
+			w.DeferNodes[w.DeferCnt] = ins.A
+			w.DeferCnt++
+		}
+		return
+	}
+	if op == gomir.OpConst {
+		vi := w.vIdx(ins.Dst)
+		w.ValConst[vi] = true
+		w.ValImm[vi] = mir.ConstPool[ins.A]
+		return
+	}
+	if op == gomir.OpStrLit {
+		vi := w.vIdx(ins.Dst)
+		w.ValStr[vi] = ins.A
+		return
+	}
+	if op == gomir.OpCopy {
+		if ins.Dst == fn.RetVal { return }
+		ty := ins.Type
+		if ty == 0 { ty = mir.ValType[ins.A] }
+		u := env.Under(ty)
+		if env.IsString(ty) {
+			w.loadStrToAB(p, ins.A)
+			off := w.ensureValSlot(ins.Dst, 16)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+			return
+		}
+		if env.IsIface(ty) || env.IsFunc(ty) {
+			w.loadPairToAB(ins.A)
+			off := w.ensureValSlot(ins.Dst, 16)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+			return
+		}
+		if u != 0 && env.Types[u].Kind == gotype.TKSlice {
+			w.loadSliceToABC(ins.A)
+			off := w.ensureValSlot(ins.Dst, 24)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store, 3, off+16)
+			return
+		}
+		w.pushScalar(ins.A)
+		srcTy := mir.ValType[ins.A]
+		if env.IsFloat(ty) && !env.IsFloat(srcTy) {
+			if env.SizeOf(ty) == 4 {
+				w.bEmit(WOpF32ConvI64S); w.bEmit(WOpI32ReintF32); w.bEmit(WOpI64ExtI32U)
+			} else {
+				w.bEmit(WOpF64ConvI64S); w.bEmit(WOpI64ReintF64)
+			}
+		} else if !env.IsFloat(ty) && env.IsFloat(srcTy) {
+			if env.SizeOf(srcTy) == 4 {
+				w.bEmit(WOpI32WrapI64); w.bEmit(WOpF32ReintI32); w.bEmit(WOpI64TruncF32S)
+			} else {
+				w.bEmit(WOpF64ReintI64); w.bEmit(WOpI64TruncF64S)
+			}
+		} else if env.IsFloat(ty) && env.IsFloat(srcTy) && env.SizeOf(ty) != env.SizeOf(srcTy) {
+			if env.SizeOf(ty) == 4 {
+				w.bEmit(WOpF64ReintI64); w.bEmit(WOpF32DemoteF64); w.bEmit(WOpI32ReintF32); w.bEmit(WOpI64ExtI32U)
+			} else {
+				w.bEmit(WOpI32WrapI64); w.bEmit(WOpF32ReintI32); w.bEmit(WOpF64PromoteF32); w.bEmit(WOpI64ReintF64)
+			}
+		} else if env.IsInt(ty) && env.SizeOf(ty) < 8 {
+			w.emitNarrow(env.SizeOf(ty), env.IsUnsigned(ty))
+		}
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpSymLoad {
+		sid := ins.A
+		ty := env.Syms[sid].TypeID
+		if w.SymIsGlob[sid] {
+			w.bI32(i32(w.SymGlobAddr[sid])); w.bLSet(WLTmpI32A)
+			w.loadValFromMem(env, ins.Dst, WLTmpI32A, 0, ty)
+		} else {
+			off := w.SymLocalOff[sid] - 8
+			w.loadValFromMem(env, ins.Dst, WLFP, off, ty)
+		}
+		return
+	}
+	if op == gomir.OpSymStore {
+		sid := ins.A
+		ty := env.Syms[sid].TypeID
+		if w.SymIsGlob[sid] {
+			w.bI32(i32(w.SymGlobAddr[sid])); w.bLSet(WLTmpI32A)
+			w.storeValToMem(p, env, WLTmpI32A, 0, ty, ins.B)
+		} else {
+			off := w.SymLocalOff[sid] - 8
+			w.storeValToMem(p, env, WLFP, off, ty, ins.B)
+		}
+		return
+	}
+	if op == gomir.OpAddrSym {
+		sid := ins.A
+		ty := env.Syms[sid].TypeID
+		if w.SymIsGlob[sid] {
+			w.bI64(i64(w.SymGlobAddr[sid]))
+		} else if ins.B != 0 && mir.Allocs[ins.B].Tier != gotype.Tier0Stack {
+			sz := env.SizeOf(ty)
+			if sz == 0 { sz = 8 }
+			w.bI64(i64(sz)); w.bCall(WFnAlloc); w.bLTee(WLTmpI64D)
+			w.bEmit(WOpI32WrapI64)
+			w.bLGet(WLFP); w.bI32(i32(w.SymLocalOff[sid] - 8)); w.bEmit(WOpI32Add)
+			w.bI32(i32(sz)); w.bCall(WFnMemCopy)
+			w.bLGet(WLTmpI64D)
+		} else {
+			w.bLGet(WLFP); w.bI32(i32(w.SymLocalOff[sid] - 8)); w.bEmit(WOpI32Add)
+			w.bEmit(WOpI64ExtI32U)
+		}
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpStackSlot {
+		off := w.ValOff[w.vIdx(ins.Dst)] - 8 // Wait: slot addr is stored separately — allocate directly!
+		_ = off
+		sz := ins.A
+		if sz < 8 { sz = 8 }
+		w.bI64(i64(sz)); w.bCall(WFnAlloc)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpAlloc {
+		al := mir.Allocs[ins.A]
+		u := env.Under(al.TypeID)
+		if al.IsMapOrSlice && u != 0 && env.Types[u].Kind == gotype.TKSlice {
+			elemSz := env.SizeOf(env.Types[u].A)
+			w.pushScalar(ins.B); w.bLSet(WLTmpI64B) // count
+			w.bLGet(WLTmpI64B); w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul); w.bCall(WFnAlloc); w.bLSet(WLTmpI64A)
+			off := w.ensureValSlot(ins.Dst, 24)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+16)
+			return
+		}
+		sz := env.SizeOf(al.TypeID)
+		if sz == 0 { sz = 8 }
+		w.bI64(i64(sz)); w.bCall(WFnAlloc)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpZeroSlot {
+		w.pushScalar(ins.A); w.bEmit(WOpI32WrapI64)
+		w.bI32(i32(ins.B))
+		w.bCall(WFnMemZero)
+		return
+	}
+	if op == gomir.OpFieldAddr {
+		w.pushScalar(ins.A)
+		if ins.B > 0 { w.bI64(i64(ins.B)); w.bEmit(WOpI64Add) }
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpIndexAddr {
+		ub := env.Under(ins.C)
+		if ub != 0 && env.Types[ub].Kind == gotype.TKSlice {
+			elemSz := env.SizeOf(env.Types[ub].A)
+			w.loadSliceToABC(ins.A) // A=ptr, B=len
+			w.pushScalar(ins.B); w.bLSet(WLTmpI64D)
+			if ins.Aux == 1 {
+				w.ElidedBCE++
+			} else {
+				w.EmittedBCE++
+				w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64B); w.bEmit(WOpI64GeU)
+				w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bEmit(WOpUnreachable); w.bEmit(WOpEnd)
+			}
+			w.bLGet(WLTmpI64A)
+			w.bLGet(WLTmpI64D)
+			if elemSz != 1 { w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul) }
+			w.bEmit(WOpI64Add)
+			w.storeScalar(ins.Dst)
+		} else if ub != 0 && env.Types[ub].Kind == gotype.TKArray {
+			elemSz := env.SizeOf(env.Types[ub].A)
+			arrLen := env.Types[ub].B
+			w.pushScalar(ins.A); w.bLSet(WLTmpI64A)
+			w.pushScalar(ins.B); w.bLSet(WLTmpI64D)
+			if ins.Aux == 1 {
+				w.ElidedBCE++
+			} else {
+				w.EmittedBCE++
+				w.bLGet(WLTmpI64D); w.bI64(i64(arrLen)); w.bEmit(WOpI64GeU)
+				w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bEmit(WOpUnreachable); w.bEmit(WOpEnd)
+			}
+			w.bLGet(WLTmpI64A)
+			w.bLGet(WLTmpI64D)
+			if elemSz != 1 { w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul) }
+			w.bEmit(WOpI64Add)
+			w.storeScalar(ins.Dst)
+		}
+		return
+	}
+	if op == gomir.OpStrIndex {
+		w.loadStrToAB(p, ins.A)
+		w.pushScalar(ins.B); w.bLSet(WLTmpI64D)
+		if ins.Aux == 1 {
+			w.ElidedBCE++
+		} else {
+			w.EmittedBCE++
+			w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64B); w.bEmit(WOpI64GeU)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bEmit(WOpUnreachable); w.bEmit(WOpEnd)
+		}
+		w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64D); w.bEmit(WOpI64Add)
+		w.bEmit(WOpI32WrapI64); w.bMemOp(WOpI64Load8U, 0, 0)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpSliceExpr {
+		bt := ins.Type
+		ub := env.Under(bt)
+		if ub != 0 && env.Types[ub].Kind == gotype.TKPtr { ub = env.Under(env.Types[ub].A) }
+		var elemSz u32 = 1
+		if ub != 0 && (env.Types[ub].Kind == gotype.TKSlice || env.Types[ub].Kind == gotype.TKArray) {
+			elemSz = env.SizeOf(env.Types[ub].A)
+		}
+		var baseV u32 = ins.A
+		var loV u32 = ins.B
+		var hiV u32 = ins.C
+		var maxV u32 = 0
+		if ins.Aux == 1 {
+			baseV = mir.Args[ins.A]
+			loV = mir.Args[ins.A+1]
+			hiV = mir.Args[ins.A+2]
+			maxV = mir.Args[ins.A+3]
+		}
+		if env.IsString(bt) {
+			w.loadStrToAB(p, baseV)
+			w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64C)
+		} else if ub != 0 && env.Types[ub].Kind == gotype.TKSlice {
+			w.loadSliceToABC(baseV)
+		} else if ub != 0 && env.Types[ub].Kind == gotype.TKArray {
+			w.pushScalar(baseV); w.bLSet(WLTmpI64A)
+			w.bI64(i64(env.Types[ub].B)); w.bLSet(WLTmpI64B)
+			w.bI64(i64(env.Types[ub].B)); w.bLSet(WLTmpI64C)
+		}
+		if loV != 0 { w.pushScalar(loV) } else { w.bI64(0) }
+		w.bLSet(WLTmpI64D) // lo
+		if hiV != 0 { w.pushScalar(hiV) } else { w.bLGet(WLTmpI64B) }
+		w.bLSet(WLTmpI64E) // hi
+		if maxV != 0 { w.pushScalar(maxV); w.bLSet(WLTmpI64C) }
+		// newPtr = A + lo*elemSz, newLen = hi - lo, newCap = C - lo
+		w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64D)
+		if elemSz != 1 { w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul) }
+		w.bEmit(WOpI64Add); w.bLSet(WLTmpI64A)
+		w.bLGet(WLTmpI64E); w.bLGet(WLTmpI64D); w.bEmit(WOpI64Sub); w.bLSet(WLTmpI64B)
+		w.bLGet(WLTmpI64C); w.bLGet(WLTmpI64D); w.bEmit(WOpI64Sub); w.bLSet(WLTmpI64C)
+		if env.IsString(bt) {
+			off := w.ensureValSlot(ins.Dst, 16)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		} else {
+			off := w.ensureValSlot(ins.Dst, 24)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store, 3, off+16)
+		}
+		return
+	}
+	if op == gomir.OpLoad {
+		w.pushScalar(ins.A); w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+		w.loadValFromMem(env, ins.Dst, WLTmpI32A, 0, ins.Type)
+		return
+	}
+	if op == gomir.OpStore {
+		w.pushScalar(ins.A); w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+		w.storeValToMem(p, env, WLTmpI32A, 0, ins.Type, ins.B)
+		return
+	}
+	if op == gomir.OpUn {
+		w.pushScalar(ins.A)
+		if env.IsFloat(ins.Type) || env.IsFloat(mir.ValType[ins.A]) {
+			if ins.Aux == golex.TokMinus {
+				if env.SizeOf(ins.Type) == 4 || env.SizeOf(mir.ValType[ins.A]) == 4 {
+					w.bEmit(WOpI32WrapI64); w.bEmit(WOpF32ReintI32); w.bEmit(WOpF32Neg); w.bEmit(WOpI32ReintF32); w.bEmit(WOpI64ExtI32U)
+				} else {
+					w.bEmit(WOpF64ReintI64); w.bEmit(WOpF64Neg); w.bEmit(WOpI64ReintF64)
+				}
+			}
+		} else {
+			if ins.Aux == golex.TokMinus {
+				w.bLSet(WLTmpI64A); w.bI64(0); w.bLGet(WLTmpI64A); w.bEmit(WOpI64Sub)
+			} else if ins.Aux == golex.TokCaret {
+				w.bI64(-1); w.bEmit(WOpI64Xor)
+			} else if ins.Aux == golex.TokBang {
+				w.bEmit(WOpI64Eqz); w.bEmit(WOpI64ExtI32U)
+			}
+			if ins.Aux != golex.TokBang && env.IsInt(ins.Type) && env.SizeOf(ins.Type) < 8 {
+				w.emitNarrow(env.SizeOf(ins.Type), env.IsUnsigned(ins.Type))
+			}
+		}
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpBin {
+		aty := mir.ValType[ins.A]
+		bty := mir.ValType[ins.B]
+		if env.IsFloat(aty) || env.IsFloat(bty) {
+			isF32 := (env.IsFloat(aty) && env.SizeOf(aty) == 4) || (env.IsFloat(bty) && env.SizeOf(bty) == 4)
+			w.pushScalar(ins.A)
+			if isF32 { w.bEmit(WOpI32WrapI64); w.bEmit(WOpF32ReintI32) } else { w.bEmit(WOpF64ReintI64) }
+			w.pushScalar(ins.B)
+			if isF32 { w.bEmit(WOpI32WrapI64); w.bEmit(WOpF32ReintI32) } else { w.bEmit(WOpF64ReintI64) }
+			isCmp := ins.Aux == golex.TokEqEq || ins.Aux == golex.TokNotEq || ins.Aux == golex.TokLt || ins.Aux == golex.TokLe || ins.Aux == golex.TokGt || ins.Aux == golex.TokGe
+			if isF32 {
+				if ins.Aux == golex.TokPlus { w.bEmit(WOpF32Add) } else if ins.Aux == golex.TokMinus { w.bEmit(WOpF32Sub) } else if ins.Aux == golex.TokStar { w.bEmit(WOpF32Mul) } else if ins.Aux == golex.TokSlash { w.bEmit(WOpF32Div) } else if ins.Aux == golex.TokEqEq { w.bEmit(WOpF32Eq) } else if ins.Aux == golex.TokNotEq { w.bEmit(WOpF32Ne) } else if ins.Aux == golex.TokLt { w.bEmit(WOpF32Lt) } else if ins.Aux == golex.TokLe { w.bEmit(WOpF32Le) } else if ins.Aux == golex.TokGt { w.bEmit(WOpF32Gt) } else { w.bEmit(WOpF32Ge) }
+				if isCmp { w.bEmit(WOpI64ExtI32U) } else { w.bEmit(WOpI32ReintF32); w.bEmit(WOpI64ExtI32U) }
+			} else {
+				if ins.Aux == golex.TokPlus { w.bEmit(WOpF64Add) } else if ins.Aux == golex.TokMinus { w.bEmit(WOpF64Sub) } else if ins.Aux == golex.TokStar { w.bEmit(WOpF64Mul) } else if ins.Aux == golex.TokSlash { w.bEmit(WOpF64Div) } else if ins.Aux == golex.TokEqEq { w.bEmit(WOpF64Eq) } else if ins.Aux == golex.TokNotEq { w.bEmit(WOpF64Ne) } else if ins.Aux == golex.TokLt { w.bEmit(WOpF64Lt) } else if ins.Aux == golex.TokLe { w.bEmit(WOpF64Le) } else if ins.Aux == golex.TokGt { w.bEmit(WOpF64Gt) } else { w.bEmit(WOpF64Ge) }
+				if isCmp { w.bEmit(WOpI64ExtI32U) } else { w.bEmit(WOpI64ReintF64) }
+			}
+			w.storeScalar(ins.Dst)
+			return
+		}
+		isUns := env.IsUnsigned(aty)
+		w.pushScalar(ins.A)
+		w.pushScalar(ins.B)
+		isCmp := false
+		if ins.Aux == golex.TokPlus { w.bEmit(WOpI64Add) } else if ins.Aux == golex.TokMinus { w.bEmit(WOpI64Sub) } else if ins.Aux == golex.TokStar { w.bEmit(WOpI64Mul) } else if ins.Aux == golex.TokSlash {
+			if isUns { w.bEmit(WOpI64DivU) } else { w.bEmit(WOpI64DivS) }
+		} else if ins.Aux == golex.TokPercent {
+			if isUns { w.bEmit(WOpI64RemU) } else { w.bEmit(WOpI64RemS) }
+		} else if ins.Aux == golex.TokAmp { w.bEmit(WOpI64And) } else if ins.Aux == golex.TokPipe { w.bEmit(WOpI64Or) } else if ins.Aux == golex.TokCaret { w.bEmit(WOpI64Xor) } else if ins.Aux == golex.TokAmpCaret {
+			w.bI64(-1); w.bEmit(WOpI64Xor); w.bEmit(WOpI64And)
+		} else if ins.Aux == golex.TokShl { w.bEmit(WOpI64Shl) } else if ins.Aux == golex.TokShr {
+			if isUns { w.bEmit(WOpI64ShrU) } else { w.bEmit(WOpI64ShrS) }
+		} else if ins.Aux == golex.TokEqEq { w.bEmit(WOpI64Eq); isCmp = true } else if ins.Aux == golex.TokNotEq { w.bEmit(WOpI64Ne); isCmp = true } else if ins.Aux == golex.TokLt {
+			if isUns { w.bEmit(WOpI64LtU) } else { w.bEmit(WOpI64LtS) }; isCmp = true
+		} else if ins.Aux == golex.TokLe {
+			if isUns { w.bEmit(WOpI64LeU) } else { w.bEmit(WOpI64LeS) }; isCmp = true
+		} else if ins.Aux == golex.TokGt {
+			if isUns { w.bEmit(WOpI64GtU) } else { w.bEmit(WOpI64GtS) }; isCmp = true
+		} else if ins.Aux == golex.TokGe {
+			if isUns { w.bEmit(WOpI64GeU) } else { w.bEmit(WOpI64GeS) }; isCmp = true
+		}
+		if isCmp {
+			w.bEmit(WOpI64ExtI32U)
+		} else if env.IsInt(ins.Type) && env.SizeOf(ins.Type) < 8 {
+			w.emitNarrow(env.SizeOf(ins.Type), env.IsUnsigned(ins.Type))
+		}
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpStrConcat {
+		w.loadStrToAB(p, ins.A)
+		w.bLGet(WLTmpI64A); w.bLSet(WLTmpI64D)
+		w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64E)
+		w.loadStrToAB(p, ins.B)
+		w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64E); w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64B)
+		w.bCall(WFnStrConcat); w.bLSet(WLTmpI64F)
+		off := w.ensureValSlot(ins.Dst, 16)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64F); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64E); w.bLGet(WLTmpI64B); w.bEmit(WOpI64Add); w.bMemOp(WOpI64Store, 3, off+8)
+		return
+	}
+	if op == gomir.OpStrCmp {
+		w.loadStrToAB(p, ins.A)
+		w.bLGet(WLTmpI64A); w.bLSet(WLTmpI64D)
+		w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64E)
+		w.loadStrToAB(p, ins.B)
+		w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64E); w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64B)
+		w.bCall(WFnStrCmp)
+		w.bI64(0)
+		if ins.Aux == golex.TokEqEq { w.bEmit(WOpI64Eq) } else if ins.Aux == golex.TokNotEq { w.bEmit(WOpI64Ne) } else if ins.Aux == golex.TokLt { w.bEmit(WOpI64LtS) } else if ins.Aux == golex.TokLe { w.bEmit(WOpI64LeS) } else if ins.Aux == golex.TokGt { w.bEmit(WOpI64GtS) } else { w.bEmit(WOpI64GeS) }
+		w.bEmit(WOpI64ExtI32U)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpStrToBytes {
+		uDst := env.Under(ins.Type)
+		isRunes := uDst != 0 && env.Types[uDst].Kind == gotype.TKSlice && env.SizeOf(env.Types[uDst].A) == 4
+		w.loadStrToAB(p, ins.A) // A=ptr, B=len
+		if isRunes {
+			w.bLGet(WLTmpI64A); w.bLSet(WLTmpI64D) // p
+			w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64E) // l
+			w.bLGet(WLTmpI64E); w.bI64(2); w.bEmit(WOpI64Shl); w.bCall(WFnAlloc); w.bLSet(WLTmpI64F) // buf
+			w.bI32(0); w.bLSet(WLTmpI32A) // idx
+			w.bI32(0); w.bLSet(WLTmpI32B) // cnt
+			w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+			w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+			w.bLGet(WLTmpI32A); w.bEmit(WOpI64ExtI32U); w.bLGet(WLTmpI64E); w.bEmit(WOpI64GeS); w.bEmit(WOpBrIf); w.bUleb(1)
+			w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64E); w.bLGet(WLTmpI32A); w.bEmit(WOpI64ExtI32U)
+			w.bCall(WFnUtf8Next); w.bLSet(WLTmpI64C) // rune
+			w.bLGet(WLTmpI64F); w.bEmit(WOpI32WrapI64)
+			w.bLGet(WLTmpI32B); w.bI32(2); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Add)
+			w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store32, 2, 0)
+			w.bLGet(WLTmpI32B); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32B)
+			w.bLGet(WLTmpI32A); w.bI32(i32(WasmScratchAux)); w.bMemOp(WOpI64Load, 3, 0); w.bEmit(WOpI32WrapI64); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32A)
+			w.bEmit(WOpBr); w.bUleb(0)
+			w.bEmit(WOpEnd)
+			w.bEmit(WOpEnd)
+			off := w.ensureValSlot(ins.Dst, 24)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64F); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI32B); w.bEmit(WOpI64ExtI32U); w.bMemOp(WOpI64Store, 3, off+8)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64E); w.bMemOp(WOpI64Store, 3, off+16)
+			return
+		}
+		w.bLGet(WLTmpI64B); w.bCall(WFnAlloc); w.bLSet(WLTmpI64C)
+		w.bLGet(WLTmpI64C); w.bEmit(WOpI32WrapI64)
+		w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64)
+		w.bLGet(WLTmpI64B); w.bEmit(WOpI32WrapI64)
+		w.bCall(WFnMemCopy)
+		off := w.ensureValSlot(ins.Dst, 24)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+16)
+		return
+	}
+	if op == gomir.OpBytesToStr {
+		uSrc := env.Under(mir.ValType[ins.A])
+		isRunes := uSrc != 0 && env.Types[uSrc].Kind == gotype.TKSlice && env.SizeOf(env.Types[uSrc].A) == 4
+		w.loadSliceToABC(ins.A)
+		if isRunes {
+			w.bLGet(WLTmpI64A); w.bLSet(WLTmpI64D) // ptr
+			w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64E) // len
+			w.bLGet(WLTmpI64E); w.bI64(2); w.bEmit(WOpI64Shl); w.bCall(WFnAlloc); w.bLSet(WLTmpI64F) // buf
+			w.bI32(0); w.bLSet(WLTmpI32A) // idx
+			w.bI32(0); w.bLSet(WLTmpI32B) // outPos
+			w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+			w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+			w.bLGet(WLTmpI32A); w.bEmit(WOpI64ExtI32U); w.bLGet(WLTmpI64E); w.bEmit(WOpI64GeS); w.bEmit(WOpBrIf); w.bUleb(1)
+			w.bLGet(WLTmpI64D); w.bEmit(WOpI32WrapI64); w.bLGet(WLTmpI32A); w.bI32(2); w.bEmit(WOpI32Shl); w.bEmit(WOpI32Add)
+			w.bMemOp(WOpI64Load32S, 2, 0); w.bLSet(WLTmpI64C) // rune r
+			// Invalid runes -> 0xFFFD
+			w.bLGet(WLTmpI64C); w.bI64(0); w.bEmit(WOpI64LtS)
+			w.bLGet(WLTmpI64C); w.bI64(0x10FFFF); w.bEmit(WOpI64GtS); w.bEmit(WOpI32Or)
+			w.bLGet(WLTmpI64C); w.bI64(0xD800); w.bEmit(WOpI64GeS)
+			w.bLGet(WLTmpI64C); w.bI64(0xDFFF); w.bEmit(WOpI64LeS); w.bEmit(WOpI32And); w.bEmit(WOpI32Or)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(0xFFFD); w.bLSet(WLTmpI64C); w.bEmit(WOpEnd)
+			w.bLGet(WLTmpI64F); w.bEmit(WOpI32WrapI64); w.bLGet(WLTmpI32B); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32C)
+			w.bLGet(WLTmpI64C); w.bI64(0x80); w.bEmit(WOpI64LtS)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store8, 0, 0)
+			w.bLGet(WLTmpI32B); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32B)
+			w.bEmit(WOpElse)
+			w.bLGet(WLTmpI64C); w.bI64(0x800); w.bEmit(WOpI64LtS)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(6); w.bEmit(WOpI64ShrU); w.bI64(0xC0); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 0)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(0x3F); w.bEmit(WOpI64And); w.bI64(0x80); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 1)
+			w.bLGet(WLTmpI32B); w.bI32(2); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32B)
+			w.bEmit(WOpElse)
+			w.bLGet(WLTmpI64C); w.bI64(0x10000); w.bEmit(WOpI64LtS)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(12); w.bEmit(WOpI64ShrU); w.bI64(0xE0); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 0)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(6); w.bEmit(WOpI64ShrU); w.bI64(0x3F); w.bEmit(WOpI64And); w.bI64(0x80); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 1)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(0x3F); w.bEmit(WOpI64And); w.bI64(0x80); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 2)
+			w.bLGet(WLTmpI32B); w.bI32(3); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32B)
+			w.bEmit(WOpElse)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(18); w.bEmit(WOpI64ShrU); w.bI64(0xF0); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 0)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(12); w.bEmit(WOpI64ShrU); w.bI64(0x3F); w.bEmit(WOpI64And); w.bI64(0x80); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 1)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(6); w.bEmit(WOpI64ShrU); w.bI64(0x3F); w.bEmit(WOpI64And); w.bI64(0x80); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 2)
+			w.bLGet(WLTmpI32C); w.bLGet(WLTmpI64C); w.bI64(0x3F); w.bEmit(WOpI64And); w.bI64(0x80); w.bEmit(WOpI64Or); w.bMemOp(WOpI64Store8, 0, 3)
+			w.bLGet(WLTmpI32B); w.bI32(4); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32B)
+			w.bEmit(WOpEnd)
+			w.bEmit(WOpEnd)
+			w.bEmit(WOpEnd)
+			w.bLGet(WLTmpI32A); w.bI32(1); w.bEmit(WOpI32Add); w.bLSet(WLTmpI32A)
+			w.bEmit(WOpBr); w.bUleb(0)
+			w.bEmit(WOpEnd)
+			w.bEmit(WOpEnd)
+			off := w.ensureValSlot(ins.Dst, 16)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64F); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI32B); w.bEmit(WOpI64ExtI32U); w.bMemOp(WOpI64Store, 3, off+8)
+			return
+		}
+		w.bLGet(WLTmpI64B); w.bCall(WFnAlloc); w.bLSet(WLTmpI64D)
+		w.bLGet(WLTmpI64D); w.bEmit(WOpI32WrapI64)
+		w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64)
+		w.bLGet(WLTmpI64B); w.bEmit(WOpI32WrapI64)
+		w.bCall(WFnMemCopy)
+		off := w.ensureValSlot(ins.Dst, 16)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64D); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		return
+	}
+	if op == gomir.OpMakeStr {
+		off := w.ensureValSlot(ins.Dst, 16)
+		w.pushScalar(ins.A); w.bLSet(WLTmpI64A)
+		w.pushScalar(ins.B); w.bLSet(WLTmpI64B)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		return
+	}
+	if op == gomir.OpMakeSlice {
+		off := w.ensureValSlot(ins.Dst, 24)
+		w.pushScalar(ins.A); w.bLSet(WLTmpI64A)
+		w.pushScalar(ins.B); w.bLSet(WLTmpI64B)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+16)
+		return
+	}
+	if op == gomir.OpDataPtr {
+		if env.IsString(mir.ValType[ins.A]) {
+			w.loadStrToAB(p, ins.A)
+		} else {
+			w.loadSliceToABC(ins.A)
+		}
+		w.bLGet(WLTmpI64A)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpUtf8Next {
+		w.loadStrToAB(p, ins.A)
+		w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64B); w.pushScalar(ins.B)
+		w.bCall(WFnUtf8Next)
+		w.storeScalar(ins.Dst)
+		w.bI32(i32(WasmScratchAux)); w.bMemOp(WOpI64Load, 3, 0)
+		w.storeScalar(ins.Dst + 1)
+		return
+	}
+	if op == gomir.OpIfaceBox {
+		srcTy := ins.B
+		off := w.ensureValSlot(ins.Dst, 16)
+		if srcTy == gotype.TYUntypedNil || srcTy == 0 {
+			w.bLGet(WLFP); w.bI64(0); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bI64(0); w.bMemOp(WOpI64Store, 3, off+8)
+		} else if env.SizeOf(srcTy) > 8 {
+			sz := env.SizeOf(srcTy)
+			w.bI64(i64(sz)); w.bCall(WFnAlloc); w.bLTee(WLTmpI64D)
+			w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+			w.storeValToMem(p, env, WLTmpI32A, 0, srcTy, ins.A)
+			w.bLGet(WLFP); w.bI64(i64(srcTy)); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64D); w.bMemOp(WOpI64Store, 3, off+8)
+		} else {
+			w.pushScalar(ins.A); w.bLSet(WLTmpI64A)
+			w.bLGet(WLFP); w.bI64(i64(srcTy)); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off+8)
+		}
+		return
+	}
+	if op == gomir.OpIfaceCmp {
+		w.loadPairToAB(ins.A)
+		if ins.C == 1 {
+			w.bLGet(WLTmpI64A); w.bI64(0)
+			if ins.Aux == golex.TokEqEq { w.bEmit(WOpI64Eq) } else { w.bEmit(WOpI64Ne) }
+			w.bEmit(WOpI64ExtI32U)
+		} else {
+			w.bLGet(WLTmpI64A); w.bLSet(WLTmpI64D)
+			w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64E)
+			w.loadPairToAB(ins.B)
+			w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64A); w.bEmit(WOpI64Eq)
+			w.bLGet(WLTmpI64E); w.bLGet(WLTmpI64B); w.bEmit(WOpI64Eq)
+			w.bEmit(WOpI32And)
+			if ins.Aux != golex.TokEqEq { w.bEmit(WOpI32Eqz) }
+			w.bEmit(WOpI64ExtI32U)
+		}
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpTypeAssert {
+		tgtTy := ins.Type
+		w.loadPairToAB(ins.A) // A=typeID, B=data
+		if env.IsIface(tgtTy) {
+			var impls [32]u32
+			nImpl := env.GetMatchingIfaceImpls(tgtTy, impls[:])
+			w.bI32(0); w.bLSet(WLTmpI32A) // matched = 0
+			for k := usize(0); k < nImpl; k++ {
+				w.bLGet(WLTmpI64A); w.bI64(i64(impls[k])); w.bEmit(WOpI64Eq)
+				w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI32(1); w.bLSet(WLTmpI32A); w.bEmit(WOpEnd)
+			}
+			off := w.ensureValSlot(ins.Dst, 16)
+			w.bLGet(WLTmpI32A)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+			w.bI64(1); w.storeScalar(ins.Dst + 1)
+			w.bEmit(WOpElse)
+			w.bLGet(WLFP); w.bI64(0); w.bMemOp(WOpI64Store, 3, off)
+			w.bLGet(WLFP); w.bI64(0); w.bMemOp(WOpI64Store, 3, off+8)
+			w.bI64(0); w.storeScalar(ins.Dst + 1)
+			w.bEmit(WOpEnd)
+			return
+		}
+		w.bLGet(WLTmpI64A); w.bI64(i64(tgtTy)); w.bEmit(WOpI64Eq)
+		w.bEmit(WOpIf); w.bEmit(WasmVoid)
+		if env.SizeOf(tgtTy) > 8 {
+			w.bLGet(WLTmpI64B); w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+			w.loadValFromMem(env, ins.Dst, WLTmpI32A, 0, tgtTy)
+		} else {
+			w.bLGet(WLTmpI64B); w.storeScalar(ins.Dst)
+		}
+		w.bI64(1); w.storeScalar(ins.Dst + 1)
+		w.bEmit(WOpElse)
+		sz := env.SizeOf(tgtTy)
+		if sz < 8 { sz = 8 }
+		doff := w.ensureValSlot(ins.Dst, sz)
+		w.bLGet(WLFP); w.bI32(i32(doff)); w.bEmit(WOpI32Add); w.bI32(i32(sz)); w.bCall(WFnMemZero)
+		w.bI64(0); w.storeScalar(ins.Dst + 1)
+		w.bEmit(WOpEnd)
+		return
+	}
+	if op == gomir.OpMapNew {
+		w.bI64(i64(ins.Aux)); w.bCall(WFnMapNew)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpMapGet {
+		w.pushScalar(ins.A); w.bLSet(WLTmpI64D)
+		if ins.Aux == 1 {
+			w.loadStrToAB(p, ins.B)
+		} else {
+			w.pushScalar(ins.B); w.bLSet(WLTmpI64A)
+			w.bI64(0); w.bLSet(WLTmpI64B)
+		}
+		w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64B)
+		w.bCall(WFnMapGet); w.bLSet(WLTmpI64E)
+		w.bI32(i32(WasmScratchAux)); w.bMemOp(WOpI64Load, 3, 0); w.bLSet(WLTmpI64F)
+		w.bLGet(WLTmpI64F); w.storeScalar(ins.Dst + 1)
+		vty := ins.Type
+		vsz := env.SizeOf(vty)
+		if vsz > 8 {
+			doff := w.ensureValSlot(ins.Dst, vsz)
+			w.bLGet(WLTmpI64F); w.bI64(0); w.bEmit(WOpI64Ne)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bLGet(WLTmpI64E); w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+			w.loadValFromMem(env, ins.Dst, WLTmpI32A, 0, vty)
+			w.bEmit(WOpElse)
+			w.bLGet(WLFP); w.bI32(i32(doff)); w.bEmit(WOpI32Add); w.bI32(i32(vsz)); w.bCall(WFnMemZero)
+			w.bEmit(WOpEnd)
+		} else {
+			w.bLGet(WLTmpI64E); w.storeScalar(ins.Dst)
+		}
+		return
+	}
+	if op == gomir.OpMapSet {
+		// Evaluate value FIRST so storeValToMem never clobbers WLTmpI64A/B key regs!
+		vty := ins.Type
+		vsz := env.SizeOf(vty)
+		if vsz > 8 {
+			w.bI64(i64(vsz)); w.bCall(WFnAlloc); w.bLTee(WLTmpI64E)
+			w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+			w.storeValToMem(p, env, WLTmpI32A, 0, vty, ins.C)
+		} else {
+			w.pushScalar(ins.C); w.bLSet(WLTmpI64E)
+		}
+		w.pushScalar(ins.A); w.bLSet(WLTmpI64D)
+		if ins.Aux == 1 {
+			w.loadStrToAB(p, ins.B)
+		} else {
+			w.pushScalar(ins.B); w.bLSet(WLTmpI64A)
+			w.bI64(0); w.bLSet(WLTmpI64B)
+		}
+		w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64B); w.bLGet(WLTmpI64E)
+		w.bCall(WFnMapSet)
+		return
+	}
+	if op == gomir.OpMapDel {
+		w.pushScalar(ins.A); w.bLSet(WLTmpI64D)
+		if ins.Aux == 1 {
+			w.loadStrToAB(p, ins.B)
+		} else {
+			w.pushScalar(ins.B); w.bLSet(WLTmpI64A)
+			w.bI64(0); w.bLSet(WLTmpI64B)
+		}
+		w.bLGet(WLTmpI64D); w.bLGet(WLTmpI64A); w.bLGet(WLTmpI64B)
+		w.bCall(WFnMapDel); w.bEmit(WOpDrop)
+		return
+	}
+	if op == gomir.OpMapIterLen {
+		w.pushScalar(ins.A); w.bLTee(WLTmpI64A)
+		w.bI64(0); w.bEmit(WOpI64Ne)
+		w.bEmit(WOpIf); w.bEmit(WasmValI64)
+		w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64); w.bMemOp(WOpI64Load, 3, 8)
+		w.bEmit(WOpElse)
+		w.bI64(0)
+		w.bEmit(WOpEnd)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpMapIterEnt {
+		w.pushScalar(ins.A); w.bEmit(WOpI32WrapI64); w.bMemOp(WOpI64Load, 3, 0); w.bEmit(WOpI32WrapI64)
+		w.pushScalar(ins.B); w.bEmit(WOpI32WrapI64); w.bI32(5); w.bEmit(WOpI32Shl)
+		w.bEmit(WOpI32Add); w.bLTee(WLTmpI32A)
+		w.bMemOp(WOpI64Load, 3, 0); w.bI64(1); w.bEmit(WOpI64Eq)
+		w.bEmit(WOpIf); w.bEmit(WasmVoid)
+		if ins.Aux == 1 {
+			ko := w.ensureValSlot(ins.C, 16)
+			w.bLGet(WLFP); w.bLGet(WLTmpI32A); w.bMemOp(WOpI64Load, 3, 8); w.bMemOp(WOpI64Store, 3, ko)
+			w.bLGet(WLFP); w.bLGet(WLTmpI32A); w.bMemOp(WOpI64Load, 3, 16); w.bMemOp(WOpI64Store, 3, ko+8)
+		} else {
+			w.bLGet(WLTmpI32A); w.bMemOp(WOpI64Load, 3, 8); w.storeScalar(ins.C)
+		}
+		vty := mir.ValType[ins.C+1]
+		if env.SizeOf(vty) > 8 {
+			w.bLGet(WLTmpI32A); w.bMemOp(WOpI64Load, 3, 24); w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32B)
+			w.loadValFromMem(env, ins.C+1, WLTmpI32B, 0, vty)
+		} else {
+			w.bLGet(WLTmpI32A); w.bMemOp(WOpI64Load, 3, 24); w.storeScalar(ins.C + 1)
+		}
+		w.bI64(1); w.storeScalar(ins.Dst)
+		w.bEmit(WOpElse)
+		w.bI64(0); w.storeScalar(ins.Dst)
+		w.bEmit(WOpEnd)
+		return
+	}
+	if op == gomir.OpLoadEnv {
+		w.bLGet(WLEnvPtr)
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if op == gomir.OpMakeClosure {
+		tidx := w.SymTableIdx[ins.A]
+		off := w.ensureValSlot(ins.Dst, 16)
+		w.bLGet(WLFP); w.bI64(i64(tidx)); w.bMemOp(WOpI64Store, 3, off)
+		if ins.B != 0 {
+			w.pushScalar(ins.B); w.bLSet(WLTmpI64A)
+		} else {
+			w.bI64(0); w.bLSet(WLTmpI64A)
+		}
+		w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off+8)
+		return
+	}
+	if op == gomir.OpBuiltin {
+		w.emitBuiltin(p, env, mir, ins)
+		return
+	}
+	if op == gomir.OpFmtCall {
+		w.emitFmtCall(p, env, mir, ins)
+		return
+	}
+	if op == gomir.OpCall {
+		w.emitCall(p, tr, env, mir, ins)
+		return
+	}
+	if op == gomir.OpCallIndirect {
+		w.emitCallIndirect(p, env, mir, ins)
+		return
+	}
+	if op == gomir.OpIfaceCall {
+		w.emitIfaceCall(p, tr, env, mir, ins)
+		return
+	}
+	if op == gomir.OpReturn {
+		var sigT gotype.Type
+		hasSig := fn.SymID != 0 && env.Syms[fn.SymID].TypeID != 0
+		if hasSig { sigT = env.Types[env.Syms[fn.SymID].TypeID] }
+		retAux := ins.Aux & 127
+		if retAux == 1 && ins.A != 0 {
+			rty := mir.ValType[ins.A]
+			if hasSig && sigT.D >= 1 { rty = env.TypeList[sigT.C] }
+			w.bI32(i32(WasmMultiRetAddr)); w.bLSet(WLTmpI32A)
+			w.storeValToMem(p, env, WLTmpI32A, 0, rty, ins.A)
+		} else if retAux >= 2 {
+			var rvs [8]u32
+			rc := u32(retAux)
+			if rc > 8 { rc = 8 }
+			if retAux >= 4 {
+				for rk := u32(0); rk < rc; rk++ { rvs[rk] = mir.Args[ins.A+rk] }
+			} else {
+				rvs[0] = ins.A; rvs[1] = ins.B; rvs[2] = ins.C
+			}
+			for rk := u32(0); rk < rc; rk++ {
+				rty := mir.ValType[rvs[rk]]
+				if hasSig && rk < sigT.D { rty = env.TypeList[sigT.C+rk] }
+				w.bI32(i32(WasmMultiRetAddr + rk*64)); w.bLSet(WLTmpI32A)
+				w.storeValToMem(p, env, WLTmpI32A, 0, rty, rvs[rk])
+			}
+		}
+		if (ins.Aux & 128) == 0 && (w.DeferCnt > 0 || w.HasDynDefer) {
+			w.emitDefers(p, tr, env)
+		}
+		w.emitEpilogueReturn()
+		return
+	}
+	if !singleBlock {
+		if op == gomir.OpJump {
+			w.bI32(i32(ins.A - fn.BlockStart))
+			w.bLSet(WLPC)
+			return
+		}
+		if op == gomir.OpBranch {
+			w.pushScalar(ins.A); w.bI64(0); w.bEmit(WOpI64Ne)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bI32(i32(ins.B - fn.BlockStart)); w.bLSet(WLPC)
+			w.bEmit(WOpElse)
+			w.bI32(i32(ins.C - fn.BlockStart)); w.bLSet(WLPC)
+			w.bEmit(WOpEnd)
+			return
+		}
+	}
+}
+
+func (w *WasmState) emitBuiltin(p const *gopool.Pool, env const *gotype.TypeEnv, mir const *gomir.Program, ins gomir.Inst) {
+	bi := ins.Aux
+	if bi == gotype.BiPanic {
+		w.bEmit(WOpUnreachable)
+		return
+	}
+	if bi == gotype.BiRecover {
+		off := w.ensureValSlot(ins.Dst, 16)
+		w.bLGet(WLFP); w.bI64(0); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(WLFP); w.bI64(0); w.bMemOp(WOpI64Store, 3, off+8)
+		return
+	}
+	if bi == gotype.BiCopy && ins.C == 2 {
+		dstV := mir.Args[ins.B]
+		srcV := mir.Args[ins.B+1]
+		dstTy := mir.ValType[dstV]
+		srcTy := ins.A
+		if srcTy == 0 { srcTy = mir.ValType[srcV] }
+		var elemSz u32 = 1
+		uDst := env.Under(dstTy)
+		if uDst != 0 && env.Types[uDst].Kind == gotype.TKSlice {
+			elemSz = env.SizeOf(env.Types[uDst].A)
+		}
+		w.loadSliceToABC(dstV)
+		w.bLGet(WLTmpI64A); w.bLSet(WLTmpI64D) // dstPtr
+		w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64E) // dstLen
+		if env.IsString(srcTy) {
+			w.loadStrToAB(p, srcV)
+		} else {
+			w.loadSliceToABC(srcV)
+		}
+		// n = min(dstLen, srcLen) -> WLTmpI64F
+		w.bLGet(WLTmpI64E); w.bLGet(WLTmpI64B); w.bEmit(WOpI64LtS)
+		w.bEmit(WOpIf); w.bEmit(WasmValI64); w.bLGet(WLTmpI64E)
+		w.bEmit(WOpElse); w.bLGet(WLTmpI64B); w.bEmit(WOpEnd)
+		w.bLSet(WLTmpI64F)
+		w.bLGet(WLTmpI64D); w.bEmit(WOpI32WrapI64)
+		w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64)
+		w.bLGet(WLTmpI64F)
+		if elemSz != 1 { w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul) }
+		w.bEmit(WOpI32WrapI64)
+		w.bCall(WFnMemCopy)
+		w.bLGet(WLTmpI64F); w.storeScalar(ins.Dst)
+		return
+	}
+	if bi == gotype.BiLen && ins.C == 1 {
+		av := mir.Args[ins.B]
+		at := ins.A
+		if at == 0 { at = mir.ValType[av] }
+		ua := env.Under(at)
+		if ua != 0 && env.Types[ua].Kind == gotype.TKArray {
+			w.bI64(i64(env.Types[ua].B))
+		} else if ua != 0 && env.Types[ua].Kind == gotype.TKPtr && env.Types[env.Under(env.Types[ua].A)].Kind == gotype.TKArray {
+			w.bI64(i64(env.Types[env.Under(env.Types[ua].A)].B))
+		} else if ua != 0 && env.Types[ua].Kind == gotype.TKMap {
+			w.pushScalar(av); w.bLTee(WLTmpI64A); w.bI64(0); w.bEmit(WOpI64Ne)
+			w.bEmit(WOpIf); w.bEmit(WasmValI64)
+			w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64); w.bMemOp(WOpI64Load, 3, 16)
+			w.bEmit(WOpElse); w.bI64(0); w.bEmit(WOpEnd)
+		} else if env.IsString(at) {
+			w.loadStrToAB(p, av); w.bLGet(WLTmpI64B)
+		} else {
+			w.loadSliceToABC(av); w.bLGet(WLTmpI64B)
+		}
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if bi == gotype.BiCap && ins.C == 1 {
+		av := mir.Args[ins.B]
+		at := ins.A
+		if at == 0 { at = mir.ValType[av] }
+		ua := env.Under(at)
+		if ua != 0 && env.Types[ua].Kind == gotype.TKArray {
+			w.bI64(i64(env.Types[ua].B))
+		} else if ua != 0 && env.Types[ua].Kind == gotype.TKPtr && env.Types[env.Under(env.Types[ua].A)].Kind == gotype.TKArray {
+			w.bI64(i64(env.Types[env.Under(env.Types[ua].A)].B))
+		} else {
+			w.loadSliceToABC(av); w.bLGet(WLTmpI64C)
+		}
+		w.storeScalar(ins.Dst)
+		return
+	}
+	if bi == gotype.BiMake && ins.C >= 2 {
+		slTy := ins.Type
+		elemSz := env.SizeOf(env.Types[env.Under(slTy)].A)
+		w.pushScalar(mir.Args[ins.B]); w.bLSet(WLTmpI64B)   // len
+		w.pushScalar(mir.Args[ins.B+1]); w.bLSet(WLTmpI64C) // cap
+		w.bLGet(WLTmpI64C); w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul); w.bCall(WFnAlloc); w.bLSet(WLTmpI64A)
+		off := w.ensureValSlot(ins.Dst, 24)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, off)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, off+8)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store, 3, off+16)
+		return
+	}
+	if bi == gotype.BiAppend && ins.C >= 2 {
+		slTy := ins.Type
+		elemTy := env.Types[env.Under(slTy)].A
+		elemSz := env.SizeOf(elemTy)
+		slOff := w.ensureValSlot(ins.Dst, 24)
+		w.loadSliceToABC(mir.Args[ins.B])
+		w.bLGet(WLFP); w.bLGet(WLTmpI64A); w.bMemOp(WOpI64Store, 3, slOff)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64B); w.bMemOp(WOpI64Store, 3, slOff+8)
+		w.bLGet(WLFP); w.bLGet(WLTmpI64C); w.bMemOp(WOpI64Store, 3, slOff+16)
+		for k := u32(1); k < ins.C; k++ {
+			// if len >= cap -> grow 2x (min 4)
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff+8)
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff+16)
+			w.bEmit(WOpI64GeS)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff+16); w.bI64(1); w.bEmit(WOpI64Shl); w.bLTee(WLTmpI64D)
+			w.bI64(4); w.bEmit(WOpI64LtS)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid); w.bI64(4); w.bLSet(WLTmpI64D); w.bEmit(WOpEnd)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64D); w.bMemOp(WOpI64Store, 3, slOff+16)
+			w.bLGet(WLTmpI64D); w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul); w.bCall(WFnAlloc); w.bLSet(WLTmpI64E)
+			w.bLGet(WLTmpI64E); w.bEmit(WOpI32WrapI64)
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff); w.bEmit(WOpI32WrapI64)
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff+8); w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul); w.bEmit(WOpI32WrapI64)
+			w.bCall(WFnMemCopy)
+			w.bLGet(WLFP); w.bLGet(WLTmpI64E); w.bMemOp(WOpI64Store, 3, slOff)
+			w.bEmit(WOpEnd)
+			// elemAddr = ptr + len*elemSz
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff)
+			w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff+8); w.bI64(i64(elemSz)); w.bEmit(WOpI64Mul)
+			w.bEmit(WOpI64Add); w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+			w.storeValToMem(p, env, WLTmpI32A, 0, elemTy, mir.Args[ins.B+k])
+			w.bLGet(WLFP); w.bLGet(WLFP); w.bMemOp(WOpI64Load, 3, slOff+8); w.bI64(1); w.bEmit(WOpI64Add); w.bMemOp(WOpI64Store, 3, slOff+8)
+		}
+		return
+	}
+}
+
+func (w *WasmState) emitFmtCall(p const *gopool.Pool, env const *gotype.TypeEnv, mir const *gomir.Program, ins gomir.Inst) {
+	if ins.Aux == 0 || ins.Aux == 1 {
+		withNL := ins.Aux == 0
+		spRo := w.addRoBytes(const []byte(" "))
+		nlRo := w.addRoBytes(const []byte("\n"))
+		for i := u32(0); i < ins.C; i++ {
+			if i > 0 && withNL {
+				w.bI32(i32(spRo)); w.bI32(1); w.bCall(WFnWriteStdout)
+			}
+			w.emitPrintVal(p, env, mir, mir.Args[ins.B+i])
+		}
+		if withNL {
+			w.bI32(i32(nlRo)); w.bI32(1); w.bCall(WFnWriteStdout)
+		}
+		return
+	}
+	if ins.C == 0 { return }
+	fv := mir.Args[ins.B]
+	fstrID := w.ValStr[w.vIdx(fv)]
+	if fstrID == 0 { return }
+	fstr := p.StrSlice(fstrID)
+	argIdx := u32(1)
+	litStart := usize(0)
+	i := usize(0)
+	for step := usize(0); step <= len(fstr) && i < len(fstr); step++ {
+		if fstr[i] != '%' || i+1 >= len(fstr) {
+			i++
+			continue
+		}
+		if i > litStart {
+			ro := w.addRoBytes(fstr[litStart:i])
+			w.bI32(i32(ro)); w.bI32(i32(i - litStart)); w.bCall(WFnWriteStdout)
+		}
+		verb := fstr[i+1]
+		i += 2
+		litStart = i
+		if verb == '%' {
+			ro := w.addRoBytes(const []byte("%"))
+			w.bI32(i32(ro)); w.bI32(1); w.bCall(WFnWriteStdout)
+			continue
+		}
+		if argIdx >= ins.C { continue }
+		av := mir.Args[ins.B+argIdx]
+		argIdx++
+		if verb == 'x' || verb == 'X' {
+			w.pushScalar(av); w.bCall(WFnPrintHex)
+		} else if verb == 'c' {
+			w.bI32(i32(WasmFmtBufAddr))
+			w.pushScalar(av); w.bEmit(WOpI32WrapI64)
+			w.bMemOp(WOpI32Store8, 0, 0)
+			w.bI32(i32(WasmFmtBufAddr)); w.bI32(1); w.bCall(WFnWriteStdout)
+		} else {
+			w.emitPrintVal(p, env, mir, av)
+		}
+	}
+	if i > litStart {
+		ro := w.addRoBytes(fstr[litStart:i])
+		w.bI32(i32(ro)); w.bI32(i32(i - litStart)); w.bCall(WFnWriteStdout)
+	}
+}
+
+func (w *WasmState) emitCall(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, ins gomir.Inst) {
+	cs := ins.A
+	if cs == 0 || env.Syms[cs].Kind != gotype.SymFunc || w.SymFuncIdx[cs] == 0 {
+		return
+	}
+	isMeth := (env.Syms[cs].Flags & 8) != 0
+	sigT := env.Types[env.Syms[cs].TypeID]
+	fnDecl := tr.Nodes[env.Syms[cs].DeclNode]
+	var argOffs [33]u32
+	var argTys [33]u32
+	var totalArg u32 = 0
+	aIdx := usize(0)
+	if isMeth && fnDecl.A != 0 {
+		rty := env.NodeType[fnDecl.A]
+		rsz := (env.SizeOf(rty) + 7) & ^u32(7)
+		if rsz < 8 { rsz = 8 }
+		argOffs[0] = 0
+		argTys[0] = rty
+		totalArg += rsz
+		aIdx = 1
+	}
+	for i := u32(0); i < sigT.B && aIdx < 33; i++ {
+		pty := env.TypeList[sigT.A+i]
+		psz := (env.SizeOf(pty) + 7) & ^u32(7)
+		if psz < 8 { psz = 8 }
+		argOffs[aIdx] = totalArg
+		argTys[aIdx] = pty
+		totalArg += psz
+		aIdx++
+	}
+	outBytes := (totalArg + 15) & ^u32(15)
+	if outBytes > 0 {
+		w.bGGet(WGlobSP); w.bI32(i32(outBytes)); w.bEmit(WOpI32Sub); w.bLTee(WLTmpI32B); w.bGSet(WGlobSP)
+		for i := u32(0); i < ins.C && usize(i) < aIdx; i++ {
+			w.storeValToMem(p, env, WLTmpI32B, argOffs[i], argTys[i], mir.Args[ins.B+i])
+		}
+		w.bLGet(WLTmpI32B)
+	} else {
+		w.bI32(0)
+	}
+	w.bI64(0) // envPtr = 0
+	w.bCall(w.SymFuncIdx[cs])
+	if outBytes > 0 {
+		w.bGGet(WGlobSP); w.bI32(i32(outBytes)); w.bEmit(WOpI32Add); w.bGSet(WGlobSP)
+	}
+	w.emitCallRetLoad(env, mir, ins, u32(ins.Aux))
+}
+
+func (w *WasmState) emitCallIndirect(p const *gopool.Pool, env const *gotype.TypeEnv, mir const *gomir.Program, ins gomir.Inst) {
+	sigTy := env.Under(mir.ValType[ins.A])
+	if sigTy == 0 || env.Types[sigTy].Kind != gotype.TKFunc { return }
+	sigT := env.Types[sigTy]
+	var argOffs [33]u32
+	var argTys [33]u32
+	var totalArg u32 = 0
+	aIdx := usize(0)
+	for i := u32(0); i < sigT.B && aIdx < 33; i++ {
+		pty := env.TypeList[sigT.A+i]
+		psz := (env.SizeOf(pty) + 7) & ^u32(7)
+		if psz < 8 { psz = 8 }
+		argOffs[aIdx] = totalArg
+		argTys[aIdx] = pty
+		totalArg += psz
+		aIdx++
+	}
+	outBytes := (totalArg + 15) & ^u32(15)
+	if outBytes > 0 {
+		w.bGGet(WGlobSP); w.bI32(i32(outBytes)); w.bEmit(WOpI32Sub); w.bLTee(WLTmpI32B); w.bGSet(WGlobSP)
+		for i := u32(0); i < ins.C && usize(i) < aIdx; i++ {
+			w.storeValToMem(p, env, WLTmpI32B, argOffs[i], argTys[i], mir.Args[ins.B+i])
+		}
+		w.bLGet(WLTmpI32B)
+	} else {
+		w.bI32(0)
+	}
+	w.loadPairToAB(ins.A) // A=tableIdx, B=envPtr
+	w.bLGet(WLTmpI64B)
+	w.bLGet(WLTmpI64A); w.bEmit(WOpI32WrapI64)
+	w.bEmit(WOpCallInd); w.bUleb(u64(WTyGoFunc)); w.bEmit(0)
+	if outBytes > 0 {
+		w.bGGet(WGlobSP); w.bI32(i32(outBytes)); w.bEmit(WOpI32Add); w.bGSet(WGlobSP)
+	}
+	w.emitCallRetLoad(env, mir, ins, u32(ins.Aux))
+}
+
+func (w *WasmState) emitIfaceConcreteCall(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, ins gomir.Inst, ct u32, msym u32, mSig gotype.Type) {
+	if w.SymFuncIdx[msym] == 0 { return }
+	mDecl := tr.Nodes[env.Syms[msym].DeclNode]
+	recvTy := env.Syms[msym].RecvType
+	if mDecl.A != 0 {
+		rsym := env.NodeSym[mDecl.A]
+		if rsym != 0 {
+			recvTy = env.Syms[rsym].TypeID
+		} else {
+			recvTy = env.NodeType[mDecl.A]
+		}
+	}
+	var argOffs [33]u32
+	var argTys [33]u32
+	rSzRaw := env.SizeOf(recvTy)
+	rsz := (rSzRaw + 7) & ^u32(7)
+	if rsz < 8 { rsz = 8 }
+	argOffs[0] = 0
+	argTys[0] = recvTy
+	totalArg := rsz
+	aIdx := usize(1)
+	for i := u32(0); i < mSig.B && aIdx < 33; i++ {
+		pty := env.TypeList[mSig.A+i]
+		psz := (env.SizeOf(pty) + 7) & ^u32(7)
+		if psz < 8 { psz = 8 }
+		argOffs[aIdx] = totalArg
+		argTys[aIdx] = pty
+		totalArg += psz
+		aIdx++
+	}
+	outBytes := (totalArg + 15) & ^u32(15)
+	w.bGGet(WGlobSP); w.bI32(i32(outBytes)); w.bEmit(WOpI32Sub); w.bLTee(WLTmpI32B); w.bGSet(WGlobSP)
+	// Store receiver from WLTmpI64E (boxed data word), matching mir_x64.fc exactly!
+	uRecv := env.Under(recvTy)
+	uCt := env.Under(ct)
+	if uRecv != 0 && env.Types[uRecv].Kind == gotype.TKPtr {
+		w.bLGet(WLTmpI32B); w.bLGet(WLTmpI64E); w.bMemOp(WOpI64Store, 3, 0)
+	} else if rSzRaw > 8 {
+		w.bLGet(WLTmpI32B); w.bLGet(WLTmpI64E); w.bEmit(WOpI32WrapI64); w.bI32(i32(rSzRaw)); w.bCall(WFnMemCopy)
+	} else if ct != 0 && uCt != 0 && env.Types[uCt].Kind == gotype.TKPtr {
+		w.bLGet(WLTmpI32B)
+		w.bLGet(WLTmpI64E); w.bEmit(WOpI32WrapI64)
+		if rSzRaw == 1 {
+			if env.IsUnsigned(recvTy) || recvTy == gotype.TYBool { w.bMemOp(WOpI64Load8U, 0, 0) } else { w.bMemOp(WOpI64Load8S, 0, 0) }
+		} else if rSzRaw == 2 {
+			if env.IsUnsigned(recvTy) { w.bMemOp(WOpI64Load16U, 1, 0) } else { w.bMemOp(WOpI64Load16S, 1, 0) }
+		} else if rSzRaw == 4 {
+			if env.IsUnsigned(recvTy) || env.IsFloat(recvTy) { w.bMemOp(WOpI64Load32U, 2, 0) } else { w.bMemOp(WOpI64Load32S, 2, 0) }
+		} else {
+			w.bMemOp(WOpI64Load, 3, 0)
+		}
+		w.bMemOp(WOpI64Store, 3, 0)
+	} else {
+		w.bLGet(WLTmpI32B); w.bLGet(WLTmpI64E); w.bMemOp(WOpI64Store, 3, 0)
+	}
+	for i := u32(0); i < u32(ins.Aux) && usize(i+1) < aIdx; i++ {
+		w.storeValToMem(p, env, WLTmpI32B, argOffs[i+1], argTys[i+1], mir.Args[ins.C+i])
+	}
+	w.bLGet(WLTmpI32B); w.bI64(0)
+	w.bCall(w.SymFuncIdx[msym])
+	w.bGGet(WGlobSP); w.bI32(i32(outBytes)); w.bEmit(WOpI32Add); w.bGSet(WGlobSP)
+	w.emitCallRetLoad(env, mir, ins, mSig.D)
+}
+
+func (w *WasmState) emitIfaceCall(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, ins gomir.Inst) {
+	ifaceTy := mir.ValType[ins.A]
+	methName := ins.B
+	var impls [32]u32
+	icnt := env.GetMatchingIfaceImpls(ifaceTy, impls[:])
+	w.loadPairToAB(ins.A)
+	w.bLGet(WLTmpI64A); w.bLSet(WLTmpI64D) // typeID
+	w.bLGet(WLTmpI64B); w.bLSet(WLTmpI64E) // dataWord
+	var devSym u32 = 0
+	if usize(ins.AstNode) < len(mir.NodeDevirtSym) {
+		devSym = mir.NodeDevirtSym[ins.AstNode]
+	}
+	if devSym != 0 && icnt == 1 {
+		mSig := env.Types[env.Syms[devSym].TypeID]
+		w.emitIfaceConcreteCall(p, tr, env, mir, ins, impls[0], devSym, mSig)
+		return
+	}
+	w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+	w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+	for k := usize(0); k < icnt; k++ {
+		ct := impls[k]
+		msym := env.LookupMethod(ct, methName)
+		if msym != 0 {
+			mSig := env.Types[env.Syms[msym].TypeID]
+			w.bLGet(WLTmpI64D); w.bI64(i64(ct)); w.bEmit(WOpI64Eq)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.emitIfaceConcreteCall(p, tr, env, mir, ins, ct, msym, mSig)
+			w.bEmit(WOpBr); w.bUleb(2) // break out of outer block
+			w.bEmit(WOpEnd)
+		} else {
+			embOff, _, found := env.FindEmbeddedIfaceForMethod(ct, methName)
+			if !found { continue }
+			w.bLGet(WLTmpI64D); w.bI64(i64(ct)); w.bEmit(WOpI64Eq)
+			w.bEmit(WOpIf); w.bEmit(WasmVoid)
+			w.bLGet(WLTmpI64E); w.bEmit(WOpI32WrapI64); w.bLSet(WLTmpI32A)
+			w.bLGet(WLTmpI32A); w.bMemOp(WOpI64Load, 3, embOff); w.bLSet(WLTmpI64D)
+			w.bLGet(WLTmpI32A); w.bMemOp(WOpI64Load, 3, embOff+8); w.bLSet(WLTmpI64E)
+			w.bEmit(WOpBr); w.bUleb(1) // re-dispatch loop
+			w.bEmit(WOpEnd)
+		}
+	}
+	w.bEmit(WOpBr); w.bUleb(1)
+	w.bEmit(WOpEnd)
+	w.bEmit(WOpEnd)
+}
+
+// ---------------------------------------------------------------------------
+// Function Compiler (pre-allocates shadow frame, emits single-block or PC-dispatch CFG)
+
+func (w *WasmState) compileGoFunc(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, fi u32) {
+	fn := mir.Funcs[fi]
+	// 1. Find [minV..maxV] MirVal range for fast per-function reset
+	var minV u32 = 0xFFFFFFFF
+	var maxV u32 = 0
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		pv := mir.ParamVals[fn.ParamStart+pi]
+		if pv != 0 {
+			if pv < minV { minV = pv }
+			if pv > maxV { maxV = pv }
+		}
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if ins.Dst != 0 {
+				if ins.Dst < minV { minV = ins.Dst }
+				if ins.Dst+8 > maxV { maxV = ins.Dst + 8 }
+			}
+			if ins.Op == gomir.OpMapIterEnt && ins.C != 0 {
+				if ins.C < minV { minV = ins.C }
+				if ins.C+2 > maxV { maxV = ins.C + 2 }
+			}
+		}
+	}
+	if minV == 0xFFFFFFFF { minV = 1 }
+	if usize(maxV) >= gomir.MaxVals { maxV = u32(gomir.MaxVals - 1) }
+	w.ValBase = minV
+	w.ValMax = maxV
+	w.FrameSz = 0
+	w.DeferCnt = 0
+	w.HasDynDefer = false
+	for i := minV; i <= maxV; i++ {
+		w.ValOff[i] = 0
+		w.ValConst[i] = false
+		w.ValStr[i] = 0
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			if mir.Insts[ii].Op == gomir.OpDefer && mir.Insts[ii].Aux == 1 {
+				w.HasDynDefer = true
+			}
+		}
+	}
+	if w.HasDynDefer {
+		w.DynDeferCntO = w.allocFrame(8)
+		w.DynDeferBufO = w.allocFrame(256)
+	}
+
+	// 2. Pre-allocate frame slots for all local symbols, params, and MIR result values
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		if psym != 0 && !w.SymIsGlob[psym] {
+			w.SymLocalOff[psym] = w.allocFrame(env.SizeOf(env.Syms[psym].TypeID)) + 8
+		}
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if (ins.Op == gomir.OpSymLoad || ins.Op == gomir.OpSymStore || ins.Op == gomir.OpAddrSym) && ins.A != 0 && !w.SymIsGlob[ins.A] {
+				if w.SymLocalOff[ins.A] == 0 {
+					w.SymLocalOff[ins.A] = w.allocFrame(env.SizeOf(env.Syms[ins.A].TypeID)) + 8
+				}
+			}
+			if ins.Dst != 0 && ins.Op != gomir.OpConst && ins.Op != gomir.OpStrLit {
+				sz := env.SizeOf(ins.Type)
+				if sz == 0 { sz = env.SizeOf(mir.ValType[ins.Dst]) }
+				if sz < 8 { sz = 8 }
+				_ = w.ensureValSlot(ins.Dst, sz)
+				if ins.Op == gomir.OpMapGet || ins.Op == gomir.OpTypeAssert || ins.Op == gomir.OpUtf8Next {
+					_ = w.ensureValSlot(ins.Dst+1, 8)
+				}
+				if ins.Op == gomir.OpCall || ins.Op == gomir.OpCallIndirect {
+					rc := u32(ins.Aux)
+					for rk := u32(1); rk < rc && rk < 8; rk++ {
+						rsz := env.SizeOf(mir.ValType[ins.Dst+rk])
+						if rsz < 8 { rsz = 8 }
+						_ = w.ensureValSlot(ins.Dst+rk, rsz)
+					}
+				}
+				if ins.Op == gomir.OpIfaceCall {
+					for rk := u32(1); rk < 4; rk++ {
+						if ins.Dst+rk < mir.ValCount && mir.ValType[ins.Dst+rk] != 0 {
+							rsz := env.SizeOf(mir.ValType[ins.Dst+rk])
+							if rsz < 8 { rsz = 8 }
+							_ = w.ensureValSlot(ins.Dst+rk, rsz)
+						}
+					}
+				}
+			}
+			if ins.Op == gomir.OpMapIterEnt && ins.C != 0 {
+				ksz := u32(8)
+				if ins.Aux == 1 { ksz = 16 }
+				_ = w.ensureValSlot(ins.C, ksz)
+				vsz := env.SizeOf(mir.ValType[ins.C+1])
+				if vsz < 8 { vsz = 8 }
+				_ = w.ensureValSlot(ins.C+1, vsz)
+			}
+		}
+	}
+	w.FrameSz = (w.FrameSz + 15) & ^u32(15)
+	if w.FrameSz == 0 { w.FrameSz = 16 }
+
+	// 3. Emit function prologue: allocate & zero shadow frame, copy incoming args
+	w.BodyLen = 0
+	w.bGGet(WGlobSP); w.bI32(i32(w.FrameSz)); w.bEmit(WOpI32Sub); w.bLTee(WLFP); w.bGSet(WGlobSP)
+	w.bLGet(WLFP); w.bI32(i32(w.FrameSz)); w.bCall(WFnMemZero)
+	var argOff u32 = 0
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		ty := env.Syms[psym].TypeID
+		sz := env.SizeOf(ty)
+		if sz == 0 { sz = 8 }
+		w.bLGet(WLFP); w.bI32(i32(w.SymLocalOff[psym] - 8)); w.bEmit(WOpI32Add)
+		w.bLGet(WLArgPtr); w.bI32(i32(argOff)); w.bEmit(WOpI32Add)
+		w.bI32(i32(sz))
+		w.bCall(WFnMemCopy)
+		argOff += (sz + 7) & ^u32(7)
+	}
+
+	// 4. Emit body: single-block fast path OR universal structured PC-dispatch CFG loop!
+	if fn.BlockCount <= 1 {
+		if fn.BlockCount == 1 {
+			blk := mir.Blocks[fn.BlockStart]
+			for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+				w.emitInst(p, tr, env, mir, fn, mir.Insts[ii], true)
+			}
+		}
+		if w.DeferCnt > 0 || w.HasDynDefer { w.emitDefers(p, tr, env) }
+		w.emitEpilogueReturn()
+	} else {
+		nb := fn.BlockCount
+		w.bI32(0); w.bLSet(WLPC)
+		// Outer exit block + dispatch loop
+		w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+		w.bEmit(WOpLoop); w.bEmit(WasmVoid)
+		// Nested blocks: block_{nb-1} { ... block_0 { br_table [0..nb-1] default=nb } <blk 0> br $loop } <blk 1> br $loop ...
+		for k := u32(0); k < nb; k++ {
+			w.bEmit(WOpBlock); w.bEmit(WasmVoid)
+		}
+		w.bLGet(WLPC)
+		w.bEmit(WOpBrTable)
+		w.bUleb(u64(nb))
+		for k := u32(0); k < nb; k++ {
+			w.bUleb(u64(k))
+		}
+		w.bUleb(u64(nb + 1)) // default: break out of outer exit block
+		for k := u32(0); k < nb; k++ {
+			w.bEmit(WOpEnd)
+			bi := fn.BlockStart + k
+			blk := mir.Blocks[bi]
+			hasTerm := false
+			for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+				ins := mir.Insts[ii]
+				if ins.Op == gomir.OpJump || ins.Op == gomir.OpBranch || ins.Op == gomir.OpReturn {
+					hasTerm = true
+				}
+				w.emitInst(p, tr, env, mir, fn, ins, false)
+			}
+			if !hasTerm {
+				if k+1 < nb {
+					w.bI32(i32(k + 1)); w.bLSet(WLPC)
+				} else {
+					if w.DeferCnt > 0 || w.HasDynDefer { w.emitDefers(p, tr, env) }
+					w.emitEpilogueReturn()
+				}
+			}
+			// Jump back to dispatch loop header (depth = nb - 1 - k)
+			w.bEmit(WOpBr); w.bUleb(u64(nb - 1 - k))
+		}
+		w.bEmit(WOpEnd) // end loop
+		w.bEmit(WOpEnd) // end outer block
+		w.emitEpilogueReturn()
+	}
+
+	// Clear local sym offsets for next function
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		psym := mir.ParamSyms[fn.ParamStart+pi]
+		if psym != 0 && !w.SymIsGlob[psym] { w.SymLocalOff[psym] = 0 }
+	}
+	for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+		blk := mir.Blocks[bi]
+		for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+			ins := mir.Insts[ii]
+			if (ins.Op == gomir.OpSymLoad || ins.Op == gomir.OpSymStore || ins.Op == gomir.OpAddrSym) && ins.A != 0 && !w.SymIsGlob[ins.A] {
+				w.SymLocalOff[ins.A] = 0
+			}
+		}
+	}
+
+	// Locals beyond params (0:i32, 1:i64): 5 i32s (2..6) + 6 i64s (7..12)
+	w.commitFuncBody(5, 6)
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Wasm32 + WASI Module Assembler
+
+func CompilePackageToWasm32(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, mir const *gomir.Program, w *WasmState, fileNodes const []u32) bool {
+	w.Reset()
+
+	// 1. Collect main.main and global variables
+	var mainSym u32 = 0
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fnode := fileNodes[fi]
+		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile { continue }
+		fn := tr.Nodes[fnode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 {
+					w.SymIsGlob[sid] = true
+				}
+			} else if nd.Kind == goast.NKFuncDecl {
+				sid := env.NodeSym[nid]
+				if sid != 0 && (env.Syms[sid].Flags&8) == 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), "main") {
+					mainSym = sid
+				}
+			}
+		}
+	}
+	if mainSym == 0 {
+		return false
+	}
+
+	// 2. Pre-intern all string literals in MIR so we know exact .rodata end BEFORE laying out .bss globals!
+	_ = w.addRoBytes(const []byte("true"))
+	_ = w.addRoBytes(const []byte("false"))
+	_ = w.addRoBytes(const []byte("0123456789abcdef"))
+	_ = w.addRoBytes(const []byte(" "))
+	_ = w.addRoBytes(const []byte("\n"))
+	_ = w.addRoBytes(const []byte("%"))
+	for ii := u32(0); ii < mir.InstCount; ii++ {
+		if mir.Insts[ii].Op == gomir.OpStrLit && mir.Insts[ii].A != 0 {
+			_, _ = w.internPoolStr(p, mir.Insts[ii].A)
+		}
+	}
+	// Also pre-intern fmt.Printf literal slices by scanning OpFmtCall format strings (already in OpStrLit)
+	// Assign .bss addresses right after .rodata (with 4 KiB cushion for Printf substrings added during emit)
+	bssCur := (WasmRodataStart + w.RodataLen + 4096 + 15) & ^u32(15)
+	for sid := u32(1); sid < env.SymCount; sid++ {
+		if w.SymIsGlob[sid] {
+			sz := env.SizeOf(env.Syms[sid].TypeID)
+			if sz < 8 { sz = 8 }
+			bssCur = (bssCur + 7) & ^u32(7)
+			w.SymGlobAddr[sid] = bssCur
+			bssCur += sz
+		}
+	}
+	w.BssEnd = bssCur
+
+	// 3. Seed Wasm reachability from MIR reachability + PascalCase exported main functions
+	mainPkgID := env.Syms[mainSym].PkgID
+	for fi := u32(0); fi < mir.FuncCount; fi++ {
+		w.WantFunc[fi] = mir.FuncReachable[fi]
+		sid := mir.Funcs[fi].SymID
+		if !w.WantFunc[fi] && sid != 0 && env.Syms[sid].PkgID == mainPkgID && (env.Syms[sid].Flags&8) == 0 && !mir.Funcs[fi].IsClosure {
+			nm := p.StrSlice(env.Syms[sid].Name)
+			if len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z' {
+				w.WantFunc[fi] = true
+			}
+		}
+	}
+	for pass := u32(0); pass < 16; pass++ {
+		changed := false
+		for fi := u32(0); fi < mir.FuncCount; fi++ {
+			if !w.WantFunc[fi] { continue }
+			fn := mir.Funcs[fi]
+			for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+				blk := mir.Blocks[bi]
+				for ii := blk.InstStart; ii < blk.InstStart+blk.InstCount; ii++ {
+					ins := mir.Insts[ii]
+					if ins.Op == gomir.OpCall && ins.A != 0 && mir.SymToFunc[ins.A] > 0 {
+						cf := mir.SymToFunc[ins.A] - 1
+						if cf < mir.FuncCount && !w.WantFunc[cf] {
+							w.WantFunc[cf] = true
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		if !changed { break }
+	}
+
+	// Assign Wasm function indices & funcref table slots to all wanted Go functions
+	var initWasmIdx u32 = 0
+	for fi := u32(0); fi < mir.FuncCount; fi++ {
+		if !w.WantFunc[fi] { continue }
+		if usize(w.GoFuncCnt) >= MaxWasmGoFuncs { break }
+		gidx := w.GoFuncCnt
+		w.GoFuncMIR[gidx] = fi
+		w.GoFuncSym[gidx] = mir.Funcs[fi].SymID
+		w.GoFuncCnt++
+		if mir.InitFuncID >= 0 && fi == u32(mir.InitFuncID) {
+			initWasmIdx = WFnFirstGo + gidx
+		}
+		sid := mir.Funcs[fi].SymID
+		if sid != 0 {
+			w.SymFuncIdx[sid] = WFnFirstGo + gidx
+			w.SymTableIdx[sid] = gidx + 1 // 1-based table slot (0 = nil func trap!)
+		}
+		// Check if top-level exported PascalCase Go function in main package with scalar params/ret
+		if sid != 0 && env.Syms[sid].PkgID == mainPkgID && (env.Syms[sid].Flags&8) == 0 && !mir.Funcs[fi].IsClosure && usize(w.ExpFuncCnt) < MaxWasmExports {
+			nm := p.StrSlice(env.Syms[sid].Name)
+			if len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z' && env.Syms[sid].TypeID != 0 {
+				sig := env.Types[env.Syms[sid].TypeID]
+				if sig.B <= 8 && sig.D <= 1 {
+					allScal := true
+					for k := u32(0); k < sig.B; k++ {
+						if env.SizeOf(env.TypeList[sig.A+k]) > 8 { allScal = false }
+					}
+					if sig.D == 1 && env.SizeOf(env.TypeList[sig.C]) > 8 { allScal = false }
+					if allScal {
+						ei := w.ExpFuncCnt
+						w.ExpFuncSym[ei] = sid
+						w.ExpFuncGoIdx[ei] = WFnFirstGo + gidx
+						w.ExpFuncNPar[ei] = sig.B
+						w.ExpFuncHasR[ei] = sig.D == 1
+						w.ExpFuncCnt++
+					}
+				}
+			}
+		}
+	}
+	if w.SymFuncIdx[mainSym] == 0 {
+		return false
+	}
+
+	// 4. Emit all code bodies (Funcs 1..15 runtime + Go funcs + _start + export wrappers)
+	w.CodeLen = 0
+	totalDefined := (WFnFirstGo - 1) + w.GoFuncCnt + 1 + w.ExpFuncCnt
+	wPutUleb(w.CodeBuf[:], &w.CodeLen, u64(totalDefined))
+
+	w.emitWasmRuntimes()
+	for gi := u32(0); gi < w.GoFuncCnt; gi++ {
+		w.compileGoFunc(p, tr, env, mir, w.GoFuncMIR[gi])
+	}
+
+	// _start(): calls _zg_init(0, 0) if present, then main.main(0, 0)
+	startFnIdx := WFnFirstGo + w.GoFuncCnt
+	w.BodyLen = 0
+	if initWasmIdx != 0 {
+		w.bI32(0); w.bI64(0); w.bCall(initWasmIdx)
+	}
+	w.bI32(0); w.bI64(0); w.bCall(w.SymFuncIdx[mainSym])
+	w.commitFuncBody(0, 0)
+
+	// Export wrappers for PascalCase Go functions
+	firstExpFnIdx := startFnIdx + 1
+	for ei := u32(0); ei < w.ExpFuncCnt; ei++ {
+		np := w.ExpFuncNPar[ei]
+		outB := ((np * 8) + 15) & ^u32(15)
+		w.BodyLen = 0
+		if outB > 0 {
+			w.bGGet(WGlobSP); w.bI32(i32(outB)); w.bEmit(WOpI32Sub); w.bLTee(np); w.bGSet(WGlobSP)
+			for k := u32(0); k < np; k++ {
+				w.bLGet(np); w.bLGet(k); w.bMemOp(WOpI64Store, 3, k*8)
+			}
+			w.bLGet(np)
+		} else {
+			w.bI32(0)
+		}
+		w.bI64(0)
+		w.bCall(w.ExpFuncGoIdx[ei])
+		if outB > 0 {
+			w.bGGet(WGlobSP); w.bI32(i32(outB)); w.bEmit(WOpI32Add); w.bGSet(WGlobSP)
+		}
+		if w.ExpFuncHasR[ei] {
+			w.bI32(i32(WasmMultiRetAddr)); w.bMemOp(WOpI64Load, 3, 0)
+		}
+		if outB > 0 { w.commitFuncBody(1, 0) } else { w.commitFuncBody(0, 0) }
+	}
+
+	// 5. Assemble final WebAssembly 1.0 binary module
+	w.OutLen = 0
+	// Magic `\0asm` + version 1
+	wPutB(w.OutBuf[:], &w.OutLen, 0x00); wPutB(w.OutBuf[:], &w.OutLen, 0x61); wPutB(w.OutBuf[:], &w.OutLen, 0x73); wPutB(w.OutBuf[:], &w.OutLen, 0x6D)
+	wPutB(w.OutBuf[:], &w.OutLen, 0x01); wPutB(w.OutBuf[:], &w.OutLen, 0x00); wPutB(w.OutBuf[:], &w.OutLen, 0x00); wPutB(w.OutBuf[:], &w.OutLen, 0x00)
+
+	// Section 1: Type
+	w.SecLen = 0
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyFirstExp+w.ExpFuncCnt))
+	// 0: (i32,i32,i32,i32)->i32
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 4)
+	wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32)
+	wPutUleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32)
+	// 1: (i32,i64)->()
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 2)
+	wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+	// 2: ()->()
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 0); wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+	// 3: (i64)->i64
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutUleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64)
+	// 4: (i32,i32)->()
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 2); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+	// 5: (i64)->()
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+	// 6: (i32,i32,i32)->()
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 3); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+	// 7: (i64,i64,i64,i64)->i64
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 4); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutUleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64)
+	// 8: (i64,i64,i64)->i64
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 3); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutUleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64)
+	// 9: (i64,i64,i64,i64)->()
+	wPutB(w.SecBuf[:], &w.SecLen, 0x60); wPutUleb(w.SecBuf[:], &w.SecLen, 4); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64); wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+	for ei := u32(0); ei < w.ExpFuncCnt; ei++ {
+		wPutB(w.SecBuf[:], &w.SecLen, 0x60)
+		wPutUleb(w.SecBuf[:], &w.SecLen, u64(w.ExpFuncNPar[ei]))
+		for k := u32(0); k < w.ExpFuncNPar[ei]; k++ {
+			wPutB(w.SecBuf[:], &w.SecLen, WasmValI64)
+		}
+		if w.ExpFuncHasR[ei] {
+			wPutUleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WasmValI64)
+		} else {
+			wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+		}
+	}
+	w.emitSection(WasmSecType)
+
+	// Section 2: Import (wasi_snapshot_preview1.fd_write)
+	w.SecLen = 0
+	wPutUleb(w.SecBuf[:], &w.SecLen, 1)
+	wPutStr(w.SecBuf[:], &w.SecLen, const []byte("wasi_snapshot_preview1"))
+	wPutStr(w.SecBuf[:], &w.SecLen, const []byte("fd_write"))
+	wPutB(w.SecBuf[:], &w.SecLen, 0x00) // func import
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyFdWrite))
+	w.emitSection(WasmSecImport)
+
+	// Section 3: Function signatures
+	w.SecLen = 0
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(totalDefined))
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64ToI64))  // 1: rtAlloc
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI32x3))     // 2: rtMemCopy
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI32I32))    // 3: rtMemZero
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI32I32))    // 4: rtWriteStdout
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64Void))   // 5: rtPrintI64
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64Void))   // 6: rtPrintU64
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64Void))   // 7: rtPrintHex
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64Void))   // 8: rtPrintBool
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64x4Ret))  // 9: rtStrCmp
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64x4Ret))  // 10: rtStrConcat
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64x3Ret))  // 11: rtUtf8Next
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64ToI64))  // 12: rtMapNew
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64x3Ret))  // 13: rtMapGet
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64x4Void)) // 14: rtMapSet
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyI64x3Ret))  // 15: rtMapDel
+	for gi := u32(0); gi < w.GoFuncCnt; gi++ {
+		wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyGoFunc))
+	}
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyStart))
+	for ei := u32(0); ei < w.ExpFuncCnt; ei++ {
+		wPutUleb(w.SecBuf[:], &w.SecLen, u64(WTyFirstExp+ei))
+	}
+	w.emitSection(WasmSecFunc)
+
+	// Section 4: Table (1 funcref table of size GoFuncCnt+1 for closures/call_indirect)
+	w.SecLen = 0
+	wPutUleb(w.SecBuf[:], &w.SecLen, 1)
+	wPutB(w.SecBuf[:], &w.SecLen, 0x70) // funcref
+	wPutB(w.SecBuf[:], &w.SecLen, 0x00) // min only
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(w.GoFuncCnt+1))
+	w.emitSection(WasmSecTable)
+
+	// Section 5: Memory
+	spInit := (w.BssEnd + 0x80000 + 65535) & ^u32(65535)
+	if spInit < 0x100000 { spInit = 0x100000 }
+	initPages := (spInit + 65536) >> 16
+	w.SecLen = 0
+	wPutUleb(w.SecBuf[:], &w.SecLen, 1)
+	wPutB(w.SecBuf[:], &w.SecLen, 0x00) // min pages
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(initPages))
+	w.emitSection(WasmSecMemory)
+
+	// Section 6: Globals ($sp = spInit, $hp = spInit)
+	w.SecLen = 0
+	wPutUleb(w.SecBuf[:], &w.SecLen, 2)
+	wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, 0x01)
+	wPutB(w.SecBuf[:], &w.SecLen, WOpI32Const); wPutSleb(w.SecBuf[:], &w.SecLen, i64(spInit)); wPutB(w.SecBuf[:], &w.SecLen, WOpEnd)
+	wPutB(w.SecBuf[:], &w.SecLen, WasmValI32); wPutB(w.SecBuf[:], &w.SecLen, 0x01)
+	wPutB(w.SecBuf[:], &w.SecLen, WOpI32Const); wPutSleb(w.SecBuf[:], &w.SecLen, i64(spInit)); wPutB(w.SecBuf[:], &w.SecLen, WOpEnd)
+	w.emitSection(WasmSecGlobal)
+
+	// Section 7: Export ("memory", "_start", plus all exported PascalCase Go functions)
+	w.SecLen = 0
+	w.ExportCnt = 2 + w.ExpFuncCnt
+	wPutUleb(w.SecBuf[:], &w.SecLen, u64(w.ExportCnt))
+	wPutStr(w.SecBuf[:], &w.SecLen, const []byte("memory")); wPutB(w.SecBuf[:], &w.SecLen, 0x02); wPutUleb(w.SecBuf[:], &w.SecLen, 0)
+	wPutStr(w.SecBuf[:], &w.SecLen, const []byte("_start")); wPutB(w.SecBuf[:], &w.SecLen, 0x00); wPutUleb(w.SecBuf[:], &w.SecLen, u64(startFnIdx))
+	for ei := u32(0); ei < w.ExpFuncCnt; ei++ {
+		wPutStr(w.SecBuf[:], &w.SecLen, p.StrSlice(env.Syms[w.ExpFuncSym[ei]].Name))
+		wPutB(w.SecBuf[:], &w.SecLen, 0x00)
+		wPutUleb(w.SecBuf[:], &w.SecLen, u64(firstExpFnIdx+ei))
+	}
+	w.emitSection(WasmSecExport)
+
+	// Section 9: Elem (populate table[1..GoFuncCnt] with Go functions)
+	if w.GoFuncCnt > 0 {
+		w.SecLen = 0
+		wPutUleb(w.SecBuf[:], &w.SecLen, 1)
+		wPutUleb(w.SecBuf[:], &w.SecLen, 0) // table 0
+		wPutB(w.SecBuf[:], &w.SecLen, WOpI32Const); wPutSleb(w.SecBuf[:], &w.SecLen, 1); wPutB(w.SecBuf[:], &w.SecLen, WOpEnd)
+		wPutUleb(w.SecBuf[:], &w.SecLen, u64(w.GoFuncCnt))
+		for gi := u32(0); gi < w.GoFuncCnt; gi++ {
+			wPutUleb(w.SecBuf[:], &w.SecLen, u64(WFnFirstGo+gi))
+		}
+		w.emitSection(WasmSecElem)
+	}
+
+	// Section 10: Code (copy pre-assembled w.CodeBuf)
+	wPutB(w.OutBuf[:], &w.OutLen, WasmSecCode)
+	wPutUleb(w.OutBuf[:], &w.OutLen, u64(w.CodeLen))
+	for i := usize(0); i < w.CodeLen; i++ {
+		wPutB(w.OutBuf[:], &w.OutLen, w.CodeBuf[i])
+	}
+
+	// Section 11: Data (.rodata segment at WasmRodataStart)
+	if w.RodataLen > 0 {
+		w.SecLen = 0
+		wPutUleb(w.SecBuf[:], &w.SecLen, 1)
+		wPutUleb(w.SecBuf[:], &w.SecLen, 0) // memory 0
+		wPutB(w.SecBuf[:], &w.SecLen, WOpI32Const); wPutSleb(w.SecBuf[:], &w.SecLen, i64(WasmRodataStart)); wPutB(w.SecBuf[:], &w.SecLen, WOpEnd)
+		wPutUleb(w.SecBuf[:], &w.SecLen, u64(w.RodataLen))
+		for i := u32(0); i < w.RodataLen; i++ {
+			wPutB(w.SecBuf[:], &w.SecLen, w.RodataBuf[i])
+		}
+		w.emitSection(WasmSecData)
+	}
+
+	return w.OutLen >= 32
+}

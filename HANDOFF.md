@@ -1,6 +1,6 @@
 # ZeroGo Handoff Document
 
-> **Last updated:** 2026-12-09 (v0.13.0)
+> **Last updated:** 2026-12-09 (v0.14.0)
 > **Repository:** https://github.com/rosenk/zerogo (local: `/home/rossen/dev/zerogo`)
 > **Host Compiler:** FinCore `v0.52.2` (`/home/rossen/dev/fincore-lang/finc/bin/finc`, repo: `fincore-lang/fincore`)
 > **Target Go Version:** **Go 1.27.5** parity (installed globally via `mise`; runtime stdout for valid sound Go; stricter compile-time bug detection than official `go build` derived from general compiler principles — zero hardcoded type/method names; multi-device zero-GC/zero-LLVM target roadmap to take on TinyGo!)
@@ -47,7 +47,11 @@ Always preserve these non-negotiable principles from the project owner:
   - **44 Upstream Go 1.27.5 Packages:** `errors` (`errors.go` + `join.go`), `unicode/utf8`, `unicode/utf16`, `cmp`, `slices`, `maps`, `sort`, `bufio`, `math`, `math/bits`, `internal/byteorder`, `hash`, `hash/fnv`, `hash/adler32`, `hash/crc32`, `hash/crc64`, `container/heap`, `container/list`, `container/ring`, `path`, **`net/url`**, `encoding/base64`, `encoding/base32`, `encoding/hex`, `encoding/binary`, `encoding/csv`, `encoding/pem` (with `[ZGO-E001]` leak fix on line 308), `crypto/md5`, `crypto/sha1`, `crypto/sha256`, `crypto/sha512`, **`crypto/aes`**, **`crypto/cipher`**, `crypto/subtle`, `crypto/internal/constanttime`, `crypto/internal/fips140/{alias,sha256,sha512,subtle,aes,aes/gcm}`, `crypto/internal/fips140deps/byteorder`, **`compress/flate`**, **`compress/zlib`**, **`compress/gzip`**.
   - Plus **pure Linux-syscall `syscall` (files + sockets), `os`, `time`, `net` (TCP `Listen`/`Dial`/`Accept`), `net/netip`, `internal/godebug`**, and `fmt`, `unicode`, `iter`, `crypto`, `crypto/hmac`, `crypto/internal/boring`, `crypto/internal/fips140`, `crypto/internal/fips140only`, `internal/bytealg`, `strings`, `bytes`, `strconv`, `io`, `sync`, `sync/atomic`.
 - `gocodegen/`:
-  - `mir_x64.fc` (16K per-func MirVals, `*[N]T` slicing + `len`/`cap`), `x64.fc` (2 MB code / 64K labels & fixups, `_start` `argc`/`argv`/`envp` capture), `rt_map.fc`, `rt_bibop.fc`, `elf.fc`.
+  - `mir_x64.fc` (16K per-func MirVals, `*[N]T` slicing + `len`/`cap`), `x64.fc` (2 MB code / 64K labels & fixups, `_start` `argc`/`argv`/`envp` capture), `rt_map.fc`, `rt_bibop.fc`, `rt_eff.fc` (one-shot delimited continuations), `elf.fc`.
+  - `mir_wasm.fc` (WebAssembly 1.0 + WASI Preview 1 backend, 10/10 examples bit-for-bit on Node.js V8 WASI, 2.0 KB `hello.wasm`).
+  - `mir_rp2040.fc` (ARMv6-M Cortex-M0+ Thumb-16 + RP2040 Boot2 MPEG-2 CRC32 + SIO HW divider + Microsoft UF2 backend, verified in built-in ARMv6-M VM).
+  - `mir_avr.fc` (ATmega32U4 8-bit AVR + branch relaxation + Intel HEX backend, verified in built-in bit-accurate AVR VM).
+  - `device_test.fc` (Wasm32 WASI + ARMv6-M Thumb-16 VM + ATmega32U4 AVR VM integration tests).
 - `main.fc` + `gomod.fc` (uses FinCore `std/path` & `std/bytes` directly!): CLI (`zerogo build`, `zerogo lint [./...]`, `zerogo audit`, `zerogo version`) + `go.mod` parser + `vendor/` / `$GOMODCACHE` / local-module resolver + recursive `./...` walker.
 
 ### Verified Metrics (All 16 Unit Tests PASS + All 13 Real Go Examples EXACT MATCH vs Go 1.27.5)

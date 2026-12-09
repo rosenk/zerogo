@@ -1,0 +1,583 @@
+package gocodegen
+
+import (
+	"std/testing"
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/goast"
+	"github.com/rosenk/zerogo/gotype"
+	"github.com/rosenk/zerogo/gomir"
+)
+
+var devPool gopool.Pool
+var devToks golex.TokenStream
+var devTree goast.Tree
+var devEnv gotype.TypeEnv
+var devMir gomir.Program
+var devWasm WasmState
+var devRP RP2040State
+var devAVR AVRState
+
+func devCompileFront(src string) (u32, bool) {
+	devPool.Reset()
+	devTree.Reset()
+	devEnv.Reset()
+	devMir.Reset()
+	fid, ok := devPool.AddFile(const []byte("device.go"), const []byte(src))
+	if !ok { return 0, false }
+	golex.Lex(&devPool, fid, &devToks)
+	root := goast.ParseFile(&devPool, &devToks, &devTree, fid)
+	if devPool.HasErrors() { return 0, false }
+	gotype.CheckFile(&devPool, &devTree, &devEnv, root)
+	if devPool.HasErrors() { return 0, false }
+	var roots [1]u32
+	roots[0] = root
+	gomir.LowerPackage(&devPool, &devTree, &devEnv, &devMir, roots[:])
+	gomir.SolveAndersen(&devEnv, &devMir)
+	gomir.RunLinearAndChecks(&devPool, &devEnv, &devMir, gomir.AnalyzeOpts{NoHeap: false})
+	gomir.OptimizeMIR(&devEnv, &devMir)
+	gomir.PruneDeadFuncs(&devPool, &devTree, &devEnv, &devMir)
+	return root, !devPool.HasErrors()
+}
+
+func bytesHas(hay const []byte, needle string) bool {
+	nb := const []byte(needle)
+	if len(nb) == 0 || len(hay) < len(nb) { return false }
+	for i := usize(0); i+len(nb) <= len(hay); i++ {
+		ok := true
+		for k := usize(0); k < len(nb); k++ {
+			if hay[i+k] != nb[k] { ok = false; break }
+		}
+		if ok { return true }
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// 1. WebAssembly 1.0 + WASI Preview 1 Test
+
+func TestCompileGoToWasm32WASI(t *testing.T) {
+	src := "package main\n" +
+		"import \"fmt\"\n" +
+		"func Add(a int, b int) int { return a + b }\n" +
+		"func fib(n int) int {\n" +
+		"  if n <= 1 { return n }\n" +
+		"  return fib(n-1) + fib(n-2)\n" +
+		"}\n" +
+		"func main() {\n" +
+		"  fmt.Printf(\"Add=%d fib=%d\\n\", Add(19, 23), fib(10))\n" +
+		"}\n"
+	root, ok := devCompileFront(src)
+	t.Assert(ok, "wasm32 frontend ok")
+	var roots [1]u32
+	roots[0] = root
+	okW := CompilePackageToWasm32(&devPool, &devTree, &devEnv, &devMir, &devWasm, roots[:])
+	t.Assert(okW && devWasm.OutLen >= 64, "CompilePackageToWasm32 emitted valid module")
+	t.AssertEqUint(u64(devWasm.OutBuf[0]), 0x00, "wasm magic 0")
+	t.AssertEqUint(u64(devWasm.OutBuf[1]), 0x61, "wasm magic a")
+	t.AssertEqUint(u64(devWasm.OutBuf[2]), 0x73, "wasm magic s")
+	t.AssertEqUint(u64(devWasm.OutBuf[3]), 0x6D, "wasm magic m")
+	t.AssertEqUint(u64(devWasm.OutBuf[4]), 0x01, "wasm version 1")
+	blob := devWasm.OutBuf[:devWasm.OutLen]
+	t.Assert(bytesHas(blob, "wasi_snapshot_preview1"), "contains WASI import")
+	t.Assert(bytesHas(blob, "fd_write"), "contains WASI fd_write")
+	t.Assert(bytesHas(blob, "memory"), "exports memory")
+	t.Assert(bytesHas(blob, "_start"), "exports _start")
+	t.Assert(bytesHas(blob, "Add"), "exports PascalCase Go func Add")
+}
+
+// ---------------------------------------------------------------------------
+// 2. ARMv6-M Cortex-M0+ Thumb-16 In-Process VM + RP2040 UF2 Execution Test
+
+type ThumbVM struct {
+	r        [16]u32 // r0..r12, r13=SP, r14=LR, r15=PC
+	n, z, c, v bool
+	sram     [16384]u8 // top-mapped window for 0x20000000..0x20001FFF (low) & 0x20040000..0x20041FFF (stack)
+	mmioCtrl u32       // 0x400140CC (GPIO25_CTRL)
+	mmioOe   u32       // 0xD0000024 (SIO_GPIO_OE_SET)
+	mmioOut  u32       // 0xD0000010 (SIO_GPIO_OUT)
+}
+
+func (vm *ThumbVM) read8(addr u32) u8 {
+	if addr >= RP2040FlashBase && addr < RP2040FlashBase+devRP.Pos {
+		return devRP.FlashBuf[addr-RP2040FlashBase]
+	}
+	if addr >= 0x20000000 && addr < 0x20002000 {
+		return vm.sram[addr-0x20000000]
+	}
+	if addr >= 0x20040000 && addr < 0x20042000 {
+		return vm.sram[0x2000+(addr-0x20040000)]
+	}
+	return 0
+}
+
+func (vm *ThumbVM) write8(addr u32, v u8) {
+	if addr >= 0x20000000 && addr < 0x20002000 {
+		vm.sram[addr-0x20000000] = v
+	} else if addr >= 0x20040000 && addr < 0x20042000 {
+		vm.sram[0x2000+(addr-0x20040000)] = v
+	}
+}
+
+func (vm *ThumbVM) read32(addr u32) u32 {
+	if addr == 0x400140CC { return vm.mmioCtrl }
+	if addr == 0xD0000024 { return vm.mmioOe }
+	if addr == 0xD0000010 { return vm.mmioOut }
+	return u32(vm.read8(addr)) | (u32(vm.read8(addr+1)) << 8) | (u32(vm.read8(addr+2)) << 16) | (u32(vm.read8(addr+3)) << 24)
+}
+
+func (vm *ThumbVM) write32(addr u32, v u32) {
+	if addr == 0x400140CC { vm.mmioCtrl = v; return }
+	if addr == 0xD0000024 { vm.mmioOe = v; return }
+	if addr == 0xD0000010 { vm.mmioOut = v; return }
+	vm.write8(addr, u8(v&0xFF))
+	vm.write8(addr+1, u8((v>>8)&0xFF))
+	vm.write8(addr+2, u8((v>>16)&0xFF))
+	vm.write8(addr+3, u8((v>>24)&0xFF))
+}
+
+func (vm *ThumbVM) setNZ(v u32) {
+	vm.n = (v & 0x80000000) != 0
+	vm.z = v == 0
+}
+
+func (vm *ThumbVM) subFlags(a u32, b u32) u32 {
+	res := a - b
+	vm.setNZ(res)
+	vm.c = a >= b
+	sa := (a & 0x80000000) != 0
+	sb := (b & 0x80000000) != 0
+	sr := (res & 0x80000000) != 0
+	vm.v = (sa != sb) && (sr != sa)
+	return res
+}
+
+func (vm *ThumbVM) addFlags(a u32, b u32) u32 {
+	res := a + b
+	vm.setNZ(res)
+	vm.c = res < a
+	sa := (a & 0x80000000) != 0
+	sb := (b & 0x80000000) != 0
+	sr := (res & 0x80000000) != 0
+	vm.v = (sa == sb) && (sr != sa)
+	return res
+}
+
+func (vm *ThumbVM) condTrue(cond u8) bool {
+	if cond == ThCondEQ { return vm.z }
+	if cond == ThCondNE { return !vm.z }
+	if cond == ThCondCS { return vm.c }
+	if cond == ThCondCC { return !vm.c }
+	if cond == ThCondMI { return vm.n }
+	if cond == ThCondPL { return !vm.n }
+	if cond == ThCondHI { return vm.c && !vm.z }
+	if cond == ThCondLS { return !vm.c || vm.z }
+	if cond == ThCondGE { return vm.n == vm.v }
+	if cond == ThCondLT { return vm.n != vm.v }
+	if cond == ThCondGT { return !vm.z && (vm.n == vm.v) }
+	if cond == ThCondLE { return vm.z || (vm.n != vm.v) }
+	return false
+}
+
+func (vm *ThumbVM) run(maxSteps u32) bool {
+	vm.r[13] = vm.read32(RP2040VecBase)     // Initial MSP
+	vm.r[15] = vm.read32(RP2040VecBase+4) & ^u32(1) // Reset_Handler
+	for step := u32(0); step < maxSteps; step++ {
+		pc := vm.r[15]
+		hw := u16(vm.read8(pc)) | (u16(vm.read8(pc+1)) << 8)
+		vm.r[15] = pc + 2
+		if hw == 0xBF30 { return true } // WFI -> clean halt!
+		if hw == 0x46C0 { continue }    // NOP
+		// 32-bit BL
+		if (hw & 0xF800) == 0xF000 {
+			hw2 := u16(vm.read8(vm.r[15])) | (u16(vm.read8(vm.r[15]+1)) << 8)
+			vm.r[15] += 2
+			s := u32((hw >> 10) & 1)
+			imm10 := u32(hw & 0x3FF)
+			j1 := u32((hw2 >> 13) & 1)
+			j2 := u32((hw2 >> 11) & 1)
+			imm11 := u32(hw2 & 0x7FF)
+			i1 := (j1 ^ 1) ^ s
+			i2 := (j2 ^ 1) ^ s
+			off := (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1)
+			if s != 0 { off |= 0xFE000000 }
+			vm.r[14] = vm.r[15] | 1
+			vm.r[15] = (pc + 4) + off
+			continue
+		}
+		// MOV imm8: 0010 0ddd imm8
+		if (hw & 0xF800) == 0x2000 {
+			rd := u8((hw >> 8) & 7); vm.r[rd] = u32(hw & 0xFF); vm.setNZ(vm.r[rd]); continue
+		}
+		// CMP imm8: 0010 1nnn imm8
+		if (hw & 0xF800) == 0x2800 {
+			rn := u8((hw >> 8) & 7); _ = vm.subFlags(vm.r[rn], u32(hw&0xFF)); continue
+		}
+		// ADD imm8: 0011 0ddd imm8
+		if (hw & 0xF800) == 0x3000 {
+			rd := u8((hw >> 8) & 7); vm.r[rd] = vm.addFlags(vm.r[rd], u32(hw&0xFF)); continue
+		}
+		// LSL imm5: 0000 0iii iimm mddd
+		if (hw & 0xF800) == 0x0000 {
+			imm5 := u32((hw >> 6) & 31); rm := u8((hw >> 3) & 7); rd := u8(hw & 7)
+			vm.r[rd] = vm.r[rm] << imm5; vm.setNZ(vm.r[rd]); continue
+		}
+		// ADD/SUB reg/imm3: 0001 1xxx
+		if (hw & 0xF800) == 0x1800 {
+			op := (hw >> 9) & 3; arg := u8((hw >> 6) & 7); rn := u8((hw >> 3) & 7); rd := u8(hw & 7)
+			if op == 0 { vm.r[rd] = vm.addFlags(vm.r[rn], vm.r[arg]) } else if op == 1 { vm.r[rd] = vm.subFlags(vm.r[rn], vm.r[arg]) } else if op == 2 { vm.r[rd] = vm.addFlags(vm.r[rn], u32(arg)) } else { vm.r[rd] = vm.subFlags(vm.r[rn], u32(arg)) }
+			continue
+		}
+		// ALU reg-reg: 0100 00xx
+		if (hw & 0xFC00) == 0x4000 {
+			op := (hw >> 6) & 15; rm := u8((hw >> 3) & 7); rd := u8(hw & 7)
+			if op == 0 { vm.r[rd] &= vm.r[rm]; vm.setNZ(vm.r[rd]) } else if op == 1 { vm.r[rd] ^= vm.r[rm]; vm.setNZ(vm.r[rd]) } else if op == 2 { vm.r[rd] <<= (vm.r[rm] & 0xFF); vm.setNZ(vm.r[rd]) } else if op == 3 { vm.r[rd] >>= (vm.r[rm] & 0xFF); vm.setNZ(vm.r[rd]) } else if op == 4 { vm.r[rd] = u32(i32(vm.r[rd]) >> (vm.r[rm] & 0xFF)); vm.setNZ(vm.r[rd]) } else if op == 9 { vm.r[rd] = vm.subFlags(0, vm.r[rm]) } else if op == 10 { _ = vm.subFlags(vm.r[rd], vm.r[rm]) } else if op == 12 { vm.r[rd] |= vm.r[rm]; vm.setNZ(vm.r[rd]) } else if op == 13 { vm.r[rd] *= vm.r[rm]; vm.setNZ(vm.r[rd]) } else if op == 15 { vm.r[rd] = ^vm.r[rm]; vm.setNZ(vm.r[rd]) }
+			continue
+		}
+		// MOV high reg: 0100 0110
+		if (hw & 0xFF00) == 0x4600 {
+			rd := u8(((hw >> 4) & 8) | (hw & 7)); rs := u8((hw >> 3) & 15)
+			vm.r[rd] = vm.r[rs]; continue
+		}
+		// BX rm: 0100 0111 0mmm m000
+		if (hw & 0xFF87) == 0x4700 {
+			rm := u8((hw >> 3) & 15); vm.r[15] = vm.r[rm] & ^u32(1); continue
+		}
+		// LDR PC-relative literal pool: 0100 1ddd imm8
+		if (hw & 0xF800) == 0x4800 {
+			rd := u8((hw >> 8) & 7); imm8 := u32(hw & 0xFF)
+			addr := ((pc + 4) & ^u32(3)) + (imm8 << 2)
+			vm.r[rd] = vm.read32(addr); continue
+		}
+		// STR/LDR word imm5: 0110 0/1
+		if (hw & 0xF000) == 0x6000 {
+			isL := (hw & 0x0800) != 0; off := u32((hw>>6)&31) << 2; rn := u8((hw >> 3) & 7); rt := u8(hw & 7)
+			if isL { vm.r[rt] = vm.read32(vm.r[rn] + off) } else { vm.write32(vm.r[rn]+off, vm.r[rt]) }
+			continue
+		}
+		// STRB/LDRB imm5: 0111 0/1
+		if (hw & 0xF000) == 0x7000 {
+			isL := (hw & 0x0800) != 0; off := u32((hw >> 6) & 31); rn := u8((hw >> 3) & 7); rt := u8(hw & 7)
+			if isL { vm.r[rt] = u32(vm.read8(vm.r[rn] + off)) } else { vm.write8(vm.r[rn]+off, u8(vm.r[rt]&0xFF)) }
+			continue
+		}
+		// STRH/LDRH imm5: 1000 0/1
+		if (hw & 0xF000) == 0x8000 {
+			isL := (hw & 0x0800) != 0; off := u32((hw>>6)&31) << 1; rn := u8((hw >> 3) & 7); rt := u8(hw & 7)
+			a := vm.r[rn] + off
+			if isL { vm.r[rt] = u32(vm.read8(a)) | (u32(vm.read8(a+1)) << 8) } else { vm.write8(a, u8(vm.r[rt]&0xFF)); vm.write8(a+1, u8((vm.r[rt]>>8)&0xFF)) }
+			continue
+		}
+		// ADD/SUB SP, imm7: 1011 0000
+		if (hw & 0xFF00) == 0xB000 {
+			imm := u32(hw&0x7F) << 2
+			if (hw & 0x0080) != 0 { vm.r[13] -= imm } else { vm.r[13] += imm }
+			continue
+		}
+		// SXTH/SXTB/UXTH/UXTB: 1011 0010
+		if (hw & 0xFF00) == 0xB200 {
+			op := (hw >> 6) & 3; rm := u8((hw >> 3) & 7); rd := u8(hw & 7)
+			if op == 0 { vm.r[rd] = u32(i32(i16(vm.r[rm]))) } else if op == 1 { vm.r[rd] = u32(i32(i8(vm.r[rm]))) } else if op == 2 { vm.r[rd] = vm.r[rm] & 0xFFFF } else { vm.r[rd] = vm.r[rm] & 0xFF }
+			continue
+		}
+		// PUSH: 1011 010M mask
+		if (hw & 0xFE00) == 0xB400 {
+			if (hw & 0x0100) != 0 { vm.r[13] -= 4; vm.write32(vm.r[13], vm.r[14]) }
+			for ri := u32(8); ri > 0; ri-- {
+				r := ri - 1
+				if (hw & (u16(1) << r)) != 0 { vm.r[13] -= 4; vm.write32(vm.r[13], vm.r[r]) }
+			}
+			continue
+		}
+		// POP: 1011 110P mask
+		if (hw & 0xFE00) == 0xBC00 {
+			for r := u32(0); r < 8; r++ {
+				if (hw & (u16(1) << r)) != 0 { vm.r[r] = vm.read32(vm.r[13]); vm.r[13] += 4 }
+			}
+			if (hw & 0x0100) != 0 { vm.r[15] = vm.read32(vm.r[13]) & ^u32(1); vm.r[13] += 4 }
+			continue
+		}
+		// Bcc: 1101 cond imm8
+		if (hw & 0xF000) == 0xD000 {
+			cond := u8((hw >> 8) & 15)
+			if vm.condTrue(cond) {
+				d := i32(i8(hw&0xFF)) << 1
+				vm.r[15] = u32(i32(pc+4) + d)
+			}
+			continue
+		}
+		// B imm11: 1110 0 imm11
+		if (hw & 0xF800) == 0xE000 {
+			imm11 := i32(hw & 0x7FF)
+			if (imm11 & 0x400) != 0 { imm11 |= -2048 }
+			vm.r[15] = u32(i32(pc+4) + (imm11 << 1))
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+var testThumbVM ThumbVM
+
+func TestCompileGoToRP2040ThumbUF2AndExecuteInVM(t *testing.T) {
+	src := "package main\n" +
+		"import \"unsafe\"\n" +
+		"var result uint32\n" +
+		"func calc(x uint32) uint32 { return x*6 + 5 }\n" +
+		"func main() {\n" +
+		"  var arr [5]uint32\n" +
+		"  arr[0] = 10; arr[1] = 20; arr[2] = 30; arr[3] = 40; arr[4] = 50\n" +
+		"  var sum uint32 = 0\n" +
+		"  for i := uint32(0); i < 5; i++ { sum = sum + arr[i] }\n" +
+		"  total := calc(7) + sum\n" +
+		"  result = total\n" +
+		"  ctrl := (*uint32)(unsafe.Pointer(uintptr(0x400140CC)))\n" +
+		"  *ctrl = 5\n" +
+		"  oe := (*uint32)(unsafe.Pointer(uintptr(0xD0000024)))\n" +
+		"  *oe = 1 << 25\n" +
+		"  out := (*uint32)(unsafe.Pointer(uintptr(0xD0000010)))\n" +
+		"  *out = total\n" +
+		"}\n"
+	root, ok := devCompileFront(src)
+	t.Assert(ok, "rp2040 frontend ok")
+	var roots [1]u32
+	roots[0] = root
+	okR := CompilePackageToRP2040(&devPool, &devTree, &devEnv, &devMir, &devRP, roots[:])
+	t.Assert(okR && devRP.UF2Len >= 512, "CompilePackageToRP2040 emitted UF2")
+	// Verify UF2 magic & RP2040 Family ID
+	t.AssertEqUint(u64(devRP.UF2Buf[0]), 0x55, "UF2 magic U")
+	t.AssertEqUint(u64(devRP.UF2Buf[1]), 0x46, "UF2 magic F")
+	t.AssertEqUint(u64(devRP.UF2Buf[2]), 0x32, "UF2 magic 2")
+	t.AssertEqUint(u64(devRP.UF2Buf[28]), 0x56, "RP2040 family ID byte 0")
+	t.AssertEqUint(u64(devRP.UF2Buf[29]), 0xFF, "RP2040 family ID byte 1")
+	t.AssertEqUint(u64(devRP.UF2Buf[30]), 0x8B, "RP2040 family ID byte 2")
+	t.AssertEqUint(u64(devRP.UF2Buf[31]), 0xE4, "RP2040 family ID byte 3")
+	// Verify Boot2 MPEG-2 CRC32
+	crc := Rp2040Boot2CRC32(devRP.FlashBuf[:252])
+	gotCRC := u32(devRP.FlashBuf[252]) | (u32(devRP.FlashBuf[253]) << 8) | (u32(devRP.FlashBuf[254]) << 16) | (u32(devRP.FlashBuf[255]) << 24)
+	t.AssertEqUint(u64(gotCRC), u64(crc), "RP2040 Boot2 MPEG-2 CRC32 matches")
+	// Execute compiled Thumb-16 machine code in ARMv6-M VM!
+	testThumbVM = ThumbVM{}
+	halted := testThumbVM.run(20000)
+	t.Assert(halted, "RP2040 Thumb-16 firmware executed and reached WFI cleanly")
+	t.AssertEqUint(u64(testThumbVM.mmioCtrl), 5, "RP2040 GPIO25_CTRL == 5")
+	t.AssertEqUint(u64(testThumbVM.mmioOe), u64(1)<<25, "RP2040 SIO_GPIO_OE_SET == 1<<25")
+	t.AssertEqUint(u64(testThumbVM.mmioOut), 197, "RP2040 SIO_GPIO_OUT == calc(7)+sum([10..50]) == 197")
+	t.AssertEqUint(u64(testThumbVM.read32(RP2040SramBase+64)), 197, "RP2040 SRAM global result == 197")
+}
+
+// ---------------------------------------------------------------------------
+// 3. ATmega32U4 AVR In-Process Bit-Accurate VM + Intel HEX Execution Test
+
+type AvrVM struct {
+	r    [32]u8
+	mem  [4096]u8 // 0x00..0x1F regs, 0x20..0xFF IO/SFR, 0x100..0xAFF SRAM
+	pc   u32
+	sp   u16
+	sreg u8
+}
+
+func (vm *AvrVM) readMem(addr u16) u8 {
+	if addr < 32 { return vm.r[addr] }
+	if addr == 0x5D { return u8(vm.sp & 0xFF) }
+	if addr == 0x5E { return u8((vm.sp >> 8) & 0xFF) }
+	if addr == 0x5F { return vm.sreg }
+	if usize(addr) < len(vm.mem) { return vm.mem[addr] }
+	return 0
+}
+
+func (vm *AvrVM) writeMem(addr u16, v u8) {
+	if addr < 32 { vm.r[addr] = v; return }
+	if addr == 0x5D { vm.sp = (vm.sp & 0xFF00) | u16(v); return }
+	if addr == 0x5E { vm.sp = (vm.sp & 0x00FF) | (u16(v) << 8); return }
+	if addr == 0x5F { vm.sreg = v; return }
+	if usize(addr) < len(vm.mem) { vm.mem[addr] = v }
+}
+
+func (vm *AvrVM) setFlag(bit u8, on bool) {
+	if on { vm.sreg |= u8(1) << bit } else { vm.sreg &= ^(u8(1) << bit) }
+}
+func (vm *AvrVM) getFlag(bit u8) bool { return (vm.sreg & (u8(1) << bit)) != 0 }
+func (vm *AvrVM) push(v u8) { vm.writeMem(vm.sp, v); vm.sp-- }
+func (vm *AvrVM) pop() u8 { vm.sp++; return vm.readMem(vm.sp) }
+
+func (vm *AvrVM) updNZS(res u8, vFlag bool) {
+	n := (res & 0x80) != 0
+	vm.setFlag(AVRBitZ, res == 0); vm.setFlag(AVRBitN, n); vm.setFlag(AVRBitV, vFlag); vm.setFlag(AVRBitS, n != vFlag)
+}
+
+func (vm *AvrVM) updAdd(d u8, r u8, res u8) {
+	d7 := (d & 0x80) != 0; r7 := (r & 0x80) != 0; res7 := (res & 0x80) != 0
+	vm.setFlag(AVRBitC, (d7 && r7) || (r7 && !res7) || (!res7 && d7))
+	vm.updNZS(res, (d7 && r7 && !res7) || (!d7 && !r7 && res7))
+}
+
+func (vm *AvrVM) updSub(d u8, r u8, cIn u8, res u8, withC bool) {
+	d7 := (d & 0x80) != 0; r7 := (r & 0x80) != 0; res7 := (res & 0x80) != 0
+	vm.setFlag(AVRBitC, i32(d) < i32(r)+i32(cIn))
+	v := (d7 && !r7 && !res7) || (!d7 && r7 && res7)
+	if withC { vm.setFlag(AVRBitZ, res == 0 && vm.getFlag(AVRBitZ)) } else { vm.setFlag(AVRBitZ, res == 0) }
+	vm.setFlag(AVRBitN, res7); vm.setFlag(AVRBitV, v); vm.setFlag(AVRBitS, res7 != v)
+}
+
+func avrReadW(boff u32) u16 {
+	return u16(devAVR.FlashBuf[boff]) | (u16(devAVR.FlashBuf[boff+1]) << 8)
+}
+
+func (vm *AvrVM) run(maxSteps u32) bool {
+	vm.pc = 0
+	vm.sp = u16(AVRSramTop)
+	for step := u32(0); step < maxSteps; step++ {
+		if vm.pc*2+2 > devAVR.Pos { return false }
+		w := avrReadW(vm.pc * 2)
+		vm.pc++
+		if w == 0xCFFF { return true } // rjmp .-2 halt!
+		if w == 0x0000 || w == 0x95A8 || w == 0x94F8 || w == 0x9478 { continue } // NOP/WDR/CLI/SEI
+		if w == 0x9508 || w == 0x9518 { // RET/RETI
+			hi := u16(vm.pop()); lo := u16(vm.pop()); vm.pc = u32((hi << 8) | lo); continue
+		}
+		if (w&0xFE0E) == 0x940C || (w&0xFE0E) == 0x940E { // JMP/CALL
+			w2 := avrReadW(vm.pc * 2); vm.pc++
+			tgt := (u32((w>>4)&0x1F) << 17) | (u32(w&1) << 16) | u32(w2)
+			if (w & 2) != 0 { retPC := u16(vm.pc); vm.push(u8(retPC & 0xFF)); vm.push(u8((retPC >> 8) & 0xFF)) }
+			vm.pc = tgt; continue
+		}
+		if (w&0xFE0F) == 0x9000 || (w&0xFE0F) == 0x9200 { // LDS/STS
+			addr := avrReadW(vm.pc * 2); vm.pc++; reg := u8((w >> 4) & 0x1F)
+			if (w & 0x0200) != 0 { vm.writeMem(addr, vm.r[reg]) } else { vm.r[reg] = vm.readMem(addr) }
+			continue
+		}
+		if (w & 0xFE0F) == 0x920F { vm.push(vm.r[(w>>4)&0x1F]); continue } // PUSH
+		if (w & 0xFE0F) == 0x900F { vm.r[(w>>4)&0x1F] = vm.pop(); continue } // POP
+		if (w & 0xFE0F) == 0x9001 { // LD Rd, Z+
+			z := u16(vm.r[30]) | (u16(vm.r[31]) << 8); vm.r[(w>>4)&0x1F] = vm.readMem(z); z++
+			vm.r[30] = u8(z & 0xFF); vm.r[31] = u8((z >> 8) & 0xFF); continue
+		}
+		if (w & 0xFE0F) == 0x9201 { // ST Z+, Rr
+			z := u16(vm.r[30]) | (u16(vm.r[31]) << 8); vm.writeMem(z, vm.r[(w>>4)&0x1F]); z++
+			vm.r[30] = u8(z & 0xFF); vm.r[31] = u8((z >> 8) & 0xFF); continue
+		}
+		if (w & 0xFE0F) == 0x920D { // ST X+, Rr
+			x := u16(vm.r[26]) | (u16(vm.r[27]) << 8); vm.writeMem(x, vm.r[(w>>4)&0x1F]); x++
+			vm.r[26] = u8(x & 0xFF); vm.r[27] = u8((x >> 8) & 0xFF); continue
+		}
+		if (w & 0xD000) == 0x8000 { // LDD/STD Y+q / Z+q
+			q := u8(((w & 0x2000) >> 8) | ((w & 0x0C00) >> 7) | (w & 7))
+			reg := u8((w >> 4) & 0x1F)
+			isY := (w & 8) != 0; isSt := (w & 0x0200) != 0
+			var base u16 = u16(vm.r[30]) | (u16(vm.r[31]) << 8)
+			if isY { base = u16(vm.r[28]) | (u16(vm.r[29]) << 8) }
+			if isSt { vm.writeMem(base+u16(q), vm.r[reg]) } else { vm.r[reg] = vm.readMem(base + u16(q)) }
+			continue
+		}
+		if (w & 0xF000) == 0xE000 { // LDI
+			d := 16 + u8((w>>4)&0xF); k := u8(((w & 0x0F00) >> 4) | (w & 0xF)); vm.r[d] = k; continue
+		}
+		if (w & 0xFF00) == 0x0100 { // MOVW
+			d := u8((w>>4)&0xF) * 2; r := u8(w&0xF) * 2; vm.r[d] = vm.r[r]; vm.r[d+1] = vm.r[r+1]; continue
+		}
+		if (w & 0xF000) == 0xB000 { // IN / OUT
+			a := u16(((w & 0x0600) >> 5) | (w & 0xF)); reg := u8((w >> 4) & 0x1F)
+			if (w & 0x0800) != 0 { vm.writeMem(0x20+a, vm.r[reg]) } else { vm.r[reg] = vm.readMem(0x20 + a) }
+			continue
+		}
+		if (w & 0xF000) == 0xC000 || (w & 0xF000) == 0xD000 { // RJMP / RCALL
+			k := i32(w & 0x0FFF)
+			if (k & 0x800) != 0 { k |= -4096 }
+			if (w & 0x1000) != 0 { retPC := u16(vm.pc); vm.push(u8(retPC & 0xFF)); vm.push(u8((retPC >> 8) & 0xFF)) }
+			vm.pc = u32(i32(vm.pc) + k); continue
+		}
+		if (w & 0xF800) == 0xF000 { // BRBS / BRBC
+			bit := u8(w & 7); onClear := (w & 0x0400) != 0
+			k := i32((w >> 3) & 0x7F)
+			if (k & 0x40) != 0 { k |= -128 }
+			if vm.getFlag(bit) != onClear { vm.pc = u32(i32(vm.pc) + k) }
+			continue
+		}
+		if (w & 0xF000) == 0x3000 { // CPI
+			d := 16 + u8((w>>4)&0xF); k := u8(((w & 0x0F00) >> 4) | (w & 0xF))
+			vm.updSub(vm.r[d], k, 0, vm.r[d]-k, false); continue
+		}
+		if (w & 0xF000) == 0x5000 { // SUBI
+			d := 16 + u8((w>>4)&0xF); k := u8(((w & 0x0F00) >> 4) | (w & 0xF))
+			res := vm.r[d] - k; vm.updSub(vm.r[d], k, 0, res, false); vm.r[d] = res; continue
+		}
+		if (w & 0xF000) == 0x4000 { // SBCI
+			d := 16 + u8((w>>4)&0xF); k := u8(((w & 0x0F00) >> 4) | (w & 0xF))
+			var c u8 = 0; if vm.getFlag(AVRBitC) { c = 1 }
+			res := vm.r[d] - k - c; vm.updSub(vm.r[d], k, c, res, true); vm.r[d] = res; continue
+		}
+		if (w & 0xFE0F) == 0x9400 { // COM
+			d := u8((w >> 4) & 0x1F); res := ^vm.r[d]; vm.r[d] = res; vm.setFlag(AVRBitC, true); vm.updNZS(res, false); continue
+		}
+		if (w & 0xFE0F) == 0x9405 { // ASR
+			d := u8((w >> 4) & 0x1F); v := vm.r[d]; c := (v & 1) != 0
+			res := (v >> 1) | (v & 0x80); vm.r[d] = res; vm.setFlag(AVRBitC, c); vm.updNZS(res, ((res&0x80) != 0) != c); continue
+		}
+		if (w & 0xFE0F) == 0x9406 { // LSR
+			d := u8((w >> 4) & 0x1F); v := vm.r[d]; c := (v & 1) != 0
+			res := v >> 1; vm.r[d] = res; vm.setFlag(AVRBitC, c); vm.updNZS(res, c); continue
+		}
+		if (w & 0xFE0F) == 0x9407 { // ROR
+			d := u8((w >> 4) & 0x1F); v := vm.r[d]; oldC := vm.getFlag(AVRBitC); newC := (v & 1) != 0
+			res := v >> 1; if oldC { res |= 0x80 }
+			vm.r[d] = res; vm.setFlag(AVRBitC, newC); vm.updNZS(res, ((res&0x80) != 0) != newC); continue
+		}
+		if (w & 0xFE0F) == 0x940A { // DEC
+			d := u8((w >> 4) & 0x1F); v := vm.r[d]; res := v - 1; vm.r[d] = res; vm.updNZS(res, v == 0x80); continue
+		}
+		// 2-register ops (d, r)
+		d := u8((w >> 4) & 0x1F)
+		r := u8(((w & 0x0200) >> 5) | (w & 0xF))
+		hi6 := w & 0xFC00
+		if hi6 == 0x0C00 { res := vm.r[d] + vm.r[r]; vm.updAdd(vm.r[d], vm.r[r], res); vm.r[d] = res; continue } // ADD
+		if hi6 == 0x1C00 { var c u8 = 0; if vm.getFlag(AVRBitC) { c = 1 }; res := vm.r[d] + vm.r[r] + c; vm.updAdd(vm.r[d], vm.r[r]+c, res); vm.r[d] = res; continue } // ADC
+		if hi6 == 0x1800 { res := vm.r[d] - vm.r[r]; vm.updSub(vm.r[d], vm.r[r], 0, res, false); vm.r[d] = res; continue } // SUB
+		if hi6 == 0x0800 { var c u8 = 0; if vm.getFlag(AVRBitC) { c = 1 }; res := vm.r[d] - vm.r[r] - c; vm.updSub(vm.r[d], vm.r[r], c, res, true); vm.r[d] = res; continue } // SBC
+		if hi6 == 0x1400 { vm.updSub(vm.r[d], vm.r[r], 0, vm.r[d]-vm.r[r], false); continue } // CP
+		if hi6 == 0x0400 { var c u8 = 0; if vm.getFlag(AVRBitC) { c = 1 }; vm.updSub(vm.r[d], vm.r[r], c, vm.r[d]-vm.r[r]-c, true); continue } // CPC
+		if hi6 == 0x2000 { vm.r[d] &= vm.r[r]; vm.updNZS(vm.r[d], false); continue } // AND
+		if hi6 == 0x2400 { vm.r[d] ^= vm.r[r]; vm.updNZS(vm.r[d], false); continue } // EOR
+		if hi6 == 0x2800 { vm.r[d] |= vm.r[r]; vm.updNZS(vm.r[d], false); continue } // OR
+		if hi6 == 0x2C00 { vm.r[d] = vm.r[r]; continue } // MOV
+		return false
+	}
+	return false
+}
+
+var testAvrVM AvrVM
+
+func TestCompileGoToAVRIntelHexAndExecuteInVM(t *testing.T) {
+	src := "package main\n" +
+		"import \"unsafe\"\n" +
+		"var out uint8\n" +
+		"func step(a uint16, b uint16) uint16 { return a*3 + b }\n" +
+		"func main() {\n" +
+		"  var arr [4]uint8\n" +
+		"  arr[0] = 10; arr[1] = 20; arr[2] = 30; arr[3] = 40\n" +
+		"  var sum uint16 = 0\n" +
+		"  for i := uint16(0); i < 4; i++ { sum = sum + uint16(arr[i]) }\n" +
+		"  val := uint8(step(12, 7) + sum)\n" +
+		"  out = val\n" +
+		"  ddrb := (*uint8)(unsafe.Pointer(uintptr(0x24)))\n" +
+		"  portb := (*uint8)(unsafe.Pointer(uintptr(0x25)))\n" +
+		"  *ddrb = 0x81\n" +
+		"  *portb = val\n" +
+		"}\n"
+	root, ok := devCompileFront(src)
+	t.Assert(ok, "avr frontend ok")
+	var roots [1]u32
+	roots[0] = root
+	okA := CompilePackageToAVR(&devPool, &devTree, &devEnv, &devMir, &devAVR, roots[:])
+	t.Assert(okA && devAVR.HexLen >= 32, "CompilePackageToAVR emitted Intel HEX")
+	t.AssertEqUint(u64(devAVR.HexBuf[0]), u64(':'), "Intel HEX starts with ':'")
+	t.Assert(bytesHas(devAVR.HexBuf[:devAVR.HexLen], ":00000001FF"), "Intel HEX ends with EOF record")
+	// Execute compiled ATmega32U4 machine code in bit-accurate AVR VM!
+	testAvrVM = AvrVM{}
+	halted := testAvrVM.run(50000)
+	t.Assert(halted, "ATmega32U4 AVR firmware executed and halted cleanly")
+	t.AssertEqUint(u64(testAvrVM.readMem(0x24)), 0x81, "AVR DDRB (0x24) == 0x81")
+	t.AssertEqUint(u64(testAvrVM.readMem(0x25)), 143, "AVR PORTB (0x25) == step(12,7)+100 == 143")
+	t.AssertEqUint(u64(testAvrVM.readMem(u16(AVRSramBase+32))), 143, "AVR SRAM global out == 143")
+}
