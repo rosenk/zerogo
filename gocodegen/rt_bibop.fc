@@ -60,7 +60,7 @@ func (g *CodeGen) emitBibopRuntime() {
 	// page = bibopHeads[classIdx]
 	g.movBssAddr(R9, BibopHeadsBss)
 	g.movRR(R10, RCX)
-	g.emit1(0x48); g.emit1(0xC1); g.emit1(0xE2); g.emit1(3) // shl r10, 3
+	g.emit1(0x49); g.emit1(0xC1); g.emit1(0xE2); g.emit1(3) // shl r10, 3 (REX.W|REX.B=0x49!)
 	g.addRR(R9, R10)
 	g.store64(RBP, -40, R9)  // &bibopHeads[classIdx]
 	g.load64(R11, R9, 0)     // page

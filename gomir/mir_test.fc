@@ -188,3 +188,46 @@ func main() {
 	t.Assert(tm.RegPromotedVars >= 3, "loop-weighted regalloc promoted hot scalar locals/params into hardware registers")
 	t.Assert(tm.LinearDropsEmitted >= 2, "delete(m, 1) planned automatic Tier2Linear RtBibopFree (0 RC)")
 }
+
+func TestGenericsDeadFuncPruningNamedReturnsAndTypeSwitch(t *testing.T) {
+	src := `package main
+func pickFirst[T comparable](vals ...T) T {
+	var zero T
+	for _, v := range vals {
+		if v != zero {
+			return v
+		}
+	}
+	return zero
+}
+func swapRet(a, b int) (x, y int) {
+	x = b
+	y = a
+	return
+}
+func unusedDeadHelper(n int) int {
+	return n * 42
+}
+func tagOf(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case string:
+		return len(x)
+	default:
+		return 0
+	}
+}
+func main() {
+	a, b := swapRet(1, 2)
+	c := pickFirst(0, a, b)
+	_ = tagOf(c)
+	_ = tagOf("hi")
+}
+`
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: false})
+	gomir.PruneDeadFuncs(&tp, &tr, &te, &tm)
+	t.Assert(!tp.HasErrors(), "generics + variadics + named returns + type switch check cleanly")
+	t.Assert(te.MonoFuncCount >= 1, "generic pickFirst monomorphized at least once")
+	t.Assert(tm.PrunedFuncCount >= 1, "dead unusedDeadHelper pruned by reachability DCE")
+}

@@ -4,9 +4,10 @@ An independent, from-scratch, **zero-GC**, **zero-external-toolchain** native co
 
 ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 ELF64 binaries with DWARF v4 debug info (no GCC, no LLVM, no `as`/`ld`, no tracing garbage collector) while catching classes of bugs at compile time that official `go build` silently accepts.
 
-## Highlights (`v0.5.0` — Go 1.27.5 Target)
+## Highlights (`v0.6.0` — Go 1.27.5 Target)
 
-- **100% Standalone Single Executable (~544 KB):** embeds ZeroGo's Go 1.27.5-compatible standard library (`errors`, `internal/bytealg`, `math/bits`, `strings`, `bytes`, `strconv`, `sort`, `io`) directly inside `bin/zerogo` via FinCore `embedBytes("std.bin")` — zero installed Go, zero GCC/LLVM, zero external files on disk.
+- **100% Standalone Single Executable (~800 KB):** embeds 23 Go 1.27.5 stdlib files across **18 packages** — including **12 unmodified upstream Go 1.27 packages** (`errors` + `errors/join.go`, `unicode/utf8`, `cmp`, `slices` PDQSort, `math/bits`, `internal/byteorder`, `hash`, `hash/fnv`, `hash/adler32`, `container/heap`, `container/list`, `container/ring`) plus `strings`, `bytes`, `strconv`, `sort`, `io`, `internal/bytealg` — directly inside `bin/zerogo` via FinCore `embedBytes("std.bin")` with `//go:build` evaluation. Zero installed Go, zero GCC/LLVM, zero external files on disk.
+- **Go Generics, SSE2 Floating-Point, Type Switches, Variadics, Named Returns & Reachability DCE:** AST-level monomorphization with constraint type inference (`[S ~[]E, E cmp.Ordered]`), NaN-exact SSE2 `float64` (`ucomisd`), interface-to-interface type switches (`Unwrap() error` vs `Unwrap() []error`), variadic `...T` & `append(b, s...)`, `init()`, UTF-8 rune-stepping `for range s`, and whole-program dead-function pruning (`PruneDeadFuncs`).
 - **Direct MIR → Optimizer → Register Allocator → x86-64 Pipeline:** compiles multi-package Go AST → typed CFG MIR (`gomir/`) → Andersen points-to & linear analysis → constant folding / copy-prop / DCE / small-slice stack promotion → loop-weighted callee-saved hardware register allocator (`RBX, R12..R15`) → fused compare-branch & direct x86-64 machine code (`gocodegen/mir_x64.fc`).
 - **5-Tier Zero-GC Memory Engine** (powered by `gomir/` + whole-program Andersen points-to + Inferred Linear Types):
   - **Tier 0 (Stack):** non-escaping allocations and small constant `make([]T, N)` stay on the stack frame (0 heap, 0 RC).
@@ -33,7 +34,8 @@ All 7 examples produce **bit-for-bit identical `stdout`** to official `go build`
 | [examples/shapes/](examples/shapes/main.go) *(2 files, interfaces, maps, 50k scoped allocs)* | **8,639 B** | 1,544,352 B | **178×** | 12.34 ms | 7.17 ms | `--no-heap` PASS, 0 lint warnings |
 | [examples/bibop_cache.go](examples/bibop_cache.go) *(500 BiBOP allocs + call-site devirt)* | **4,693 B** | 1,536,160 B | **327×** | **0.57 ms** | 2.50 ms | **4.4× faster** |
 | [examples/linear_drop.go](examples/linear_drop.go) *(100,000 map insert+delete cycles)* | **3,351 B** | 1,536,160 B | **458×** | **10.28 ms** | 17.39 ms | **1.69× faster**, **264 KB RSS** vs **3,672 KB** (**13.9× less RAM**) |
-| [examples/stdlib_demo.go](examples/stdlib_demo.go) *(8 embedded Go stdlib packages, standalone exe)* | **42,630 B** | 1,601,696 B | **37×** | — | — | **100% standalone** (`env -i`, no Go installed) |
+| [examples/stdlib_demo.go](examples/stdlib_demo.go) *(8 embedded Go stdlib packages, standalone exe)* | **36,591 B** | 1,601,696 B | **43×** | — | — | **100% standalone** (`env -i`, reachability DCE) |
+| [examples/upstream_stdlib.go](examples/upstream_stdlib.go) *(11 unmodified upstream Go 1.27 pkgs: `utf8`, `cmp`, `slices` PDQSort, `bits`, `fnv`, `adler32`, `errors.Join`, `list`, `ring`)* | **112,893 B** | 1,573,024 B | **14×** | — | — | **100% standalone** (`env -i`, generics + SSE2 NaN) |
 
 ## Quickstart
 

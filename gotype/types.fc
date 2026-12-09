@@ -86,6 +86,8 @@ const (
 	BiDelete  u8 = 10
 	BiRecover u8 = 11
 	BiClear   u8 = 12
+	BiMin     u8 = 13
+	BiMax     u8 = 14
 
 	// ZeroGo Memory Engine Allocation Tiers
 	Tier0Stack  u8 = 0 // Proven non-escaping -> stack frame / caller slot (0 heap, 0 RC)
@@ -118,9 +120,10 @@ type Type struct {
 }
 
 type Field struct {
-	Name   u32
-	TypeID u32
-	Offset u32
+	Name     u32
+	TypeID   u32
+	Offset   u32
+	Embedded bool
 }
 
 type Sym struct {
@@ -150,11 +153,23 @@ type PkgInfo struct {
 	PkgNameStr    u32
 	ExportStart   u32
 	ExportCount   u32
+	BindStart     u32
+	BindCount     u32
 }
 
 type PkgExport struct {
 	Name  u32
 	SymID u32
+}
+
+type MonoInst struct {
+	GenSym   u32
+	ArgCount u8
+	Pad0     u8
+	Pad1     u16
+	Args     [4]u32
+	MonoSym  u32
+	DeclNode u32
 }
 
 type AllocSite struct {
@@ -203,6 +218,14 @@ type TypeEnv struct {
 	PkgCount    u32 // 1-based (0 = invalid)
 	Exports     [MaxExports]PkgExport
 	ExportCount u32
+	PkgBinds    [4096]PkgExport
+	PkgBindCnt  u32
+
+	// Generic function monomorphizations (cloned concrete NKFuncDecls ready for MIR lowering)
+	MonoInsts     [256]MonoInst
+	MonoInstCount u32
+	MonoFuncs     [256]u32
+	MonoFuncCount u32
 
 	PkgCapMask     u32
 	ProvenBCECount u32
@@ -230,6 +253,9 @@ func (e *TypeEnv) Reset() {
 	e.IfaceImplCount = 0
 	e.PkgCount = 1
 	e.ExportCount = 0
+	e.PkgBindCnt = 0
+	e.MonoInstCount = 0
+	e.MonoFuncCount = 0
 	e.PkgCapMask = 0
 	e.ProvenBCECount = 0
 	e.TotalIdxCount = 0
@@ -351,6 +377,11 @@ func (e const *TypeEnv) IsUnsigned(tid u32) bool {
 	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKInt && (e.Types[u].Flags&1) != 0
 }
 
+func (e const *TypeEnv) IsFloat(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKFloat
+}
+
 func (e const *TypeEnv) IsString(tid u32) bool {
 	u := e.Under(tid)
 	if u == 0 || u >= e.TypeCount {
@@ -430,6 +461,36 @@ func (e const *TypeEnv) LookupIfaceMethod(ifaceTy u32, nameStr u32) (u32, bool) 
 	return 0, false
 }
 
+func (e const *TypeEnv) SameFuncSig(a u32, b u32) bool {
+	ua := e.Under(a)
+	ub := e.Under(b)
+	if ua == ub {
+		return true
+	}
+	if ua == 0 || ub == 0 || ua >= e.TypeCount || ub >= e.TypeCount {
+		return false
+	}
+	ta := e.Types[ua]
+	tb := e.Types[ub]
+	if ta.Kind != TKFunc || tb.Kind != TKFunc {
+		return false
+	}
+	if ta.B != tb.B || ta.D != tb.D {
+		return false
+	}
+	for i := u32(0); i < ta.B; i++ {
+		if !e.SameType(e.TypeList[ta.A+i], e.TypeList[tb.A+i]) {
+			return false
+		}
+	}
+	for i := u32(0); i < ta.D; i++ {
+		if !e.SameType(e.TypeList[ta.C+i], e.TypeList[tb.C+i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {
 	u := e.Under(ifaceTy)
 	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKIface {
@@ -438,7 +499,11 @@ func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {
 	ms := e.Types[u].A
 	mc := e.Types[u].B
 	for i := u32(0); i < mc; i++ {
-		if e.LookupMethod(concreteTy, e.Fields[ms+i].Name) == 0 {
+		msym := e.LookupMethod(concreteTy, e.Fields[ms+i].Name)
+		if msym == 0 {
+			return false
+		}
+		if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(e.Syms[msym].TypeID, e.Fields[ms+i].TypeID) {
 			return false
 		}
 	}
@@ -476,6 +541,27 @@ func (e const *TypeEnv) GetIfaceImpls(ifaceTy u32, out []u32) usize {
 	return cnt
 }
 
+// GetMatchingIfaceImpls returns all concrete types seen flowing into ANY interface
+// that implement `ifaceTy` (handles both direct boxing AND interface-to-interface assertions!).
+func (e const *TypeEnv) GetMatchingIfaceImpls(ifaceTy u32, out []u32) usize {
+	cnt := e.GetIfaceImpls(ifaceTy, out)
+	for i := u32(0); i < e.IfaceImplCount && cnt < len(out); i++ {
+		ct := e.IfaceImpls[i].ConcreteTy
+		if !e.Implements(ct, ifaceTy) {
+			continue
+		}
+		dup := false
+		for j := usize(0); j < cnt; j++ {
+			if out[j] == ct { dup = true; break }
+		}
+		if !dup {
+			out[cnt] = ct
+			cnt++
+		}
+	}
+	return cnt
+}
+
 func (e *TypeEnv) PushTypeList(ids const []u32) (u32, u32) {
 	if len(ids) == 0 {
 		return 0, 0
@@ -499,6 +585,13 @@ func (e *TypeEnv) AddSym(s Sym) u32 {
 }
 
 func (e const *TypeEnv) LookupField(structTy u32, nameStr u32) (u32, u32, bool) {
+	return e.lookupFieldDepth(structTy, nameStr, 0)
+}
+
+func (e const *TypeEnv) lookupFieldDepth(structTy u32, nameStr u32, depth u32) (u32, u32, bool) decreases(8 - depth) {
+	if depth >= 8 {
+		return 0, 0, false
+	}
 	u := e.Under(structTy)
 	if u == 0 || u >= e.TypeCount {
 		return 0, 0, false
@@ -517,10 +610,29 @@ func (e const *TypeEnv) LookupField(structTy u32, nameStr u32) (u32, u32, bool) 
 			return fld.TypeID, fld.Offset, true
 		}
 	}
+	// Check promoted fields from value-embedded structs
+	for i := u32(0); i < fc; i++ {
+		fld := e.Fields[fs+i]
+		if fld.Embedded {
+			fu := e.Under(fld.TypeID)
+			if fu != 0 && e.Types[fu].Kind == TKStruct {
+				if subTy, subOff, ok := e.lookupFieldDepth(fld.TypeID, nameStr, depth+1); ok {
+					return subTy, fld.Offset + subOff, true
+				}
+			}
+		}
+	}
 	return 0, 0, false
 }
 
 func (e const *TypeEnv) LookupMethod(recvTy u32, nameStr u32) u32 {
+	return e.lookupMethodDepth(recvTy, nameStr, 0)
+}
+
+func (e const *TypeEnv) lookupMethodDepth(recvTy u32, nameStr u32, depth u32) u32 decreases(8 - depth) {
+	if depth >= 8 {
+		return 0
+	}
 	base := recvTy
 	if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
 		base = e.Types[base].A
@@ -529,6 +641,20 @@ func (e const *TypeEnv) LookupMethod(recvTy u32, nameStr u32) u32 {
 		s := e.Syms[i]
 		if s.Kind == SymFunc && (s.Flags&8) != 0 && s.RecvType == base && s.Name == nameStr {
 			return i
+		}
+	}
+	// Check promoted methods on embedded struct fields
+	u := e.Under(base)
+	if u != 0 && u < e.TypeCount && e.Types[u].Kind == TKStruct {
+		fs := e.Types[u].A
+		fc := e.Types[u].B
+		for i := u32(0); i < fc; i++ {
+			fld := e.Fields[fs+i]
+			if fld.Embedded {
+				if ms := e.lookupMethodDepth(fld.TypeID, nameStr, depth+1); ms != 0 {
+					return ms
+				}
+			}
 		}
 	}
 	return 0

@@ -64,6 +64,10 @@ const (
 	OpStrToBytes u8 = 41 // Dst = []byte(Str(A)) (AllocID=B)
 	OpBytesToStr u8 = 42 // Dst = string(Slice(A)) (zero-copy!)
 	OpStackSlot  u8 = 43 // Dst = &tempStackSlot(sizeBytes=A) — synthetic temp (&&/||/range), not an Andersen alloc!
+	OpMakeStr    u8 = 44 // Dst = unsafe.String(Ptr=A, Len=B)
+	OpMakeSlice  u8 = 45 // Dst = unsafe.Slice(Ptr=A, Len=B)
+	OpDataPtr    u8 = 46 // Dst = unsafe.StringData/SliceData(A)
+	OpUtf8Next   u8 = 47 // Dst = next rune from Str(A) at byte idx B; Dst+1 = byte width (1..4)
 
 	// Allocation flags computed by Andersen + Linear solver
 	AFEscapesRet    u16 = 1
@@ -236,10 +240,14 @@ type Program struct {
 	GlobPts  PtsSet
 
 	// Per-AST-node refined decisions
-	NodeAllocID   [16384]u32
-	NodeDevirtSym [16384]u32
+	NodeAllocID   [32768]u32
+	NodeDevirtSym [32768]u32
 	// Per-AST-node auto-drop tier for `delete(m, k)` on map[K]*V (4=Tier2Linear, 2=Tier2RC)
-	NodeDelDropTier [16384]u8
+	NodeDelDropTier [32768]u8
+
+	// Whole-program reachability (package-level dead-function elimination)
+	FuncReachable   [MaxFuncs]bool
+	PrunedFuncCount u32
 
 	// Summary metrics
 	AndersenIters       u32
@@ -292,7 +300,11 @@ func (m *Program) Reset() {
 	m.OptDCE = 0
 	m.StackPromotedSlices = 0
 	m.RegPromotedVars = 0
+	m.PrunedFuncCount = 0
 	m.GlobPts = PtsSet{}
+	for i := usize(0); i < MaxFuncs; i++ {
+		m.FuncReachable[i] = true
+	}
 	for i := usize(0); i < gotype.MaxSyms; i++ {
 		m.SymToFunc[i] = 0
 		m.SymToVal[i] = 0
@@ -305,7 +317,7 @@ func (m *Program) Reset() {
 	for i := usize(0); i < MaxAllocs; i++ {
 		m.FieldPts[i] = PtsSet{}
 	}
-	for i := usize(0); i < 16384; i++ {
+	for i := usize(0); i < 32768; i++ {
 		m.NodeAllocID[i] = 0
 		m.NodeDevirtSym[i] = 0
 		m.NodeDelDropTier[i] = 0

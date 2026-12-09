@@ -70,6 +70,7 @@ const (
 	RtExitZero    u32 = 0x1000A
 	RtStrCmp      u32 = 0x10015
 	RtPkgInit     u32 = 0x10016
+	RtUtf8Next    u32 = 0x10017
 
 	// BSS layout:
 	// [0..8)    = regionCur (current bump pointer)
@@ -117,7 +118,7 @@ type CodeGen struct {
 	FuncOff    [gotype.MaxSyms]u32
 	FuncRecs   [MaxFuncs]FuncRecord
 	FuncCount  usize
-	RtOff      [24]u32
+	RtOff      [32]u32
 	FuncNames  [16384]byte
 	FuncNameLn usize
 
@@ -374,6 +375,87 @@ func (g *CodeGen) loadI32(dst u8, base u8, disp i32) {
 	g.emit1(0x63)
 	g.emitModRMDisp(dst, base, disp)
 }
+
+// mov dst32, dword [base + disp32] (zero-extends to 64-bit!)
+func (g *CodeGen) loadU32(dst u8, base u8, disp i32) {
+	if dst >= 8 || base >= 8 {
+		g.emit1(rex(false, dst, base))
+	}
+	g.emit1(0x8B)
+	g.emitModRMDisp(dst, base, disp)
+}
+
+// movzx dst, word [base + disp32]
+func (g *CodeGen) loadU16(dst u8, base u8, disp i32) {
+	g.emit1(rex(true, dst, base))
+	g.emit1(0x0F)
+	g.emit1(0xB7)
+	g.emitModRMDisp(dst, base, disp)
+}
+
+// movsx dst, word [base + disp32]
+func (g *CodeGen) loadI16(dst u8, base u8, disp i32) {
+	g.emit1(rex(true, dst, base))
+	g.emit1(0x0F)
+	g.emit1(0xBF)
+	g.emitModRMDisp(dst, base, disp)
+}
+
+// movsx dst, byte [base + disp32]
+func (g *CodeGen) loadI8(dst u8, base u8, disp i32) {
+	g.emit1(rex(true, dst, base))
+	g.emit1(0x0F)
+	g.emit1(0xBE)
+	g.emitModRMDisp(dst, base, disp)
+}
+
+// mov word [base + disp32], src16
+func (g *CodeGen) store16(base u8, disp i32, src u8) {
+	g.emit1(0x66)
+	if src >= 8 || base >= 8 {
+		g.emit1(rex(false, src, base))
+	}
+	g.emit1(0x89)
+	g.emitModRMDisp(src, base, disp)
+}
+
+// narrowRax truncates & zero/sign-extends RAX to match a sub-64-bit integer type width.
+func (g *CodeGen) narrowRax(sz u32, unsigned bool) {
+	if sz == 1 {
+		if unsigned {
+			g.emit1(0x48); g.emit1(0x0F); g.emit1(0xB6); g.emit1(0xC0) // movzx rax, al
+		} else {
+			g.emit1(0x48); g.emit1(0x0F); g.emit1(0xBE); g.emit1(0xC0) // movsx rax, al
+		}
+	} else if sz == 2 {
+		if unsigned {
+			g.emit1(0x48); g.emit1(0x0F); g.emit1(0xB7); g.emit1(0xC0) // movzx rax, ax
+		} else {
+			g.emit1(0x48); g.emit1(0x0F); g.emit1(0xBF); g.emit1(0xC0) // movsx rax, ax
+		}
+	} else if sz == 4 {
+		if unsigned {
+			g.emit1(0x89); g.emit1(0xC0) // mov eax, eax (zero-extends to rax!)
+		} else {
+			g.emit1(0x48); g.emit1(0x63); g.emit1(0xC0) // movsxd rax, eax
+		}
+	}
+}
+
+// SSE2 binary64 floating-point encoders (XMM0, XMM1)
+func (g *CodeGen) movqXmm0Rax() { g.emit1(0x66); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x6E); g.emit1(0xC0) }
+func (g *CodeGen) movqXmm1Rcx() { g.emit1(0x66); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x6E); g.emit1(0xC9) }
+func (g *CodeGen) movqRaxXmm0() { g.emit1(0x66); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x7E); g.emit1(0xC0) }
+func (g *CodeGen) addsd01() { g.emit1(0xF2); g.emit1(0x0F); g.emit1(0x58); g.emit1(0xC1) }
+func (g *CodeGen) subsd01() { g.emit1(0xF2); g.emit1(0x0F); g.emit1(0x5C); g.emit1(0xC1) }
+func (g *CodeGen) mulsd01() { g.emit1(0xF2); g.emit1(0x0F); g.emit1(0x59); g.emit1(0xC1) }
+func (g *CodeGen) divsd01() { g.emit1(0xF2); g.emit1(0x0F); g.emit1(0x5E); g.emit1(0xC1) }
+func (g *CodeGen) ucomisd01() { g.emit1(0x66); g.emit1(0x0F); g.emit1(0x2E); g.emit1(0xC1) }
+func (g *CodeGen) ucomisd10() { g.emit1(0x66); g.emit1(0x0F); g.emit1(0x2E); g.emit1(0xC8) }
+func (g *CodeGen) cvtsi2sd0Rax() { g.emit1(0xF2); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x2A); g.emit1(0xC0) }
+func (g *CodeGen) cvttsd2siRax0() { g.emit1(0xF2); g.emit1(0x48); g.emit1(0x0F); g.emit1(0x2C); g.emit1(0xC0) }
+func (g *CodeGen) setpCl() { g.emit1(0x0F); g.emit1(0x9A); g.emit1(0xC1); g.emit1(0x48); g.emit1(0x0F); g.emit1(0xB6); g.emit1(0xC9) }
+func (g *CodeGen) setnpCl() { g.emit1(0x0F); g.emit1(0x9B); g.emit1(0xC1); g.emit1(0x48); g.emit1(0x0F); g.emit1(0xB6); g.emit1(0xC9) }
 
 // mov dword [base + disp32], src32
 func (g *CodeGen) store32(base u8, disp i32, src u8) {
@@ -726,6 +808,76 @@ func (g *CodeGen) emitRuntimeEx(mainSym u32, hasInit bool) {
 	g.movRI64(RAX, 1)
 	g.ret()
 	g.recordFuncRec(RtStrCmp, cmpOff, u32(g.CodeLen), const []byte("runtime.str_cmp"), 0, 0)
+}
+
+func (g *CodeGen) emitUtf8Runtime() {
+	// 10. _zg_utf8_next(rdi=ptr, rsi=len, rdx=idx) -> rax=rune, rdx=width (1..4)
+	g.RtOff[RtUtf8Next-RtStart] = u32(g.CodeLen)
+	u8Off := u32(g.CodeLen)
+	// r8 = remaining = len - idx; r9 = ptr + idx
+	g.movRR(R8, RSI); g.subRR(R8, RDX)
+	g.movRR(R9, RDI); g.addRR(R9, RDX)
+	g.loadU8(RAX, R9, 0)
+	uNotAscii := g.newLabel()
+	uInvalid := g.newLabel()
+	uTry3 := g.newLabel()
+	uTry4 := g.newLabel()
+	g.cmpRI(RAX, 0x80)
+	g.jccLabel(CCAe, uNotAscii)
+	g.movRI64(RDX, 1)
+	g.ret()
+	g.bindLabel(uNotAscii)
+	// 2-byte: 0xC2 <= b0 <= 0xDF && rem >= 2
+	g.cmpRI(RAX, 0xC2); g.jccLabel(CCB, uInvalid)
+	g.cmpRI(RAX, 0xDF); g.jccLabel(CCA, uTry3)
+	g.cmpRI(R8, 2); g.jccLabel(CCLt, uInvalid)
+	g.loadU8(R10, R9, 1)
+	g.movRR(R11, R10); g.movRI64(RCX, 0xC0); g.andRR(R11, RCX); g.cmpRI(R11, 0x80); g.jccLabel(CCNe, uInvalid)
+	g.movRI64(RCX, 0x1F); g.andRR(RAX, RCX); g.movRI64(RCX, 6); g.shlCL(RAX)
+	g.movRI64(RCX, 0x3F); g.andRR(R10, RCX); g.orRR(RAX, R10)
+	g.movRI64(RDX, 2)
+	g.ret()
+	// 3-byte: 0xE0 <= b0 <= 0xEF && rem >= 3
+	g.bindLabel(uTry3)
+	g.cmpRI(RAX, 0xEF); g.jccLabel(CCA, uTry4)
+	g.cmpRI(R8, 3); g.jccLabel(CCLt, uInvalid)
+	g.loadU8(R10, R9, 1)
+	g.movRR(R11, R10); g.movRI64(RCX, 0xC0); g.andRR(R11, RCX); g.cmpRI(R11, 0x80); g.jccLabel(CCNe, uInvalid)
+	g.loadU8(R11, R9, 2)
+	g.movRR(RDX, R11); g.movRI64(RCX, 0xC0); g.andRR(RDX, RCX); g.cmpRI(RDX, 0x80); g.jccLabel(CCNe, uInvalid)
+	g.movRI64(RCX, 0x0F); g.andRR(RAX, RCX); g.movRI64(RCX, 12); g.shlCL(RAX)
+	g.movRI64(RCX, 0x3F); g.andRR(R10, RCX); g.movRI64(RCX, 6); g.shlCL(R10); g.orRR(RAX, R10)
+	g.movRI64(RCX, 0x3F); g.andRR(R11, RCX); g.orRR(RAX, R11)
+	g.cmpRI(RAX, 0x800); g.jccLabel(CCLt, uInvalid)
+	uSurrOk := g.newLabel()
+	g.cmpRI(RAX, 0xD800); g.jccLabel(CCLt, uSurrOk)
+	g.cmpRI(RAX, 0xDFFF); g.jccLabel(CCLe, uInvalid)
+	g.bindLabel(uSurrOk)
+	g.movRI64(RDX, 3)
+	g.ret()
+	// 4-byte: 0xF0 <= b0 <= 0xF4 && rem >= 4
+	g.bindLabel(uTry4)
+	g.cmpRI(RAX, 0xF4); g.jccLabel(CCA, uInvalid)
+	g.cmpRI(R8, 4); g.jccLabel(CCLt, uInvalid)
+	g.loadU8(R10, R9, 1)
+	g.movRR(R11, R10); g.movRI64(RCX, 0xC0); g.andRR(R11, RCX); g.cmpRI(R11, 0x80); g.jccLabel(CCNe, uInvalid)
+	g.loadU8(R11, R9, 2)
+	g.movRR(RDX, R11); g.movRI64(RCX, 0xC0); g.andRR(RDX, RCX); g.cmpRI(RDX, 0x80); g.jccLabel(CCNe, uInvalid)
+	g.loadU8(RSI, R9, 3)
+	g.movRR(RDX, RSI); g.movRI64(RCX, 0xC0); g.andRR(RDX, RCX); g.cmpRI(RDX, 0x80); g.jccLabel(CCNe, uInvalid)
+	g.movRI64(RCX, 0x07); g.andRR(RAX, RCX); g.movRI64(RCX, 18); g.shlCL(RAX)
+	g.movRI64(RCX, 0x3F); g.andRR(R10, RCX); g.movRI64(RCX, 12); g.shlCL(R10); g.orRR(RAX, R10)
+	g.movRI64(RCX, 0x3F); g.andRR(R11, RCX); g.movRI64(RCX, 6); g.shlCL(R11); g.orRR(RAX, R11)
+	g.movRI64(RCX, 0x3F); g.andRR(RSI, RCX); g.orRR(RAX, RSI)
+	g.cmpRI(RAX, 0x10000); g.jccLabel(CCLt, uInvalid)
+	g.cmpRI(RAX, 0x10FFFF); g.jccLabel(CCGt, uInvalid)
+	g.movRI64(RDX, 4)
+	g.ret()
+	g.bindLabel(uInvalid)
+	g.movRI64(RAX, 0xFFFD)
+	g.movRI64(RDX, 1)
+	g.ret()
+	g.recordFuncRec(RtUtf8Next, u8Off, u32(g.CodeLen), const []byte("runtime.utf8_next"), 0, 0)
 }
 
 func (g *CodeGen) recordFuncRec(sym u32, startOff u32, endOff u32, name const []byte, declFile u16, declLine u32) {
@@ -1801,7 +1953,14 @@ func (cx *GenCtx) emitExpr(en u32) decreases(MaxGenDepth - cx.G.depth) {
 	n := cx.Tr.Nodes[en]
 
 	if cx.Env.NodeIsConst[en] {
-		cx.G.movRI64(RAX, u64(cx.Env.NodeConstVal[en]))
+		if cx.Env.IsString(cx.Env.NodeType[en]) {
+			sb := cx.P.StrSlice(u32(cx.Env.NodeConstVal[en]))
+			roOff := cx.G.addRoBytes(sb)
+			cx.G.movRoAddr(RAX, roOff)
+			cx.G.movRI64(RDX, u64(len(sb)))
+		} else {
+			cx.G.movRI64(RAX, u64(cx.Env.NodeConstVal[en]))
+		}
 		cx.G.depth--
 		return
 	}

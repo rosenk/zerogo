@@ -1,0 +1,243 @@
+// Go `//go:build` constraint expression evaluator & filename GOOS/GOARCH filter (Layer-2 Total).
+package golex pure
+
+import "github.com/rosenk/zerogo/gopool"
+
+func isTagChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+// evalBuildTag returns whether a single Go build tag is active for ZeroGo's
+// default target: linux/amd64, unix, purego, zerogo, go1.1..go1.27 (not gc/cgo).
+func evalBuildTag(tag const []byte) bool {
+	if gopool.BytesEqStr(tag, "linux") || gopool.BytesEqStr(tag, "amd64") ||
+		gopool.BytesEqStr(tag, "unix") || gopool.BytesEqStr(tag, "purego") ||
+		gopool.BytesEqStr(tag, "zerogo") {
+		return true
+	}
+	// Support go1.1 .. go1.27 release tags
+	if len(tag) >= 5 && tag[0] == 'g' && tag[1] == 'o' && tag[2] == '1' && tag[3] == '.' {
+		var minor u32 = 0
+		valid := true
+		for i := usize(4); i < len(tag); i++ {
+			c := tag[i]
+			if c < '0' || c > '9' {
+				valid = false
+				break
+			}
+			minor = minor*10 + u32(c-'0')
+		}
+		if valid && minor >= 1 && minor <= 27 {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownGOOS(s const []byte) bool {
+	return gopool.BytesEqStr(s, "linux") || gopool.BytesEqStr(s, "windows") ||
+		gopool.BytesEqStr(s, "darwin") || gopool.BytesEqStr(s, "freebsd") ||
+		gopool.BytesEqStr(s, "openbsd") || gopool.BytesEqStr(s, "netbsd") ||
+		gopool.BytesEqStr(s, "dragonfly") || gopool.BytesEqStr(s, "solaris") ||
+		gopool.BytesEqStr(s, "illumos") || gopool.BytesEqStr(s, "aix") ||
+		gopool.BytesEqStr(s, "plan9") || gopool.BytesEqStr(s, "js") ||
+		gopool.BytesEqStr(s, "wasip1") || gopool.BytesEqStr(s, "android") ||
+		gopool.BytesEqStr(s, "ios") || gopool.BytesEqStr(s, "hurd")
+}
+
+func isKnownGOARCH(s const []byte) bool {
+	return gopool.BytesEqStr(s, "amd64") || gopool.BytesEqStr(s, "arm64") ||
+		gopool.BytesEqStr(s, "386") || gopool.BytesEqStr(s, "arm") ||
+		gopool.BytesEqStr(s, "wasm") || gopool.BytesEqStr(s, "ppc64") ||
+		gopool.BytesEqStr(s, "ppc64le") || gopool.BytesEqStr(s, "riscv64") ||
+		gopool.BytesEqStr(s, "s390x") || gopool.BytesEqStr(s, "mips") ||
+		gopool.BytesEqStr(s, "mipsle") || gopool.BytesEqStr(s, "mips64") ||
+		gopool.BytesEqStr(s, "mips64le") || gopool.BytesEqStr(s, "loong64")
+}
+
+// matchesFilenameConstraints enforces Go's `*_GOOS.go`, `*_GOARCH.go`, and `*_GOOS_GOARCH.go` rules.
+func matchesFilenameConstraints(path const []byte) bool {
+	// Extract basename without `.go`
+	start := usize(0)
+	for i := usize(0); i < len(path); i++ {
+		if path[i] == '/' {
+			start = i + 1
+		}
+	}
+	end := len(path)
+	if end >= start+3 && path[end-3] == '.' && path[end-2] == 'g' && path[end-1] == 'o' {
+		end -= 3
+	}
+	if end <= start {
+		return true
+	}
+	base := path[start:end]
+	// Find last two `_` segments
+	u1 := usize(0)
+	hasU1 := false
+	for i := len(base); i > 0; i-- {
+		if base[i-1] == '_' {
+			u1 = i - 1
+			hasU1 = true
+			break
+		}
+	}
+	if !hasU1 {
+		return true
+	}
+	last := base[u1+1:]
+	if isKnownGOARCH(last) {
+		if !gopool.BytesEqStr(last, "amd64") {
+			return false
+		}
+		// Check preceding segment for GOOS
+		for i := u1; i > 0; i-- {
+			if base[i-1] == '_' {
+				prev := base[i:u1]
+				if isKnownGOOS(prev) && !gopool.BytesEqStr(prev, "linux") {
+					return false
+				}
+				break
+			}
+		}
+		return true
+	}
+	if isKnownGOOS(last) {
+		return gopool.BytesEqStr(last, "linux")
+	}
+	return true
+}
+
+type buildExprParser struct {
+	expr  const []byte
+	pos   usize
+	depth u32
+}
+
+func (p *buildExprParser) skipWS() {
+	for ; p.pos < len(p.expr); p.pos++ {
+		c := p.expr[p.pos]
+		if c != ' ' && c != '\t' && c != '\r' {
+			break
+		}
+	}
+}
+
+func (p *buildExprParser) parseOr() bool decreases(32 - p.depth) {
+	if p.depth >= 32 {
+		return false
+	}
+	p.depth++
+	v := p.parseAnd()
+	for step := u32(0); step < 64; step++ {
+		p.skipWS()
+		if p.pos+1 < len(p.expr) && p.expr[p.pos] == '|' && p.expr[p.pos+1] == '|' {
+			p.pos += 2
+			rhs := p.parseAnd()
+			v = v || rhs
+		} else {
+			break
+		}
+	}
+	p.depth--
+	return v
+}
+
+func (p *buildExprParser) parseAnd() bool decreases(32 - p.depth) {
+	if p.depth >= 32 {
+		return false
+	}
+	p.depth++
+	v := p.parseUnary()
+	for step := u32(0); step < 64; step++ {
+		p.skipWS()
+		if p.pos+1 < len(p.expr) && p.expr[p.pos] == '&' && p.expr[p.pos+1] == '&' {
+			p.pos += 2
+			rhs := p.parseUnary()
+			v = v && rhs
+		} else {
+			break
+		}
+	}
+	p.depth--
+	return v
+}
+
+func (p *buildExprParser) parseUnary() bool decreases(32 - p.depth) {
+	if p.depth >= 32 {
+		return false
+	}
+	p.depth++
+	p.skipWS()
+	var res bool = false
+	if p.pos < len(p.expr) && p.expr[p.pos] == '!' {
+		p.pos++
+		res = !p.parseUnary()
+	} else if p.pos < len(p.expr) && p.expr[p.pos] == '(' {
+		p.pos++
+		res = p.parseOr()
+		p.skipWS()
+		if p.pos < len(p.expr) && p.expr[p.pos] == ')' {
+			p.pos++
+		}
+	} else {
+		start := p.pos
+		for ; p.pos < len(p.expr) && isTagChar(p.expr[p.pos]); p.pos++ {
+		}
+		if p.pos > start {
+			res = evalBuildTag(p.expr[start:p.pos])
+		}
+	}
+	p.depth--
+	return res
+}
+
+// EvalBuildExpr evaluates a single `//go:build` expression string (without prefix).
+func EvalBuildExpr(expr const []byte) bool {
+	p := buildExprParser{expr: expr, pos: 0, depth: 0}
+	return p.parseOr()
+}
+
+// MatchesBuildTags returns true if the Go source file at `path` with contents `src`
+// should be compiled for ZeroGo's linux/amd64 purego target.
+func MatchesBuildTags(path const []byte, src const []byte) bool {
+	if !matchesFilenameConstraints(path) {
+		return false
+	}
+	// Scan leading comment/blank lines before `package` clause for `//go:build ...`
+	n := len(src)
+	i := usize(0)
+	for line := u32(0); line < 256 && i < n; line++ {
+		ls := i
+		for ; i < n && src[i] != '\n'; i++ {
+		}
+		le := i
+		if i < n && src[i] == '\n' {
+			i++
+		}
+		// Trim leading spaces/tabs
+		for ; ls < le && (src[ls] == ' ' || src[ls] == '\t' || src[ls] == '\r'); ls++ {
+		}
+		if ls == le {
+			continue
+		}
+		if ls+1 < le && src[ls] == '/' && src[ls+1] == '/' {
+			// Check for `//go:build ` or `//go:build\t`
+			if ls+10 < le && gopool.BytesEqStr(src[ls:ls+10], "//go:build") &&
+				(src[ls+10] == ' ' || src[ls+10] == '\t') {
+				if !EvalBuildExpr(src[ls+11 : le]) {
+					return false
+				}
+			}
+			continue
+		}
+		if ls+1 < le && src[ls] == '/' && src[ls+1] == '*' {
+			// Skip block comment line (rare before package)
+			continue
+		}
+		// Reached non-comment code (e.g. `package ...`) -> stop scanning build tags
+		break
+	}
+	return true
+}

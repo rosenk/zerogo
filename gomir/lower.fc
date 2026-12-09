@@ -26,7 +26,25 @@ type LowerCtx struct {
 	breakBlk     [16]u32
 	contBlk      [16]u32
 	loopDepth    usize
+	labelNames   [32]u32
+	labelBlks    [32]u32
+	labelCnt     usize
 	depth        u32
+}
+
+func (lc *LowerCtx) getOrCreateLabelBlk(nameStr u32) u32 {
+	for i := usize(0); i < lc.labelCnt; i++ {
+		if lc.labelNames[i] == nameStr {
+			return lc.labelBlks[i]
+		}
+	}
+	b := lc.M.NewBlock(lc.curFn)
+	if lc.labelCnt < len(lc.labelNames) {
+		lc.labelNames[lc.labelCnt] = nameStr
+		lc.labelBlks[lc.labelCnt] = b
+		lc.labelCnt++
+	}
+	return b
 }
 
 func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, m *Program, fileNodes const []u32) {
@@ -49,7 +67,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 				if sid != 0 && m.SymToVal[sid] == 0 {
 					m.SymToVal[sid] = m.NewValT(env.Syms[sid].TypeID)
 				}
-			} else if nd.Kind == goast.NKFuncDecl && nd.C != 0 {
+			} else if nd.Kind == goast.NKFuncDecl && nd.C != 0 && nd.Flags == 0 {
 				sid := env.NodeSym[nid]
 				if sid != 0 && usize(m.FuncCount) < MaxFuncs {
 					fid := m.FuncCount
@@ -96,13 +114,49 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 		}
 	}
 
+	// Pass 1b: Also register all monomorphized generic functions!
+	for mi := u32(0); mi < env.MonoFuncCount; mi++ {
+		nid := env.MonoFuncs[mi]
+		nd := tr.Nodes[nid]
+		sid := env.NodeSym[nid]
+		if sid != 0 && nd.C != 0 && usize(m.FuncCount) < MaxFuncs {
+			fid := m.FuncCount
+			m.FuncCount++
+			m.SymToFunc[sid] = fid + 1
+			m.Funcs[fid] = Func{
+				SymID:      sid,
+				AstNode:    nid,
+				ParamStart: m.ParamCount,
+				RetVal:     m.NewVal(),
+			}
+			sn := tr.Nodes[nd.B]
+			sigT := env.Types[env.Syms[sid].TypeID]
+			for pi := u32(0); pi < sn.B; pi++ {
+				pid := tr.List[sn.A+pi]
+				psym := env.NodeSym[pid]
+				pty := env.TypeList[sigT.A+pi]
+				pv := m.NewValT(pty)
+				if psym != 0 {
+					m.SymToVal[psym] = pv
+				}
+				if usize(m.ParamCount) < len(m.ParamSyms) {
+					m.ParamSyms[m.ParamCount] = psym
+					m.ParamVals[m.ParamCount] = pv
+					m.ParamCount++
+					m.Funcs[fid].ParamCount++
+				}
+			}
+		}
+	}
+
 	// Pass 2: Lower every function body into basic blocks & 3-address MIR
 	for fi := u32(0); fi < m.FuncCount; fi++ {
 		lc.lowerFunc(fi)
 	}
 
 	// Pass 3: Synthesize `_zg_init` MIR function if any package-level `var` has an initializer
-	// (e.g. `var ErrUnsupported = New("unsupported operation")`, `var EOF = errors.New("EOF")`)!
+	// or any package defines `func init()`. Runs in topological package order:
+	// for each package, initializes package-level vars first, then calls its `init()` functions!
 	hasGlobInit := false
 	for fi := usize(0); fi < len(fileNodes); fi++ {
 		fnode := fileNodes[fi]
@@ -110,9 +164,17 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 		fn := tr.Nodes[fnode]
 		for i := u32(0); i < fn.B; i++ {
 			nid := tr.List[fn.A+i]
-			if tr.Nodes[nid].Kind == goast.NKVarDecl && tr.Nodes[nid].D != 0 {
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl && nd.D != 0 {
 				hasGlobInit = true
 				break
+			}
+			if nd.Kind == goast.NKFuncDecl && nd.C != 0 {
+				sid := env.NodeSym[nid]
+				if sid != 0 && (env.Syms[sid].Flags&16) != 0 {
+					hasGlobInit = true
+					break
+				}
 			}
 		}
 		if hasGlobInit { break }
@@ -132,23 +194,79 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 		m.Funcs[initFid].BlockStart = bStart
 		m.Blocks[entry].Flags |= 1
 		lc.curBlk = entry
-		for fi := usize(0); fi < len(fileNodes); fi++ {
-			fnode := fileNodes[fi]
-			if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile { continue }
-			fn := tr.Nodes[fnode]
-			for i := u32(0); i < fn.B; i++ {
-				nid := tr.List[fn.A+i]
-				nd := tr.Nodes[nid]
-				if nd.Kind == goast.NKVarDecl && nd.D != 0 {
-					sid := env.NodeSym[nid]
-					ty := env.Syms[sid].TypeID
-					rv := lc.lowerExpr(nd.D)
-					rty := env.DefaultType(env.NodeType[nd.D])
-					rv = lc.emitMaybeBox(rv, rty, ty, nd.D, nd.File, nd.Off)
-					sv := lc.symVal(sid)
-					m.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: ty, A: sid, B: rv, AstNode: nid, File: nd.File, Off: nd.Off})
+		// Group contiguous files by package (already in topological order)
+		var fi usize = 0
+		for step := usize(0); step < len(fileNodes) && fi < len(fileNodes); step++ {
+			// Find package ID of this group
+			var grpPkg u16 = 0
+			fnode0 := fileNodes[fi]
+			if fnode0 != 0 && tr.Nodes[fnode0].Kind == goast.NKFile {
+				fn0 := tr.Nodes[fnode0]
+				for k := u32(0); k < fn0.B; k++ {
+					sid0 := env.NodeSym[tr.List[fn0.A+k]]
+					if sid0 != 0 && env.Syms[sid0].PkgID != 0 {
+						grpPkg = env.Syms[sid0].PkgID
+						break
+					}
 				}
 			}
+			grpEnd := fi + 1
+			if grpPkg != 0 {
+				for grpEnd < len(fileNodes) {
+					fnG := fileNodes[grpEnd]
+					var nextPkg u16 = 0
+					if fnG != 0 && tr.Nodes[fnG].Kind == goast.NKFile {
+						fnn := tr.Nodes[fnG]
+						for k := u32(0); k < fnn.B; k++ {
+							sidG := env.NodeSym[tr.List[fnn.A+k]]
+							if sidG != 0 && env.Syms[sidG].PkgID != 0 {
+								nextPkg = env.Syms[sidG].PkgID
+								break
+							}
+						}
+					}
+					if nextPkg != grpPkg {
+						break
+					}
+					grpEnd++
+				}
+			}
+			// 1. Package-level var initializers in this package
+			for gi := fi; gi < grpEnd; gi++ {
+				fnode := fileNodes[gi]
+				if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile { continue }
+				fn := tr.Nodes[fnode]
+				for i := u32(0); i < fn.B; i++ {
+					nid := tr.List[fn.A+i]
+					nd := tr.Nodes[nid]
+					if nd.Kind == goast.NKVarDecl && nd.D != 0 {
+						sid := env.NodeSym[nid]
+						ty := env.Syms[sid].TypeID
+						rv := lc.lowerExpr(nd.D)
+						rty := env.DefaultType(env.NodeType[nd.D])
+						rv = lc.emitMaybeBox(rv, rty, ty, nd.D, nd.File, nd.Off)
+						sv := lc.symVal(sid)
+						m.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: ty, A: sid, B: rv, AstNode: nid, File: nd.File, Off: nd.Off})
+					}
+				}
+			}
+			// 2. Package `func init()` calls in this package
+			for gi := fi; gi < grpEnd; gi++ {
+				fnode := fileNodes[gi]
+				if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile { continue }
+				fn := tr.Nodes[fnode]
+				for i := u32(0); i < fn.B; i++ {
+					nid := tr.List[fn.A+i]
+					nd := tr.Nodes[nid]
+					if nd.Kind == goast.NKFuncDecl && nd.C != 0 {
+						sid := env.NodeSym[nid]
+						if sid != 0 && (env.Syms[sid].Flags&16) != 0 {
+							m.EmitInst(lc.curBlk, Inst{Op: OpCall, Dst: 0, Aux: 0, Type: gotype.TYVoid, A: sid, B: m.ArgCount, C: 0, AstNode: nid, File: nd.File, Off: nd.Off})
+						}
+					}
+				}
+			}
+			fi = grpEnd
 		}
 		m.EmitInst(lc.curBlk, Inst{Op: OpReturn, Aux: 0})
 		m.Blocks[lc.curBlk].Flags |= 4
@@ -212,6 +330,7 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 	lc.inGoroutine = false
 	lc.inDefer = false
 	lc.loopDepth = 0
+	lc.labelCnt = 0
 	fn := lc.M.Funcs[fid]
 	nd := lc.Tr.Nodes[fn.AstNode]
 
@@ -221,6 +340,25 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 	lc.M.Funcs[fid].BlockStart = bStart
 	lc.M.Blocks[entry].Flags |= 1
 	lc.curBlk = entry
+
+	// Zero-initialize any named return variables at function entry
+	sn := lc.Tr.Nodes[nd.B]
+	for ri := u32(0); ri < sn.D; ri++ {
+		rid := lc.Tr.List[sn.C+ri]
+		rsym := lc.Env.NodeSym[rid]
+		if rsym != 0 {
+			rty := lc.Env.Syms[rsym].TypeID
+			sv := lc.symVal(rsym)
+			if lc.Env.SizeOf(rty) <= 8 && !lc.Env.IsString(rty) && !lc.Env.IsIface(rty) {
+				zv := lc.emitConstI64(0, rty, rid, nd.File, nd.Off)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: rty, A: rsym, B: zv, AstNode: rid, File: nd.File, Off: nd.Off})
+			} else {
+				ap := lc.M.NewValT(gotype.TYInt)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpAddrSym, Dst: ap, Type: gotype.TYInt, A: rsym, AstNode: rid, File: nd.File, Off: nd.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpZeroSlot, A: ap, B: lc.Env.SizeOf(rty), AstNode: rid, File: nd.File, Off: nd.Off})
+			}
+		}
+	}
 
 	lc.lowerBlock(nd.C)
 
@@ -292,8 +430,14 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			rv = lc.emitMaybeBox(rv, rty, ty, n.D, n.File, n.Off)
 			lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: ty, A: sid, B: rv, AstNode: sn, File: n.File, Off: n.Off})
 		} else {
-			zv := lc.emitConstI64(0, ty, sn, n.File, n.Off)
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: ty, A: sid, B: zv, AstNode: sn, File: n.File, Off: n.Off})
+			if lc.Env.SizeOf(ty) <= 8 && !lc.Env.IsString(ty) && !lc.Env.IsIface(ty) {
+				zv := lc.emitConstI64(0, ty, sn, n.File, n.Off)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: ty, A: sid, B: zv, AstNode: sn, File: n.File, Off: n.Off})
+			} else {
+				ap := lc.M.NewValT(gotype.TYInt)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpAddrSym, Dst: ap, Type: gotype.TYInt, A: sid, AstNode: sn, File: n.File, Off: n.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpZeroSlot, A: ap, B: lc.Env.SizeOf(ty), AstNode: sn, File: n.File, Off: n.Off})
+			}
 		}
 	} else if n.Kind == goast.NKShortDecl {
 		if n.D == 1 && n.B == 2 {
@@ -468,30 +612,63 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		lc.M.Funcs[lc.curFn].HasReturn = true
 		var r0v u32 = 0
 		var r1v u32 = 0
-		if n.B >= 1 {
-			r0 := lc.Tr.List[n.A]
-			r0v = lc.lowerExpr(r0)
-			fsym := lc.M.Funcs[lc.curFn].SymID
-			ft := lc.Env.Types[lc.Env.Syms[fsym].TypeID]
-			if ft.D >= 1 {
-				retTy := lc.Env.TypeList[ft.C]
-				rty := lc.Env.DefaultType(lc.Env.NodeType[r0])
-				r0v = lc.emitMaybeBox(r0v, rty, retTy, r0, n.File, n.Off)
+		var retAux u8 = u8(n.B)
+		fsym := lc.M.Funcs[lc.curFn].SymID
+		ft := lc.Env.Types[lc.Env.Syms[fsym].TypeID]
+		if n.B == 0 && ft.D > 0 {
+			// Naked `return` with named return values!
+			fnNd := lc.Tr.Nodes[lc.M.Funcs[lc.curFn].AstNode]
+			sigNd := lc.Tr.Nodes[fnNd.B]
+			if sigNd.D >= 1 {
+				rsym0 := lc.Env.NodeSym[lc.Tr.List[sigNd.C]]
+				retTy0 := lc.Env.TypeList[ft.C]
+				if rsym0 != 0 {
+					r0v = lc.M.NewValT(retTy0)
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymLoad, Dst: r0v, Type: retTy0, A: rsym0, B: lc.symVal(rsym0), AstNode: sn, File: n.File, Off: n.Off})
+				} else {
+					r0v = lc.emitConstI64(0, retTy0, sn, n.File, n.Off)
+				}
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpCopy, Dst: lc.M.Funcs[lc.curFn].RetVal, A: r0v, AstNode: sn, File: n.File, Off: n.Off})
+				retAux = 1
 			}
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpCopy, Dst: lc.M.Funcs[lc.curFn].RetVal, A: r0v, AstNode: r0, File: n.File, Off: n.Off})
-		}
-		if n.B >= 2 {
-			r1 := lc.Tr.List[n.A+1]
-			r1v = lc.lowerExpr(r1)
-			fsym := lc.M.Funcs[lc.curFn].SymID
-			ft := lc.Env.Types[lc.Env.Syms[fsym].TypeID]
-			if ft.D >= 2 {
+			if sigNd.D >= 2 {
+				rsym1 := lc.Env.NodeSym[lc.Tr.List[sigNd.C+1]]
 				retTy1 := lc.Env.TypeList[ft.C+1]
-				rty1 := lc.Env.DefaultType(lc.Env.NodeType[r1])
-				r1v = lc.emitMaybeBox(r1v, rty1, retTy1, r1, n.File, n.Off)
+				if rsym1 != 0 {
+					r1v = lc.M.NewValT(retTy1)
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymLoad, Dst: r1v, Type: retTy1, A: rsym1, B: lc.symVal(rsym1), AstNode: sn, File: n.File, Off: n.Off})
+				} else {
+					r1v = lc.emitConstI64(0, retTy1, sn, n.File, n.Off)
+				}
+				retAux = 2
+			}
+		} else {
+			if n.B >= 1 {
+				r0 := lc.Tr.List[n.A]
+				r0v = lc.lowerExpr(r0)
+				if n.B == 1 && ft.D >= 2 && lc.Tr.Nodes[r0].Kind == goast.NKCall {
+					// Forwarding multi-return call: `return f()` where `f()` returns 2 values!
+					r1v = r0v + 1
+					retAux = 2
+				}
+				if ft.D >= 1 {
+					retTy := lc.Env.TypeList[ft.C]
+					rty := lc.Env.DefaultType(lc.Env.NodeType[r0])
+					r0v = lc.emitMaybeBox(r0v, rty, retTy, r0, n.File, n.Off)
+				}
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpCopy, Dst: lc.M.Funcs[lc.curFn].RetVal, A: r0v, AstNode: r0, File: n.File, Off: n.Off})
+			}
+			if n.B >= 2 {
+				r1 := lc.Tr.List[n.A+1]
+				r1v = lc.lowerExpr(r1)
+				if ft.D >= 2 {
+					retTy1 := lc.Env.TypeList[ft.C+1]
+					rty1 := lc.Env.DefaultType(lc.Env.NodeType[r1])
+					r1v = lc.emitMaybeBox(r1v, rty1, retTy1, r1, n.File, n.Off)
+				}
 			}
 		}
-		lc.M.EmitInst(lc.curBlk, Inst{Op: OpReturn, Aux: u8(n.B), A: r0v, B: r1v, AstNode: sn, File: n.File, Off: n.Off})
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpReturn, Aux: retAux, A: r0v, B: r1v, AstNode: sn, File: n.File, Off: n.Off})
 		lc.M.Blocks[lc.curBlk].Flags |= 4
 	} else if n.Kind == goast.NKIf {
 		if n.A != 0 { lc.lowerStmt(n.A) }
@@ -585,6 +762,21 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: tb, File: n.File, Off: n.Off})
 			lc.linkEdge(lc.curBlk, tb)
 		}
+	} else if n.Kind == goast.NKLabel {
+		lb := lc.getOrCreateLabelBlk(n.Name)
+		if !lc.curBlockTerminated() {
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: lb, File: n.File, Off: n.Off})
+			lc.linkEdge(lc.curBlk, lb)
+		}
+		lc.curBlk = lb
+		if n.A != 0 {
+			lc.lowerStmt(n.A)
+		}
+	} else if n.Kind == goast.NKGoto {
+		lb := lc.getOrCreateLabelBlk(n.Name)
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: lb, File: n.File, Off: n.Off})
+		lc.linkEdge(lc.curBlk, lb)
+		lc.curBlk = lc.M.NewBlock(lc.curFn)
 	}
 	lc.depth--
 }
@@ -643,6 +835,14 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	zeroV := lc.emitConstI64(0, gotype.TYInt, sn, n.File, n.Off)
 	lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: gotype.TYInt, A: idxPtr, B: zeroV, File: n.File, Off: n.Off})
 
+	var stepPtr u32 = 0
+	if isStrRange {
+		stepPtr = lc.M.NewValT(gotype.TYInt)
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpStackSlot, Dst: stepPtr, Type: gotype.TYInt, A: 8, File: n.File, Off: n.Off})
+		one0 := lc.emitConstI64(1, gotype.TYInt, sn, n.File, n.Off)
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: gotype.TYInt, A: stepPtr, B: one0, File: n.File, Off: n.Off})
+	}
+
 	hdrBlk := lc.M.NewBlock(lc.curFn)
 	bodyBlk := lc.M.NewBlock(lc.curFn)
 	postBlk := lc.M.NewBlock(lc.curFn)
@@ -685,6 +885,19 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			sv := lc.symVal(vSym)
 			lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: valTy, A: vSym, B: vv, File: n.File, Off: n.Off})
 		}
+	} else if isStrRange {
+		if kSym != 0 {
+			sv := lc.symVal(kSym)
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: gotype.TYInt, A: kSym, B: curIdx, File: n.File, Off: n.Off})
+		}
+		rv := lc.M.NewValT(gotype.TYInt32)
+		wv := lc.M.NewValT(gotype.TYInt) // rv + 1!
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpUtf8Next, Dst: rv, Type: gotype.TYInt32, A: iterV, B: curIdx, File: n.File, Off: n.Off})
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: gotype.TYInt, A: stepPtr, B: wv, File: n.File, Off: n.Off})
+		if vSym != 0 {
+			sv := lc.symVal(vSym)
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: gotype.TYInt32, A: vSym, B: rv, File: n.File, Off: n.Off})
+		}
 	} else {
 		if kSym != 0 {
 			sv := lc.symVal(kSym)
@@ -693,10 +906,7 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		if vSym != 0 && !isIntRange {
 			vty := lc.Env.Syms[vSym].TypeID
 			var ev u32 = 0
-			if isStrRange {
-				ev = lc.M.NewValT(gotype.TYUint8)
-				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStrIndex, Aux: 1, Dst: ev, Type: gotype.TYUint8, A: iterV, B: curIdx, File: n.File, Off: n.Off})
-			} else if isSliceRange || isArrRange {
+			if isSliceRange || isArrRange {
 				ea := lc.M.NewValT(gotype.TYInt)
 				lc.M.EmitInst(lc.curBlk, Inst{Op: OpIndexAddr, Aux: 1, Dst: ea, Type: gotype.TYInt, A: iterV, B: curIdx, C: iterTy, File: n.File, Off: n.Off})
 				ev = lc.M.NewValT(vty)
@@ -722,9 +932,15 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	lc.curBlk = postBlk
 	ci2 := lc.M.NewValT(gotype.TYInt)
 	lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: ci2, Type: gotype.TYInt, A: idxPtr, File: n.File, Off: n.Off})
-	oneV := lc.emitConstI64(1, gotype.TYInt, sn, n.File, n.Off)
+	var incV u32 = 0
+	if isStrRange {
+		incV = lc.M.NewValT(gotype.TYInt)
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: incV, Type: gotype.TYInt, A: stepPtr, File: n.File, Off: n.Off})
+	} else {
+		incV = lc.emitConstI64(1, gotype.TYInt, sn, n.File, n.Off)
+	}
 	nxt := lc.M.NewValT(gotype.TYInt)
-	lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: golex.TokPlus, Dst: nxt, Type: gotype.TYInt, A: ci2, B: oneV, File: n.File, Off: n.Off})
+	lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: golex.TokPlus, Dst: nxt, Type: gotype.TYInt, A: ci2, B: incV, File: n.File, Off: n.Off})
 	lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: gotype.TYInt, A: idxPtr, B: nxt, File: n.File, Off: n.Off})
 	lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: hdrBlk, File: n.File, Off: n.Off})
 	lc.linkEdge(lc.curBlk, hdrBlk)
@@ -734,9 +950,105 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	n := lc.Tr.Nodes[sn]
 	if n.A != 0 { lc.lowerStmt(n.A) }
+	if n.Flags == 1 {
+		// Type switch: `switch [v :=] x.(type) { case T1, T2: ... default: ... }`
+		var assertExpr u32 = 0
+		if n.B != 0 {
+			bn := lc.Tr.Nodes[n.B]
+			if bn.Kind == goast.NKShortDecl && bn.D >= 1 {
+				rhs0 := lc.Tr.List[bn.C]
+				if lc.Tr.Nodes[rhs0].Kind == goast.NKTypeAssert {
+					assertExpr = lc.Tr.Nodes[rhs0].A
+				} else {
+					assertExpr = rhs0
+				}
+			} else if bn.Kind == goast.NKTypeAssert {
+				assertExpr = bn.A
+			}
+		}
+		ifaceV := lc.lowerExpr(assertExpr)
+		ifaceTy := lc.Env.DefaultType(lc.Env.NodeType[assertExpr])
+		mergeBlk := lc.M.NewBlock(lc.curFn)
+		var defCaseIdx i32 = -1
+		for i := u32(0); i < n.D; i++ {
+			cid := lc.Tr.List[n.C+i]
+			cn := lc.Tr.Nodes[cid]
+			if cn.B == 0 {
+				defCaseIdx = i32(i)
+				continue
+			}
+			bodyBlk := lc.M.NewBlock(lc.curFn)
+			nextChk := lc.M.NewBlock(lc.curFn)
+			var singleAssertV u32 = 0
+			for e := u32(0); e < cn.B; e++ {
+				ti := lc.Tr.List[cn.A+e]
+				cty := lc.Env.NodeType[ti]
+				var okV u32 = 0
+				if cty == gotype.TYUntypedNil || cty == 0 {
+					okV = lc.M.NewValT(gotype.TYBool)
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpIfaceCmp, Aux: golex.TokEqEq, Dst: okV, Type: gotype.TYBool, A: ifaceV, C: 1, AstNode: ti, File: n.File, Off: n.Off})
+				} else {
+					av := lc.M.NewValT(cty)
+					okV = lc.M.NewValT(gotype.TYBool) // av + 1
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpTypeAssert, Dst: av, Type: cty, A: ifaceV, AstNode: ti, File: n.File, Off: n.Off})
+					if e == 0 { singleAssertV = av }
+				}
+				var failTarget u32 = nextChk
+				if e+1 < cn.B {
+					failTarget = lc.M.NewBlock(lc.curFn)
+				}
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBranch, A: okV, B: bodyBlk, C: failTarget, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, bodyBlk); lc.linkEdge(lc.curBlk, failTarget)
+				lc.curBlk = failTarget
+			}
+			lc.curBlk = bodyBlk
+			vsym := lc.Env.NodeSym[cid]
+			if vsym != 0 {
+				vty := lc.Env.Syms[vsym].TypeID
+				sv := lc.symVal(vsym)
+				if cn.B == 1 && singleAssertV != 0 {
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: vty, A: vsym, B: singleAssertV, AstNode: cid, File: cn.File, Off: cn.Off})
+				} else {
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: ifaceTy, A: vsym, B: ifaceV, AstNode: cid, File: cn.File, Off: cn.Off})
+				}
+			}
+			for s := u32(0); s < cn.D; s++ {
+				if lc.curBlockTerminated() { break }
+				lc.lowerStmt(lc.Tr.List[cn.C+s])
+			}
+			if !lc.curBlockTerminated() {
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: mergeBlk, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, mergeBlk)
+			}
+			lc.curBlk = nextChk
+		}
+		if defCaseIdx >= 0 {
+			cid := lc.Tr.List[n.C+u32(defCaseIdx)]
+			cn := lc.Tr.Nodes[cid]
+			vsym := lc.Env.NodeSym[cid]
+			if vsym != 0 {
+				sv := lc.symVal(vsym)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: ifaceTy, A: vsym, B: ifaceV, AstNode: cid, File: cn.File, Off: cn.Off})
+			}
+			for s := u32(0); s < cn.D; s++ {
+				if lc.curBlockTerminated() { break }
+				lc.lowerStmt(lc.Tr.List[cn.C+s])
+			}
+		}
+		if !lc.curBlockTerminated() {
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: mergeBlk, File: n.File, Off: n.Off})
+			lc.linkEdge(lc.curBlk, mergeBlk)
+		}
+		lc.curBlk = mergeBlk
+		return
+	}
 	hasTag := n.B != 0
 	var tagV u32 = 0
-	if hasTag { tagV = lc.lowerExpr(n.B) }
+	var tagIsStr bool = false
+	if hasTag {
+		tagV = lc.lowerExpr(n.B)
+		tagIsStr = lc.Env.IsString(lc.Env.DefaultType(lc.Env.NodeType[n.B]))
+	}
 	mergeBlk := lc.M.NewBlock(lc.curFn)
 	var defCaseIdx i32 = -1
 	for i := u32(0); i < n.D; i++ {
@@ -752,7 +1064,11 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			var cmpV u32 = ev
 			if hasTag {
 				cmpV = lc.M.NewValT(gotype.TYBool)
-				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: golex.TokEqEq, Dst: cmpV, Type: gotype.TYBool, A: tagV, B: ev, File: n.File, Off: n.Off})
+				if tagIsStr {
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpStrCmp, Aux: golex.TokEqEq, Dst: cmpV, Type: gotype.TYBool, A: tagV, B: ev, File: n.File, Off: n.Off})
+				} else {
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: golex.TokEqEq, Dst: cmpV, Type: gotype.TYBool, A: tagV, B: ev, File: n.File, Off: n.Off})
+				}
 			}
 			var failTarget u32 = nextChk
 			if e+1 < cn.B {
@@ -857,7 +1173,12 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 	var res u32 = 0
 
 	if lc.Env.NodeIsConst[en] {
-		res = lc.emitConstI64(lc.Env.NodeConstVal[en], ty, en, n.File, n.Off)
+		if lc.Env.IsString(ty) {
+			res = lc.M.NewValT(gotype.TYString)
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpStrLit, Dst: res, Type: gotype.TYString, A: u32(lc.Env.NodeConstVal[en]), AstNode: en, File: n.File, Off: n.Off})
+		} else {
+			res = lc.emitConstI64(lc.Env.NodeConstVal[en], ty, en, n.File, n.Off)
+		}
 	} else if n.Kind == goast.NKStrLit {
 		res = lc.M.NewValT(gotype.TYString)
 		lc.M.EmitInst(lc.curBlk, Inst{Op: OpStrLit, Dst: res, Type: gotype.TYString, A: n.Name, AstNode: en, File: n.File, Off: n.Off})
@@ -879,6 +1200,8 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				sid := lc.Env.NodeSym[n.A]
 				res = lc.M.NewValT(ty)
 				lc.M.EmitInst(lc.curBlk, Inst{Op: OpAddrSym, Dst: res, Type: ty, A: sid, B: aid, AstNode: en, File: n.File, Off: n.Off})
+			} else if lc.Tr.Nodes[n.A].Kind == goast.NKIndex || lc.Tr.Nodes[n.A].Kind == goast.NKSelector {
+				res = lc.lowerLValueAddr(n.A)
 			} else {
 				res = lc.M.NewValT(ty)
 				lc.M.EmitInst(lc.curBlk, Inst{Op: OpAlloc, Dst: res, Type: ty, A: aid, AstNode: en, File: n.File, Off: n.Off})
@@ -1103,11 +1426,23 @@ func (lc *LowerCtx) lowerCompLitInto(dstPtr u32, ty u32, litNode u32) decreases(
 			}
 		} else if u != 0 && lc.Env.Types[u].Kind == gotype.TKArray {
 			ety := lc.Env.Types[u].A
-			ev := lc.lowerExpr(el)
-			idxV := lc.emitConstI64(i64(i), gotype.TYInt, el, en.File, en.Off)
+			var idxVal i64 = i64(i)
+			var valNode u32 = el
+			if en.Kind == goast.NKKeyVal {
+				if lc.Env.NodeIsConst[en.A] {
+					idxVal = lc.Env.NodeConstVal[en.A]
+				}
+				valNode = en.B
+			}
+			idxV := lc.emitConstI64(idxVal, gotype.TYInt, el, en.File, en.Off)
 			ea := lc.M.NewValT(gotype.TYInt)
 			lc.M.EmitInst(lc.curBlk, Inst{Op: OpIndexAddr, Aux: 1, Dst: ea, Type: gotype.TYInt, A: dstPtr, B: idxV, C: ty, AstNode: el, File: en.File, Off: en.Off})
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: ety, A: ea, B: ev, AstNode: el, File: en.File, Off: en.Off})
+			if lc.Tr.Nodes[valNode].Kind == goast.NKCompLit {
+				lc.lowerCompLitInto(ea, ety, valNode)
+			} else {
+				ev := lc.lowerExpr(valNode)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: ety, A: ea, B: ev, AstNode: el, File: en.File, Off: en.Off})
+			}
 		}
 	}
 	lc.depth--
@@ -1189,6 +1524,64 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			uSt := lc.Env.Under(resTy)
 			var ety u32 = 0
 			if uSt != 0 && lc.Env.Types[uSt].Kind == gotype.TKSlice { ety = lc.Env.Types[uSt].A }
+			if n.Flags == 1 && n.C == 2 {
+				// `append(dst, src...)` where `src` is `[]T` or `string` (for `[]byte`)!
+				srcNode := lc.Tr.List[n.B+1]
+				srcV := lc.lowerExpr(srcNode)
+				srcTy := lc.Env.DefaultType(lc.Env.NodeType[srcNode])
+				isStrSrc := lc.Env.IsString(srcTy)
+				dstSlot := lc.M.NewValT(gotype.TYInt)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStackSlot, Dst: dstSlot, Type: gotype.TYInt, A: 24, File: n.File, Off: n.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: resTy, A: dstSlot, B: slV, File: n.File, Off: n.Off})
+				asLen := lc.M.ArgCount
+				lc.M.AddArg(srcV)
+				srcLen := lc.M.NewValT(gotype.TYInt)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBuiltin, Aux: gotype.BiLen, Dst: srcLen, Type: gotype.TYInt, A: srcTy, B: asLen, C: 1, File: n.File, Off: n.Off})
+				idxSlot := lc.M.NewValT(gotype.TYInt)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStackSlot, Dst: idxSlot, Type: gotype.TYInt, A: 8, File: n.File, Off: n.Off})
+				z0 := lc.emitConstI64(0, gotype.TYInt, en, n.File, n.Off)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: gotype.TYInt, A: idxSlot, B: z0, File: n.File, Off: n.Off})
+				hdrB := lc.M.NewBlock(lc.curFn)
+				bodyB := lc.M.NewBlock(lc.curFn)
+				doneB := lc.M.NewBlock(lc.curFn)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: hdrB, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, hdrB)
+				lc.curBlk = hdrB
+				ci := lc.M.NewValT(gotype.TYInt)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: ci, Type: gotype.TYInt, A: idxSlot, File: n.File, Off: n.Off})
+				cnd := lc.M.NewValT(gotype.TYBool)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: golex.TokLt, Dst: cnd, Type: gotype.TYBool, A: ci, B: srcLen, File: n.File, Off: n.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBranch, A: cnd, B: bodyB, C: doneB, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, bodyB); lc.linkEdge(lc.curBlk, doneB)
+				lc.curBlk = bodyB
+				var elemV u32 = 0
+				if isStrSrc {
+					elemV = lc.M.NewValT(gotype.TYUint8)
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpStrIndex, Aux: 1, Dst: elemV, Type: gotype.TYUint8, A: srcV, B: ci, File: n.File, Off: n.Off})
+				} else {
+					ea := lc.M.NewValT(gotype.TYInt)
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpIndexAddr, Aux: 1, Dst: ea, Type: gotype.TYInt, A: srcV, B: ci, C: srcTy, File: n.File, Off: n.Off})
+					elemV = lc.M.NewValT(ety)
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: elemV, Type: ety, A: ea, File: n.File, Off: n.Off})
+				}
+				curDst := lc.M.NewValT(resTy)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: curDst, Type: resTy, A: dstSlot, File: n.File, Off: n.Off})
+				asAp := lc.M.ArgCount
+				lc.M.AddArg(curDst); lc.M.AddArg(elemV)
+				newDst := lc.M.NewValT(resTy)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBuiltin, Aux: gotype.BiAppend, Dst: newDst, Type: resTy, B: asAp, C: 2, AstNode: en, File: n.File, Off: n.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: resTy, A: dstSlot, B: newDst, File: n.File, Off: n.Off})
+				oneV := lc.emitConstI64(1, gotype.TYInt, en, n.File, n.Off)
+				ni := lc.M.NewValT(gotype.TYInt)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: golex.TokPlus, Dst: ni, Type: gotype.TYInt, A: ci, B: oneV, File: n.File, Off: n.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: gotype.TYInt, A: idxSlot, B: ni, File: n.File, Off: n.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: hdrB, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, hdrB)
+				lc.curBlk = doneB
+				res := lc.M.NewValT(resTy)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: res, Type: resTy, A: dstSlot, File: n.File, Off: n.Off})
+				return res
+			}
 			var avs [32]u32
 			avs[0] = slV
 			cnt := u32(1)
@@ -1203,6 +1596,37 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			for k := u32(0); k < cnt; k++ { lc.M.AddArg(avs[k]) }
 			res := lc.M.NewValT(resTy)
 			lc.M.EmitInst(lc.curBlk, Inst{Op: OpBuiltin, Aux: gotype.BiAppend, Dst: res, Type: resTy, B: as, C: cnt, AstNode: en, File: n.File, Off: n.Off})
+			return res
+		}
+		if (bi == gotype.BiMin || bi == gotype.BiMax) && n.C >= 1 {
+			accPtr := lc.M.NewValT(gotype.TYInt)
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpStackSlot, Dst: accPtr, Type: gotype.TYInt, A: lc.Env.SizeOf(resTy), File: n.File, Off: n.Off})
+			v0 := lc.lowerExpr(lc.Tr.List[n.B])
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: resTy, A: accPtr, B: v0, File: n.File, Off: n.Off})
+			var cmpTok u8 = golex.TokLt
+			if bi == gotype.BiMax { cmpTok = golex.TokGt }
+			for k := u32(1); k < n.C; k++ {
+				vk := lc.lowerExpr(lc.Tr.List[n.B+k])
+				curA := lc.M.NewValT(resTy)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: curA, Type: resTy, A: accPtr, File: n.File, Off: n.Off})
+				cnd := lc.M.NewValT(gotype.TYBool)
+				if lc.Env.IsString(resTy) {
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpStrCmp, Aux: cmpTok, Dst: cnd, Type: gotype.TYBool, A: vk, B: curA, File: n.File, Off: n.Off})
+				} else {
+					lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: cmpTok, Dst: cnd, Type: gotype.TYBool, A: vk, B: curA, File: n.File, Off: n.Off})
+				}
+				updB := lc.M.NewBlock(lc.curFn)
+				mrgB := lc.M.NewBlock(lc.curFn)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpBranch, A: cnd, B: updB, C: mrgB, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, updB); lc.linkEdge(lc.curBlk, mrgB)
+				lc.curBlk = updB
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: resTy, A: accPtr, B: vk, File: n.File, Off: n.Off})
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpJump, A: mrgB, File: n.File, Off: n.Off})
+				lc.linkEdge(lc.curBlk, mrgB)
+				lc.curBlk = mrgB
+			}
+			res := lc.M.NewValT(resTy)
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: res, Type: resTy, A: accPtr, File: n.File, Off: n.Off})
 			return res
 		}
 		if bi == gotype.BiDelete && n.C == 2 {
@@ -1243,7 +1667,7 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		return 0
 	}
 
-	// 4. Compile-time `fmt.Println` / `fmt.Print` / `fmt.Printf`
+	// 4. Compile-time `fmt.Println` / `fmt.Print` / `fmt.Printf` and `unsafe.*` intrinsics
 	if callee.Kind == goast.NKSelector && cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymPkg {
 		pkgNm := lc.P.StrSlice(lc.Env.Syms[cs].Name)
 		fnNm := lc.P.StrSlice(callee.Name)
@@ -1260,6 +1684,30 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				as := lc.M.ArgCount
 				for k := u32(0); k < cnt; k++ { lc.M.AddArg(avs[k]) }
 				lc.M.EmitInst(lc.curBlk, Inst{Op: OpFmtCall, Aux: fk, B: as, C: cnt, AstNode: en, File: n.File, Off: n.Off})
+			}
+		} else if (lc.Env.Syms[cs].CapMask&gotype.CapUnsafe) != 0 {
+			if gopool.BytesEqStr(fnNm, "String") && n.C >= 2 {
+				pv := lc.lowerExpr(lc.Tr.List[n.B])
+				lv := lc.lowerExpr(lc.Tr.List[n.B+1])
+				res := lc.M.NewValT(gotype.TYString)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpMakeStr, Dst: res, Type: gotype.TYString, A: pv, B: lv, AstNode: en, File: n.File, Off: n.Off})
+				return res
+			}
+			if gopool.BytesEqStr(fnNm, "Slice") && n.C >= 2 {
+				pv := lc.lowerExpr(lc.Tr.List[n.B])
+				lv := lc.lowerExpr(lc.Tr.List[n.B+1])
+				res := lc.M.NewValT(resTy)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpMakeSlice, Dst: res, Type: resTy, A: pv, B: lv, AstNode: en, File: n.File, Off: n.Off})
+				return res
+			}
+			if (gopool.BytesEqStr(fnNm, "StringData") || gopool.BytesEqStr(fnNm, "SliceData")) && n.C >= 1 {
+				sv := lc.lowerExpr(lc.Tr.List[n.B])
+				res := lc.M.NewValT(resTy)
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpDataPtr, Dst: res, Type: resTy, A: sv, AstNode: en, File: n.File, Off: n.Off})
+				return res
+			}
+			if gopool.BytesEqStr(fnNm, "Sizeof") && n.C >= 1 {
+				return lc.emitConstI64(lc.Env.NodeConstVal[en], gotype.TYUintptr, en, n.File, n.Off)
 			}
 		}
 		return 0
@@ -1320,7 +1768,15 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 	var ft gotype.Type
 	hasSig := cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymFunc
 	if hasSig { ft = lc.Env.Types[lc.Env.Syms[cs].TypeID] }
+	isVariadicPack := hasSig && (ft.Flags&1) != 0 && ft.B >= 1 && n.Flags == 0
+	fixedCnt := ft.B
+	if isVariadicPack {
+		fixedCnt = ft.B - 1
+	}
 	for k := u32(0); k < n.C && argCnt < 33; k++ {
+		if isVariadicPack && k >= fixedCnt {
+			break
+		}
 		an := lc.Tr.List[n.B+k]
 		av := lc.lowerExpr(an)
 		if hasSig && k < ft.B {
@@ -1328,6 +1784,34 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			av = lc.emitMaybeBox(av, lc.Env.DefaultType(lc.Env.NodeType[an]), pty, an, n.File, n.Off)
 		}
 		avs[argCnt] = av
+		argCnt++
+	}
+	if isVariadicPack && argCnt < 33 {
+		varSlTy := lc.Env.TypeList[ft.A+fixedCnt]
+		uSl := lc.Env.Under(varSlTy)
+		var elemTy u32 = gotype.TYInt
+		if uSl != 0 && lc.Env.Types[uSl].Kind == gotype.TKSlice {
+			elemTy = lc.Env.Types[uSl].A
+		}
+		varCnt := u32(0)
+		if n.C > fixedCnt {
+			varCnt = n.C - fixedCnt
+		}
+		aid := lc.M.NewAlloc(en, lc.curFn, varSlTy, n.File, n.Off, true)
+		lc.M.Allocs[aid].ConstLen = varCnt
+		cntV := lc.emitConstI64(i64(varCnt), gotype.TYInt, en, n.File, n.Off)
+		slV := lc.M.NewValT(varSlTy)
+		lc.M.EmitInst(lc.curBlk, Inst{Op: OpAlloc, Dst: slV, Type: varSlTy, A: aid, B: cntV, AstNode: en, File: n.File, Off: n.Off})
+		for vi := u32(0); vi < varCnt; vi++ {
+			an := lc.Tr.List[n.B+fixedCnt+vi]
+			ev := lc.lowerExpr(an)
+			ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[an]), elemTy, an, n.File, n.Off)
+			idxV := lc.emitConstI64(i64(vi), gotype.TYInt, an, n.File, n.Off)
+			ea := lc.M.NewValT(gotype.TYInt)
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpIndexAddr, Aux: 1, Dst: ea, Type: gotype.TYInt, A: slV, B: idxV, C: varSlTy, AstNode: an, File: n.File, Off: n.Off})
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: elemTy, A: ea, B: ev, AstNode: an, File: n.File, Off: n.Off})
+		}
+		avs[argCnt] = slV
 		argCnt++
 	}
 	as := lc.M.ArgCount

@@ -9,7 +9,9 @@
 package gomir pure
 
 import (
+	"github.com/rosenk/zerogo/gopool"
 	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/goast"
 	"github.com/rosenk/zerogo/gotype"
 )
 
@@ -98,7 +100,7 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			if ins.Op == OpConst && ins.Dst != 0 && usize(ins.Dst) < MaxVals {
 				isConst[ins.Dst] = true
 				constVal[ins.Dst] = m.ConstPool[ins.A]
-			} else if ins.Op == OpUn && ins.Dst != 0 && ins.A != 0 && isConst[ins.A] {
+			} else if ins.Op == OpUn && ins.Dst != 0 && ins.A != 0 && isConst[ins.A] && !env.IsFloat(m.ValType[ins.A]) {
 				v := constVal[ins.A]
 				folded := false
 				var nv i64 = 0
@@ -115,13 +117,15 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 					constVal[ins.Dst] = nv
 					m.OptFolded++
 				}
-			} else if ins.Op == OpBin && ins.Dst != 0 && ins.A != 0 && ins.B != 0 {
+			} else if ins.Op == OpBin && ins.Dst != 0 && ins.A != 0 && ins.B != 0 && !env.IsFloat(m.ValType[ins.A]) && !env.IsFloat(m.ValType[ins.B]) {
 				if isConst[ins.A] && isConst[ins.B] {
 					a := constVal[ins.A]
 					b := constVal[ins.B]
 					ok := true
 					var nv i64 = 0
-					if ins.Aux == golex.TokPlus { nv = a + b } else if ins.Aux == golex.TokMinus { nv = a - b } else if ins.Aux == golex.TokStar { nv = a * b } else if ins.Aux == golex.TokSlash && b != 0 { nv = a / b } else if ins.Aux == golex.TokPercent && b != 0 { nv = a % b } else if ins.Aux == golex.TokAmp { nv = a & b } else if ins.Aux == golex.TokPipe { nv = a | b } else if ins.Aux == golex.TokCaret { nv = a ^ b } else if ins.Aux == golex.TokShl { nv = a << u64(b&63) } else if ins.Aux == golex.TokShr { nv = a >> u64(b&63) } else if ins.Aux == golex.TokEqEq { if a == b { nv = 1 } } else if ins.Aux == golex.TokNotEq { if a != b { nv = 1 } } else if ins.Aux == golex.TokLt { if a < b { nv = 1 } } else if ins.Aux == golex.TokLe { if a <= b { nv = 1 } } else if ins.Aux == golex.TokGt { if a > b { nv = 1 } } else if ins.Aux == golex.TokGe { if a >= b { nv = 1 } } else { ok = false }
+					if ins.Aux == golex.TokPlus { nv = a + b } else if ins.Aux == golex.TokMinus { nv = a - b } else if ins.Aux == golex.TokStar { nv = a * b } else if ins.Aux == golex.TokSlash && b != 0 { nv = a / b } else if ins.Aux == golex.TokPercent && b != 0 { nv = a % b } else if ins.Aux == golex.TokAmp { nv = a & b } else if ins.Aux == golex.TokPipe { nv = a | b } else if ins.Aux == golex.TokCaret { nv = a ^ b } else if ins.Aux == golex.TokAmpCaret { nv = a & ^b } else if ins.Aux == golex.TokShl {
+						if b >= 64 || b < 0 { nv = 0 } else { nv = a << u64(b) }
+					} else if ins.Aux == golex.TokShr { nv = a >> u64(b&63) } else if ins.Aux == golex.TokEqEq { if a == b { nv = 1 } } else if ins.Aux == golex.TokNotEq { if a != b { nv = 1 } } else if ins.Aux == golex.TokLt { if a < b { nv = 1 } } else if ins.Aux == golex.TokLe { if a <= b { nv = 1 } } else if ins.Aux == golex.TokGt { if a > b { nv = 1 } } else if ins.Aux == golex.TokGe { if a >= b { nv = 1 } } else { ok = false }
 					if ok {
 						cid := m.AddConst(nv)
 						m.Insts[idx].Op = OpConst
@@ -171,7 +175,9 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 						break
 					}
 				}
-				if !isRetVal && env.SizeOf(m.ValType[ins.Dst]) <= 8 && env.SizeOf(m.ValType[ins.A]) <= 8 {
+				dstT := m.ValType[ins.Dst]
+				srcT := m.ValType[ins.A]
+				if !isRetVal && env.SizeOf(dstT) <= 8 && env.SizeOf(srcT) <= 8 && env.SizeOf(dstT) == env.SizeOf(srcT) && env.IsUnsigned(dstT) == env.IsUnsigned(srcT) && env.IsFloat(dstT) == env.IsFloat(srcT) {
 					root := ins.A
 					for step := u32(0); step < 8 && copyOf[root] != 0; step++ {
 						root = copyOf[root]
@@ -208,9 +214,9 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			if ins.Op == OpNop { continue }
 			if ins.Op == OpAlloc {
 				if ins.B != 0 { useCnt[ins.B]++ }
-			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen || ins.Op == OpStrToBytes || ins.Op == OpBytesToStr {
+			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen || ins.Op == OpStrToBytes || ins.Op == OpBytesToStr || ins.Op == OpDataPtr {
 				if ins.A != 0 { useCnt[ins.A]++ }
-			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpStrCmp || ins.Op == OpIfaceCmp || ins.Op == OpMapGet || ins.Op == OpMapDel {
+			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpStrCmp || ins.Op == OpIfaceCmp || ins.Op == OpMapGet || ins.Op == OpMapDel || ins.Op == OpMakeStr || ins.Op == OpMakeSlice || ins.Op == OpUtf8Next {
 				if ins.A != 0 { useCnt[ins.A]++ }
 				if ins.B != 0 { useCnt[ins.B]++ }
 			} else if ins.Op == OpMapSet || ins.Op == OpSliceExpr {
@@ -261,4 +267,178 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			}
 		}
 	}
+}
+
+// PruneDeadFuncs computes whole-program function reachability starting from
+// `main.main` and `_zg_init`, marking unused stdlib/user functions unreachable
+// so the x86-64 backend omits them completely (shrinking binaries dramatically!).
+func PruneDeadFuncs(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, m *Program) {
+	// Find main.main FuncID
+	var mainFid i32 = -1
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		sid := m.Funcs[fi].SymID
+		if sid != 0 && (env.Syms[sid].Flags&8) == 0 && gopool.BytesEqStr(p.StrSlice(env.Syms[sid].Name), "main") {
+			mainFid = i32(fi)
+			break
+		}
+	}
+	if mainFid < 0 {
+		// Library-only package (e.g. `zerogo lint`): keep all functions reachable
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			m.FuncReachable[fi] = true
+		}
+		m.PrunedFuncCount = 0
+		return
+	}
+
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		m.FuncReachable[fi] = false
+	}
+
+	var queue [MaxFuncs]u32
+	qHead := usize(0)
+	qTail := usize(0)
+
+	m.FuncReachable[mainFid] = true
+	queue[qTail] = u32(mainFid)
+	qTail++
+
+	if m.InitFuncID >= 0 && u32(m.InitFuncID) < m.FuncCount {
+		if !m.FuncReachable[m.InitFuncID] {
+			m.FuncReachable[m.InitFuncID] = true
+			queue[qTail] = u32(m.InitFuncID)
+			qTail++
+		}
+	}
+
+	// Track concrete types boxed into interfaces across reachable functions
+	var boxedTypes [256]u32
+	boxedCnt := usize(0)
+	// Track polymorphic interface calls `(ifaceTy, methName)` seen so far
+	var polyIface [256]u32
+	var polyMeth [256]u32
+	polyCnt := usize(0)
+
+	for step := usize(0); step < MaxFuncs*4 && qHead < qTail; step++ {
+		fid := queue[qHead]
+		qHead++
+		fn := m.Funcs[fid]
+		for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == OpCall {
+					csym := ins.A
+					if csym != 0 && usize(csym) < gotype.MaxSyms {
+						cfid1 := m.SymToFunc[csym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					}
+				} else if ins.Op == OpAddrSym {
+					csym := ins.A
+					if csym != 0 && usize(csym) < gotype.MaxSyms && env.Syms[csym].Kind == gotype.SymFunc {
+						cfid1 := m.SymToFunc[csym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					}
+				} else if ins.Op == OpDefer && ins.A != 0 {
+					callNd := tr.Nodes[ins.A]
+					csym := env.NodeSym[callNd.A]
+					if csym != 0 && usize(csym) < gotype.MaxSyms {
+						cfid1 := m.SymToFunc[csym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					}
+				} else if ins.Op == OpIfaceBox && ins.B != 0 {
+					ct := env.DefaultType(ins.B)
+					seen := false
+					for k := usize(0); k < boxedCnt; k++ {
+						if boxedTypes[k] == ct { seen = true; break }
+					}
+					if !seen && boxedCnt < len(boxedTypes) {
+						boxedTypes[boxedCnt] = ct
+						boxedCnt++
+						// Re-check previously discovered polymorphic interface calls against newly boxed type!
+						for pk := usize(0); pk < polyCnt; pk++ {
+							if env.Implements(ct, polyIface[pk]) {
+								msym := env.LookupMethod(ct, polyMeth[pk])
+								if msym != 0 {
+									cfid1 := m.SymToFunc[msym]
+									if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+										m.FuncReachable[cfid1-1] = true
+										queue[qTail] = cfid1 - 1
+										qTail++
+									}
+								}
+							}
+						}
+					}
+				} else if ins.Op == OpIfaceCall {
+					var devSym u32 = 0
+					if ins.AstNode != 0 && usize(ins.AstNode) < len(m.NodeDevirtSym) {
+						devSym = m.NodeDevirtSym[ins.AstNode]
+					}
+					if devSym != 0 {
+						cfid1 := m.SymToFunc[devSym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					} else {
+						ifaceTy := m.ValType[ins.A]
+						methName := ins.B
+						if polyCnt < len(polyIface) {
+							polyIface[polyCnt] = ifaceTy
+							polyMeth[polyCnt] = methName
+							polyCnt++
+						}
+						var impls [64]u32
+						icnt := env.GetMatchingIfaceImpls(ifaceTy, impls[:])
+						for k := usize(0); k < icnt; k++ {
+							msym := env.LookupMethod(impls[k], methName)
+							if msym != 0 {
+								cfid1 := m.SymToFunc[msym]
+								if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+									m.FuncReachable[cfid1-1] = true
+									queue[qTail] = cfid1 - 1
+									qTail++
+								}
+							}
+						}
+						for k := usize(0); k < boxedCnt; k++ {
+							if env.Implements(boxedTypes[k], ifaceTy) {
+								msym := env.LookupMethod(boxedTypes[k], methName)
+								if msym != 0 {
+									cfid1 := m.SymToFunc[msym]
+									if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+										m.FuncReachable[cfid1-1] = true
+										queue[qTail] = cfid1 - 1
+										qTail++
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var pruned u32 = 0
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		if !m.FuncReachable[fi] {
+			pruned++
+		}
+	}
+	m.PrunedFuncCount = pruned
 }

@@ -82,13 +82,16 @@ func endsWith(b const []byte, suf string) bool {
 	return true
 }
 
-func loadOneFile(io Stdio, fs FS, path string) bool {
+func loadOneFile(io Stdio, fs FS, path string, checkTags bool) bool {
 	n, err := fs.ReadFileInto(path, gReadBuf[:])
 	if err != nil {
 		var eb [256]byte
 		en := formatTo(eb[:], "zerogo: cannot read '%s'\n", path)
 		_ = io.WriteStderr(eb[:en])
 		return false
+	}
+	if checkTags && !golex.MatchesBuildTags(const []byte(path), gReadBuf[:n]) {
+		return true
 	}
 	fid, ok := gPool.AddFile(const []byte(path), gReadBuf[:n])
 	if !ok {
@@ -235,7 +238,7 @@ func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 							p++
 						}
 						p += copy(pbuf[p:], ent)
-						if !loadOneFile(io, fs, string(pbuf[:p])) {
+						if !loadOneFile(io, fs, string(pbuf[:p]), true) {
 							return false
 						}
 					}
@@ -250,7 +253,7 @@ func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 			return false
 		}
 	} else {
-		if !loadOneFile(io, fs, path) {
+		if !loadOneFile(io, fs, path, false) {
 			return false
 		}
 	}
@@ -301,6 +304,7 @@ func loadAndCheck(io Stdio, fs FS, path string, noHeap bool) bool {
 		return false
 	}
 	gomir.OptimizeMIR(&gEnv, &gMir)
+	gomir.PruneDeadFuncs(&gPool, &gTree, &gEnv, &gMir)
 	gomir.AllocateRegisters(&gEnv, &gMir)
 	return true
 }
@@ -430,8 +434,8 @@ func runAudit(io Stdio, fs FS, path string, noHeap bool) error {
 		u64(gMir.FuncCount), u64(gMir.BlockCount-1), u64(gMir.InstCount), u64(gMir.AndersenIters),
 		u64(gMir.DevirtCallSites), u64(gMir.PolyCallSites))
 	_ = io.WriteStdout(buf[:n])
-	n = formatTo(buf[:], "MIR Opt & RegAlloc: folded=%d copy-prop=%d dce=%d stack-slices=%d reg-vars=%d linear-drops=%d\n",
-		u64(gMir.OptFolded), u64(gMir.OptCopyProp), u64(gMir.OptDCE),
+	n = formatTo(buf[:], "MIR Opt & RegAlloc: folded=%d copy-prop=%d dce=%d pruned-funcs=%d stack-slices=%d reg-vars=%d linear-drops=%d\n",
+		u64(gMir.OptFolded), u64(gMir.OptCopyProp), u64(gMir.OptDCE), u64(gMir.PrunedFuncCount),
 		u64(gMir.StackPromotedSlices), u64(gMir.RegPromotedVars), u64(gMir.LinearDropsEmitted))
 	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
@@ -483,12 +487,12 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.4.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.6.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.5.0 (Go 1.27.5 target, standalone embedded stdlib, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.6.0 (Go 1.27.5 target, generics + SSE2 + 18 embedded stdlib pkgs, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "lint") {

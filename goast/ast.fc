@@ -11,7 +11,7 @@ const (
 	NKInvalid     u8 = 0
 	NKFile        u8 = 1  // Name=pkgStr, List=[imports+decls]
 	NKImport      u8 = 2  // Name=aliasStr (0 if none), A=pathStr
-	NKFuncDecl    u8 = 3  // Name=fnStr, A=recvParam (0 if none), B=sigNode, C=bodyBlock
+	NKFuncDecl    u8 = 3  // Name=fnStr, A=recvParam (0 if none), B=sigNode, C=bodyBlock, D=tparamStart, Flags=tparamCount
 	NKTypeDecl    u8 = 4  // Name=typeStr, A=typeExpr, Flags: 1=alias (=)
 	NKVarDecl     u8 = 5  // Name=varStr (or List of names in A/B), C=typeNode (0=inferred), D=initExpr (or List)
 	NKConstDecl   u8 = 6  // Name=constStr, A=typeNode, B=initExpr, IntV=iotaIndex
@@ -42,10 +42,13 @@ const (
 	NKForRange    u8 = 38 // A=keyExpr (0=none), B=valExpr (0=none), C=iterExpr, D=bodyBlock, Flags: 1=define(:=)
 	NKSwitch      u8 = 39 // A=initStmt, B=tagExpr, C=caseStart, D=caseCount
 	NKCase        u8 = 40 // A=exprStart, B=exprCount (0=default), C=stmtStart, D=stmtCount
-	NKBreak       u8 = 41
-	NKContinue    u8 = 42
+	NKBreak       u8 = 41 // Name=labelStr (0 if none)
+	NKContinue    u8 = 42 // Name=labelStr (0 if none)
 	NKDefer       u8 = 43 // A=callExpr
 	NKGo          u8 = 44 // A=callExpr
+	NKLabel       u8 = 45 // Name=labelStr, A=labeledStmt
+	NKGoto        u8 = 46 // Name=labelStr
+	NKFallthrough u8 = 47
 
 	// Expressions
 	NKIdent       u8 = 50 // Name=identStr
@@ -113,4 +116,75 @@ func (t *Tree) PushList(ids const []u32) (u32, u32) {
 		t.ListCount++
 	}
 	return start, t.ListCount - start
+}
+
+// CloneSubtree deep-copies an AST subtree inside `t` (used by generic monomorphization).
+func (t *Tree) CloneSubtree(id u32) u32 {
+	return t.cloneDepth(id, 0)
+}
+
+func (t *Tree) cloneList(start u32, cnt u32, depth u32) (u32, u32) decreases(MaxParseDepth - depth) {
+	if cnt == 0 || depth >= MaxParseDepth {
+		return 0, 0
+	}
+	var tmp [256]u32
+	n := cnt
+	if usize(n) > len(tmp) { n = u32(len(tmp)) }
+	for i := u32(0); i < n; i++ {
+		tmp[i] = t.cloneDepth(t.List[start+i], depth+1)
+	}
+	return t.PushList(tmp[:n])
+}
+
+func (t *Tree) cloneDepth(id u32, depth u32) u32 decreases(MaxParseDepth - depth) {
+	if id == 0 || depth >= MaxParseDepth {
+		return 0
+	}
+	n := t.Nodes[id]
+	k := n.Kind
+	if k == NKFuncDecl {
+		n.A = t.cloneDepth(n.A, depth+1)
+		n.B = t.cloneDepth(n.B, depth+1)
+		n.C = t.cloneDepth(n.C, depth+1)
+		n.D = 0
+		n.Flags = 0
+	} else if k == NKFuncSig || k == NKShortDecl || k == NKAssign {
+		as, ac := t.cloneList(n.A, n.B, depth+1)
+		cs, cc := t.cloneList(n.C, n.D, depth+1)
+		n.A = as; n.B = ac; n.C = cs; n.D = cc
+	} else if k == NKTypeStruct || k == NKTypeIface || k == NKBlock || k == NKReturn {
+		as, ac := t.cloneList(n.A, n.B, depth+1)
+		n.A = as; n.B = ac
+	} else if k == NKSwitch {
+		n.A = t.cloneDepth(n.A, depth+1)
+		n.B = t.cloneDepth(n.B, depth+1)
+		cs, cc := t.cloneList(n.C, n.D, depth+1)
+		n.C = cs; n.D = cc
+	} else if k == NKCase {
+		as, ac := t.cloneList(n.A, n.B, depth+1)
+		cs, cc := t.cloneList(n.C, n.D, depth+1)
+		n.A = as; n.B = ac; n.C = cs; n.D = cc
+	} else if k == NKCall || k == NKCompLit {
+		n.A = t.cloneDepth(n.A, depth+1)
+		bs, bc := t.cloneList(n.B, n.C, depth+1)
+		n.B = bs; n.C = bc
+	} else if k == NKIndex && n.Flags == 1 {
+		n.A = t.cloneDepth(n.A, depth+1)
+		bs, bc := t.cloneList(n.B, n.C, depth+1)
+		n.B = bs; n.C = bc
+	} else if k == NKVarDecl {
+		n.C = t.cloneDepth(n.C, depth+1)
+		n.D = t.cloneDepth(n.D, depth+1)
+	} else if k == NKIf || k == NKFor || k == NKForRange || k == NKSliceExpr {
+		n.A = t.cloneDepth(n.A, depth+1)
+		n.B = t.cloneDepth(n.B, depth+1)
+		n.C = t.cloneDepth(n.C, depth+1)
+		n.D = t.cloneDepth(n.D, depth+1)
+	} else if k == NKConstDecl || k == NKTypeArray || k == NKTypeMap || k == NKBinary || k == NKIndex || k == NKKeyVal || k == NKFuncLit || k == NKTypeAssert {
+		n.A = t.cloneDepth(n.A, depth+1)
+		n.B = t.cloneDepth(n.B, depth+1)
+	} else if k == NKTypeDecl || k == NKParam || k == NKField || k == NKTypePtr || k == NKTypeSlice || k == NKTypeChan || k == NKTypeFunc || k == NKIncDec || k == NKExprStmt || k == NKDefer || k == NKGo || k == NKUnary || k == NKSelector || k == NKLabel {
+		n.A = t.cloneDepth(n.A, depth+1)
+	}
+	return t.AddNode(n)
 }

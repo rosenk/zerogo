@@ -45,3 +45,33 @@ func TestGoLexerKeywordsNumbersStringsAndASI(t *testing.T) {
 	t.Assert(found65, "'A' == 65")
 	t.Assert(semiCnt >= 6, "ASI inserted >= 6 semicolons")
 }
+
+func TestUnicodeEscapesAndBuildTags(t *testing.T) {
+	testPool.Reset()
+	src := "package utf8\nconst (\n\tRuneError = '\\uFFFD'\n\tMaxRune = '\\U0010FFFF'\n\tEuro = '€'\n)\n"
+	fid, ok := testPool.AddFile(const []byte("utf8.go"), const []byte(src))
+	t.Assert(ok, "AddFile")
+	Lex(&testPool, fid, &testStream)
+	t.Assert(!testPool.HasErrors(), "zero lex errors on unicode runes")
+	foundFFFD := false
+	foundMax := false
+	foundEuro := false
+	for i := u32(0); i < testStream.Count; i++ {
+		tk := testStream.Toks[i]
+		if tk.Kind == TokRune && tk.IntV == 0xFFFD { foundFFFD = true }
+		if tk.Kind == TokRune && tk.IntV == 0x10FFFF { foundMax = true }
+		if tk.Kind == TokRune && tk.IntV == 0x20AC { foundEuro = true }
+	}
+	t.Assert(foundFFFD, "\\uFFFD decoded")
+	t.Assert(foundMax, "\\U0010FFFF decoded")
+	t.Assert(foundEuro, "UTF-8 rune € decoded")
+
+	t.Assert(MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build linux && amd64\n\npackage foo\n")), "linux && amd64")
+	t.Assert(MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build purego || !gc\n\npackage foo\n")), "purego || !gc")
+	t.Assert(MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build go1.24 && !windows\n\npackage foo\n")), "go1.24 && !windows")
+	t.Assert(!MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build ignore\n\npackage foo\n")), "ignore rejected")
+	t.Assert(!MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build gc\n\npackage foo\n")), "gc rejected")
+	t.Assert(!MatchesBuildTags(const []byte("foo_windows.go"), const []byte("package foo\n")), "_windows.go rejected")
+	t.Assert(!MatchesBuildTags(const []byte("foo_arm64.go"), const []byte("package foo\n")), "_arm64.go rejected")
+	t.Assert(MatchesBuildTags(const []byte("foo_linux_amd64.go"), const []byte("package foo\n")), "_linux_amd64.go accepted")
+}

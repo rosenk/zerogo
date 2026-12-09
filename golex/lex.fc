@@ -180,31 +180,92 @@ func pushTok(out *TokenStream, t Token) {
 	}
 }
 
-func decodeEscape(src const []byte, i usize) (byte, usize) {
+func decodeEscapeRune(src const []byte, i usize) (u64, bool, usize) {
 	if i >= len(src) {
-		return 0, i
+		return 0, true, i
 	}
 	c := src[i]
 	i++
-	if c == 'n' { return '\n', i }
-	if c == 'r' { return '\r', i }
-	if c == 't' { return '\t', i }
-	if c == '\\' { return '\\', i }
-	if c == '"' { return '"', i }
-	if c == '\'' { return '\'', i }
-	if c == '0' { return 0, i }
-	if c == 'a' { return 7, i }
-	if c == 'b' { return 8, i }
-	if c == 'f' { return 12, i }
-	if c == 'v' { return 11, i }
+	if c == 'n' { return '\n', true, i }
+	if c == 'r' { return '\r', true, i }
+	if c == 't' { return '\t', true, i }
+	if c == '\\' { return '\\', true, i }
+	if c == '"' { return '"', true, i }
+	if c == '\'' { return '\'', true, i }
+	if c == 'a' { return 7, true, i }
+	if c == 'b' { return 8, true, i }
+	if c == 'f' { return 12, true, i }
+	if c == 'v' { return 11, true, i }
 	if c == 'x' && i+1 < len(src) {
 		h1, ok1 := hexVal(src[i])
 		h2, ok2 := hexVal(src[i+1])
 		if ok1 && ok2 {
-			return byte((h1 << 4) | h2), i + 2
+			return (h1 << 4) | h2, true, i + 2
 		}
 	}
-	return c, i
+	if c == 'u' && i+3 < len(src) {
+		h1, ok1 := hexVal(src[i])
+		h2, ok2 := hexVal(src[i+1])
+		h3, ok3 := hexVal(src[i+2])
+		h4, ok4 := hexVal(src[i+3])
+		if ok1 && ok2 && ok3 && ok4 {
+			return (h1 << 12) | (h2 << 8) | (h3 << 4) | h4, false, i + 4
+		}
+	}
+	if c == 'U' && i+7 < len(src) {
+		var v u64 = 0
+		allOk := true
+		for k := usize(0); k < 8; k++ {
+			h, ok := hexVal(src[i+k])
+			if !ok {
+				allOk = false
+				break
+			}
+			v = (v << 4) | h
+		}
+		if allOk {
+			return v, false, i + 8
+		}
+	}
+	if c >= '0' && c <= '7' {
+		v := u64(c - '0')
+		if i+1 < len(src) && src[i] >= '0' && src[i] <= '7' && src[i+1] >= '0' && src[i+1] <= '7' {
+			v = (v << 6) | (u64(src[i]-'0') << 3) | u64(src[i+1]-'0')
+			return v, true, i + 2
+		}
+		return v, true, i
+	}
+	return u64(c), true, i
+}
+
+func appendUTF8Rune(dst []byte, sn *usize, r u64) {
+	if r < 0x80 {
+		if *sn < len(dst) {
+			dst[*sn] = byte(r)
+			*sn++
+		}
+	} else if r < 0x800 {
+		if *sn+1 < len(dst) {
+			dst[*sn] = byte(0xC0 | (r >> 6))
+			dst[*sn+1] = byte(0x80 | (r & 0x3F))
+			*sn += 2
+		}
+	} else if r < 0x10000 {
+		if *sn+2 < len(dst) {
+			dst[*sn] = byte(0xE0 | (r >> 12))
+			dst[*sn+1] = byte(0x80 | ((r >> 6) & 0x3F))
+			dst[*sn+2] = byte(0x80 | (r & 0x3F))
+			*sn += 3
+		}
+	} else {
+		if *sn+3 < len(dst) {
+			dst[*sn] = byte(0xF0 | (r >> 18))
+			dst[*sn+1] = byte(0x80 | ((r >> 12) & 0x3F))
+			dst[*sn+2] = byte(0x80 | ((r >> 6) & 0x3F))
+			dst[*sn+3] = byte(0x80 | (r & 0x3F))
+			*sn += 4
+		}
+	}
 }
 
 // Lex tokenizes a Go source file `fid` in `p` into `out` with full Go ASI.
@@ -331,6 +392,13 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 					}
 					continue
 				}
+				if base == 16 && (ch == 'p' || ch == 'P' || ch == '.') {
+					isFloat = true
+					if (ch == 'p' || ch == 'P') && i+1 < n && (src[i+1] == '+' || src[i+1] == '-') {
+						i++
+					}
+					continue
+				}
 				d, ok := hexVal(ch)
 				if !ok || d >= base {
 					break
@@ -367,11 +435,15 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 				}
 				if ch == '\\' {
 					i++
-					dec, ni := decodeEscape(src, i)
+					dec, isRaw, ni := decodeEscapeRune(src, i)
 					i = ni
-					if sn < len(strTmp) {
-						strTmp[sn] = dec
-						sn++
+					if isRaw {
+						if sn < len(strTmp) {
+							strTmp[sn] = byte(dec)
+							sn++
+						}
+					} else {
+						appendUTF8Rune(strTmp[:], &sn, dec)
 					}
 				} else {
 					if sn < len(strTmp) {
@@ -425,12 +497,27 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 			var rv u64 = 0
 			if i < n && src[i] == '\\' {
 				i++
-				dec, ni := decodeEscape(src, i)
-				rv = u64(dec)
+				dec, _, ni := decodeEscapeRune(src, i)
+				rv = dec
 				i = ni
 			} else if i < n && src[i] != '\'' && src[i] != '\n' {
-				rv = u64(src[i])
-				i++
+				b0 := src[i]
+				if b0 < 0x80 {
+					rv = u64(b0)
+					i++
+				} else if (b0&0xE0) == 0xC0 && i+1 < n {
+					rv = (u64(b0&0x1F) << 6) | u64(src[i+1]&0x3F)
+					i += 2
+				} else if (b0&0xF0) == 0xE0 && i+2 < n {
+					rv = (u64(b0&0x0F) << 12) | (u64(src[i+1]&0x3F) << 6) | u64(src[i+2]&0x3F)
+					i += 3
+				} else if (b0&0xF8) == 0xF0 && i+3 < n {
+					rv = (u64(b0&0x07) << 18) | (u64(src[i+1]&0x3F) << 12) | (u64(src[i+2]&0x3F) << 6) | u64(src[i+3]&0x3F)
+					i += 4
+				} else {
+					rv = u64(b0)
+					i++
+				}
 			}
 			if i < n && src[i] == '\'' {
 				i++

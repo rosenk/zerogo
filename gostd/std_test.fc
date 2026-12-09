@@ -6,8 +6,18 @@ import (
 )
 
 func TestEmbeddedStdArchiveLookup(t *testing.T) {
-	t.Assert(gostd.FileCount() >= 8, "embedded std.bin contains >= 8 Go stdlib files")
+	t.Assert(gostd.FileCount() >= 20, "embedded std.bin contains >= 20 Go stdlib files")
 	t.Assert(gostd.HasPackage(const []byte("errors")), "has embedded errors")
+	t.Assert(gostd.HasPackage(const []byte("unicode/utf8")), "has embedded unicode/utf8")
+	t.Assert(gostd.HasPackage(const []byte("cmp")), "has embedded cmp")
+	t.Assert(gostd.HasPackage(const []byte("slices")), "has embedded slices")
+	t.Assert(gostd.HasPackage(const []byte("hash")), "has embedded hash")
+	t.Assert(gostd.HasPackage(const []byte("hash/fnv")), "has embedded hash/fnv")
+	t.Assert(gostd.HasPackage(const []byte("hash/adler32")), "has embedded hash/adler32")
+	t.Assert(gostd.HasPackage(const []byte("internal/byteorder")), "has embedded internal/byteorder")
+	t.Assert(gostd.HasPackage(const []byte("container/heap")), "has embedded container/heap")
+	t.Assert(gostd.HasPackage(const []byte("container/list")), "has embedded container/list")
+	t.Assert(gostd.HasPackage(const []byte("container/ring")), "has embedded container/ring")
 	t.Assert(gostd.HasPackage(const []byte("strings")), "has embedded strings")
 	t.Assert(gostd.HasPackage(const []byte("bytes")), "has embedded bytes")
 	t.Assert(gostd.HasPackage(const []byte("strconv")), "has embedded strconv")
@@ -19,7 +29,7 @@ func TestEmbeddedStdArchiveLookup(t *testing.T) {
 
 	var files [8]gostd.FileEntry
 	n := gostd.PackageFiles(const []byte("errors"), files[:])
-	t.Assert(n == 1, "errors package has 1 file")
+	t.Assert(n >= 2, "errors package has >= 2 upstream files")
 	arc := gostd.Archive()
 	src := arc[files[0].DataOff : files[0].DataOff+files[0].DataLen]
 	t.Assert(len(src) > 100, "embedded errors/errors.go content is intact")
