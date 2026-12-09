@@ -21,6 +21,7 @@ jobs:
         with:
           repository: fincore-lang/fincore
           path: .fincore
+          fetch-depth: 0
 
       - name: Build FinCore compiler
         run: |
