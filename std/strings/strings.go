@@ -1,7 +1,10 @@
 // Pure-Go strings package (Go stdlib API, zero-GC compatible).
 package strings
 
-import "internal/bytealg"
+import (
+	"internal/bytealg"
+	"io"
+)
 
 func Compare(a, b string) int {
 	return bytealg.CompareString(a, b)
@@ -243,4 +246,36 @@ func (b *Builder) Write(p []byte) (int, error) {
 
 func (b *Builder) String() string {
 	return string(b.buf)
+}
+
+type Reader struct {
+	s string
+	i int64
+}
+
+func NewReader(s string) *Reader { return &Reader{s: s} }
+
+func (r *Reader) Len() int {
+	if r.i >= int64(len(r.s)) {
+		return 0
+	}
+	return int(int64(len(r.s)) - r.i)
+}
+
+func (r *Reader) Read(b []byte) (n int, err error) {
+	if r.i >= int64(len(r.s)) {
+		return 0, io.EOF
+	}
+	n = copy(b, r.s[r.i:])
+	r.i += int64(n)
+	return
+}
+
+func (r *Reader) ReadByte() (byte, error) {
+	if r.i >= int64(len(r.s)) {
+		return 0, io.EOF
+	}
+	b := r.s[r.i]
+	r.i++
+	return b, nil
 }

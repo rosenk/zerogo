@@ -181,6 +181,16 @@ func (ps *Parser) parseTypeDecl(out []u32, cnt *usize) {
 
 func (ps *Parser) parseTypeSpec(out []u32, cnt *usize) {
 	nameTok := ps.expect(golex.TokIdent, "expected type name")
+	var tpStart u32 = 0
+	var tpCnt u32 = 0
+	if ps.cur().Kind == golex.TokLBrack && ps.peek(1).Kind == golex.TokIdent {
+		k2 := ps.peek(2).Kind
+		if k2 == golex.TokComma || k2 == golex.TokIdent || k2 == golex.TokTilde ||
+			k2 == golex.TokInterface || k2 == golex.TokLBrack ||
+			k2 == golex.TokFunc || k2 == golex.TokStruct || k2 == golex.TokMap || k2 == golex.TokChan {
+			tpStart, tpCnt = ps.parseTypeParamList()
+		}
+	}
 	var flags u8 = 0
 	if ps.eat(golex.TokAssign) {
 		flags = 1
@@ -193,6 +203,8 @@ func (ps *Parser) parseTypeSpec(out []u32, cnt *usize) {
 		Off:   nameTok.Off,
 		Name:  nameTok.Str,
 		A:     ty,
+		C:     tpStart,
+		D:     tpCnt,
 	})
 	if nid != 0 && *cnt < len(out) {
 		out[*cnt] = nid
@@ -503,6 +515,10 @@ func (ps *Parser) parseType() u32 decreases(MaxParseDepth - ps.depth) {
 		if ps.eat(golex.TokRBrack) {
 			elem := ps.parseType()
 			res = ps.tr.AddNode(Node{Kind: NKTypeSlice, File: t.File, Off: t.Off, A: elem})
+		} else if ps.eat(golex.TokEllipsis) {
+			ps.expect(golex.TokRBrack, "expected ']' in array type")
+			elem := ps.parseType()
+			res = ps.tr.AddNode(Node{Kind: NKTypeArray, Flags: 1, File: t.File, Off: t.Off, A: 0, B: elem})
 		} else {
 			lenE := ps.parseExpr(1)
 			ps.expect(golex.TokRBrack, "expected ']' in array type")
@@ -1353,7 +1369,7 @@ func (ps *Parser) parsePostfix() u32 decreases(MaxParseDepth - ps.depth) {
 				ps.expect(golex.TokRBrack, "expected ']' in index expression")
 				expr = ps.tr.AddNode(Node{Kind: NKIndex, File: t.File, Off: t.Off, A: expr, B: low})
 			}
-		} else if t.Kind == golex.TokLBrace && !ps.noCompLit && (ps.tr.Nodes[expr].Kind == NKIdent || ps.tr.Nodes[expr].Kind == NKSelector) {
+		} else if t.Kind == golex.TokLBrace && !ps.noCompLit && (ps.tr.Nodes[expr].Kind == NKIdent || ps.tr.Nodes[expr].Kind == NKSelector || ps.tr.Nodes[expr].Kind == NKIndex) {
 			expr = ps.parseCompLitBody(expr, t)
 		} else {
 			break

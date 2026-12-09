@@ -10,12 +10,12 @@ import (
 )
 
 const (
-	MaxFuncs  usize = 512
-	MaxBlocks usize = 4096
-	MaxInsts  usize = 32768
-	MaxVals   usize = 16384
-	MaxArgs   usize = 16384
-	MaxConsts usize = 4096
+	MaxFuncs  usize = 1024
+	MaxBlocks usize = 8192
+	MaxInsts  usize = 65536
+	MaxVals   usize = 32768
+	MaxArgs   usize = 32768
+	MaxConsts usize = 8192
 	MaxAllocs usize = 512 // 8 * 64-bit words per points-to bitset
 	PtsWords  usize = 8
 

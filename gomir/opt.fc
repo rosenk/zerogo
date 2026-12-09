@@ -192,7 +192,15 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			idx := blk.InstStart + ii
 			ins := m.Insts[idx]
-			if ins.Op == OpBin || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpStore || ins.Op == OpBranch || ins.Op == OpReturn || ins.Op == OpSymStore {
+			if ins.Op == OpReturn && ins.Aux >= 4 {
+				for k := u32(0); k < ins.B; k++ {
+					av := m.Args[ins.A+k]
+					if av != 0 && copyOf[av] != 0 {
+						m.Args[ins.A+k] = copyOf[av]
+						m.OptCopyProp++
+					}
+				}
+			} else if ins.Op == OpBin || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpStore || ins.Op == OpBranch || ins.Op == OpReturn || ins.Op == OpSymStore {
 				if ins.Op != OpSymStore && ins.A != 0 && copyOf[ins.A] != 0 {
 					m.Insts[idx].A = copyOf[ins.A]
 					m.OptCopyProp++
@@ -225,6 +233,11 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpStrCmp || ins.Op == OpIfaceCmp || ins.Op == OpMapGet || ins.Op == OpMapDel || ins.Op == OpMakeStr || ins.Op == OpMakeSlice || ins.Op == OpUtf8Next {
 				if ins.A != 0 { useCnt[ins.A]++ }
 				if ins.B != 0 { useCnt[ins.B]++ }
+			} else if ins.Op == OpSliceExpr && ins.Aux == 1 {
+				for k := u32(0); k < 4; k++ {
+					av := m.Args[ins.A+k]
+					if av != 0 { useCnt[av]++ }
+				}
 			} else if ins.Op == OpMapSet || ins.Op == OpSliceExpr {
 				if ins.A != 0 { useCnt[ins.A]++ }
 				if ins.B != 0 { useCnt[ins.B]++ }
@@ -232,9 +245,16 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			} else if ins.Op == OpSymStore {
 				if ins.B != 0 { useCnt[ins.B]++ }
 			} else if ins.Op == OpReturn {
-				if ins.Aux >= 1 && ins.A != 0 { useCnt[ins.A]++ }
-				if ins.Aux >= 2 && ins.B != 0 { useCnt[ins.B]++ }
-				if ins.Aux >= 3 && ins.C != 0 { useCnt[ins.C]++ }
+				if ins.Aux >= 4 {
+					for k := u32(0); k < ins.B; k++ {
+						av := m.Args[ins.A+k]
+						if av != 0 { useCnt[av]++ }
+					}
+				} else {
+					if ins.Aux >= 1 && ins.A != 0 { useCnt[ins.A]++ }
+					if ins.Aux >= 2 && ins.B != 0 { useCnt[ins.B]++ }
+					if ins.Aux >= 3 && ins.C != 0 { useCnt[ins.C]++ }
+				}
 			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall {
 				for k := u32(0); k < ins.C; k++ {
 					av := m.Args[ins.B+k]

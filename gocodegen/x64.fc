@@ -12,12 +12,12 @@ import (
 )
 
 const (
-	MaxCodeBytes usize = 256 * 1024
+	MaxCodeBytes usize = 512 * 1024
 	MaxRoBytes   usize = 128 * 1024
-	MaxELFBytes  usize = 512 * 1024
-	MaxFixups    usize = 8192
-	MaxFuncs     usize = 512
-	MaxDbgLines  usize = 8192
+	MaxELFBytes  usize = 1024 * 1024
+	MaxFixups    usize = 16384
+	MaxFuncs     usize = 1024
+	MaxDbgLines  usize = 16384
 	MaxGenDepth  u32   = 128
 
 	// x86-64 register encodings
@@ -75,9 +75,11 @@ const (
 	// BSS layout:
 	// [0..8)    = regionCur (current bump pointer)
 	// [8..16)   = regionEnd (end of mapped region)
-	// [16..80)  = bibopHeads[8] (16 KiB BiBOP size-class slab heads)
-	// [128..)   = user global variables
-	BssUserStart u32 = 128
+	// [16..80)   = bibopHeads[8] (16 KiB BiBOP size-class slab heads)
+	// [128..640) = multiRetBuf (8 slots x 64 bytes for struct/array returns & return indices >= 3)
+	// [640..)    = user global variables
+	BssMultiRetBuf u32 = 128
+	BssUserStart   u32 = 640
 )
 
 type Fixup struct {
@@ -548,6 +550,8 @@ func (g *CodeGen) divR(r u8)  { g.emit1(rex(true, 0, r)); g.emit1(0xF7); g.emit1
 func (g *CodeGen) shlCL(r u8) { g.emit1(rex(true, 0, r)); g.emit1(0xD3); g.emit1(0xE0 | (r & 7)) }
 func (g *CodeGen) sarCL(r u8) { g.emit1(rex(true, 0, r)); g.emit1(0xD3); g.emit1(0xF8 | (r & 7)) }
 func (g *CodeGen) shrCL(r u8) { g.emit1(rex(true, 0, r)); g.emit1(0xD3); g.emit1(0xE8 | (r & 7)) }
+func (g *CodeGen) shlRI(r u8, imm u8) { g.emit1(rex(true, 0, r)); g.emit1(0xC1); g.emit1(0xE0 | (r & 7)); g.emit1(imm) }
+func (g *CodeGen) shrRI(r u8, imm u8) { g.emit1(rex(true, 0, r)); g.emit1(0xC1); g.emit1(0xE8 | (r & 7)); g.emit1(imm) }
 
 func (g *CodeGen) setccAl(cc u8) {
 	// cc is 0x84..0x8F -> setcc opcode is 0x94..0x9F

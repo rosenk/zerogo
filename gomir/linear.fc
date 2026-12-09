@@ -164,21 +164,25 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 							closedSt |= bit
 						}
 					}
-				} else if ins.Op == OpReturn && ins.A != 0 {
+				} else if ins.Op == OpReturn && ins.Aux >= 1 {
 					// Returning ownership discharges linear obligation on this path!
-					for k := u32(0); k < resCnt; k++ {
-						sv := m.SymToVal[resSyms[k]]
-						if sv != 0 {
-							// Check if return value shares any alloc site with resSyms[k]
-							shared := false
-							for a := u32(1); a < m.AllocCount; a++ {
-								if m.ValPts[sv].Has(a) && m.ValPts[ins.A].Has(a) {
-									shared = true
-									break
+					r0v := ins.A
+					if ins.Aux >= 4 { r0v = m.Args[ins.A] }
+					if r0v != 0 {
+						for k := u32(0); k < resCnt; k++ {
+							sv := m.SymToVal[resSyms[k]]
+							if sv != 0 {
+								// Check if return value shares any alloc site with resSyms[k]
+								shared := false
+								for a := u32(1); a < m.AllocCount; a++ {
+									if m.ValPts[sv].Has(a) && m.ValPts[r0v].Has(a) {
+										shared = true
+										break
+									}
 								}
-							}
-							if shared {
-								openSt &= ^(u32(1) << k)
+								if shared {
+									openSt &= ^(u32(1) << k)
+								}
 							}
 						}
 					}
@@ -257,12 +261,14 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 				}
 			} else if ins.Op == OpReturn {
 				var retMask u32 = 0
-				if ins.A != 0 {
+				r0v := ins.A
+				if ins.Aux >= 4 { r0v = m.Args[ins.A] }
+				if ins.Aux >= 1 && r0v != 0 {
 					for k := u32(0); k < resCnt; k++ {
 						sv := m.SymToVal[resSyms[k]]
 						if sv != 0 {
 							for a := u32(1); a < m.AllocCount; a++ {
-								if m.ValPts[sv].Has(a) && m.ValPts[ins.A].Has(a) {
+								if m.ValPts[sv].Has(a) && m.ValPts[r0v].Has(a) {
 									retMask |= u32(1) << k
 									break
 								}

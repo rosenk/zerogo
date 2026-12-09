@@ -9,15 +9,15 @@ import (
 )
 
 const (
-	MaxTypes    usize = 4096
-	MaxFields   usize = 4096
-	MaxTypeList usize = 4096
-	MaxSyms      usize = 4096
+	MaxTypes     usize = 8192
+	MaxFields    usize = 8192
+	MaxTypeList  usize = 8192
+	MaxSyms      usize = 16384
 	MaxMethods   usize = 2048
-	MaxAllocs    usize = 2048
+	MaxAllocs    usize = 4096
 	MaxIfaceImpl usize = 1024
 	MaxPkgs      usize = 64
-	MaxExports   usize = 2048
+	MaxExports   usize = 4096
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -172,6 +172,15 @@ type MonoInst struct {
 	DeclNode u32
 }
 
+type MonoTypeInst struct {
+	GenSym     u32
+	ArgCount   u8
+	Pad0       u8
+	Pad1       u16
+	Args       [6]u32
+	InstTypeID u32
+}
+
 type ClosureInfo struct {
 	FuncLitNode u32
 	FnSym       u32
@@ -229,11 +238,13 @@ type TypeEnv struct {
 	PkgBinds    [4096]PkgExport
 	PkgBindCnt  u32
 
-	// Generic function monomorphizations (cloned concrete NKFuncDecls ready for MIR lowering)
+	// Generic function & type monomorphizations
 	MonoInsts     [256]MonoInst
 	MonoInstCount u32
 	MonoFuncs     [256]u32
 	MonoFuncCount u32
+	MonoTypes     [256]MonoTypeInst
+	MonoTypeCount u32
 
 	// Closures (NKFuncLit lifted to synthetic SymFunc with capture lists)
 	Closures     [256]ClosureInfo
@@ -270,6 +281,7 @@ func (e *TypeEnv) Reset() {
 	e.PkgBindCnt = 0
 	e.MonoInstCount = 0
 	e.MonoFuncCount = 0
+	e.MonoTypeCount = 0
 	e.ClosureCount = 0
 	e.CapSymCount = 0
 	e.PkgCapMask = 0
@@ -317,7 +329,7 @@ func (e *TypeEnv) InitErrorType(p *gopool.Pool) {
 	errName := p.InternStr("Error")
 	retIds := [1]u32{TYString}
 	rs, rc := e.PushTypeList(retIds[:])
-	sigTy := e.AddType(Type{Kind: TKFunc, Size: 8, Align: 8, A: 0, B: 0, C: rs, D: rc})
+	sigTy := e.AddType(Type{Kind: TKFunc, Size: 16, Align: 8, A: 0, B: 0, C: rs, D: rc})
 	ms := e.FieldCount
 	if usize(e.FieldCount) < MaxFields {
 		e.Fields[e.FieldCount] = Field{Name: errName, TypeID: sigTy, Offset: 0}
@@ -530,6 +542,30 @@ func (e const *TypeEnv) SameFuncSig(a u32, b u32) bool {
 	return true
 }
 
+// FindEmbeddedIfaceForMethod checks if concreteTy (struct or *struct) embeds an
+// interface field that declares method `nameStr`. Returns (fieldByteOffset, methodSigTy, found).
+func (e const *TypeEnv) FindEmbeddedIfaceForMethod(concreteTy u32, nameStr u32) (u32, u32, bool) {
+	base := concreteTy
+	if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
+		base = e.Types[base].A
+	}
+	u := e.Under(base)
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKStruct {
+		return 0, 0, false
+	}
+	fs := e.Types[u].A
+	fc := e.Types[u].B
+	for i := u32(0); i < fc; i++ {
+		fld := e.Fields[fs+i]
+		if fld.Embedded && e.IsIface(fld.TypeID) {
+			if sigTy, ok := e.LookupIfaceMethod(fld.TypeID, nameStr); ok {
+				return fld.Offset, sigTy, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
 func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {
 	u := e.Under(ifaceTy)
 	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKIface {
@@ -538,12 +574,20 @@ func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {
 	ms := e.Types[u].A
 	mc := e.Types[u].B
 	for i := u32(0); i < mc; i++ {
-		msym := e.LookupMethod(concreteTy, e.Fields[ms+i].Name)
-		if msym == 0 {
-			return false
-		}
-		if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(e.Syms[msym].TypeID, e.Fields[ms+i].TypeID) {
-			return false
+		mName := e.Fields[ms+i].Name
+		msym := e.LookupMethod(concreteTy, mName)
+		if msym != 0 {
+			if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(e.Syms[msym].TypeID, e.Fields[ms+i].TypeID) {
+				return false
+			}
+		} else {
+			_, embSig, ok := e.FindEmbeddedIfaceForMethod(concreteTy, mName)
+			if !ok {
+				return false
+			}
+			if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(embSig, e.Fields[ms+i].TypeID) {
+				return false
+			}
 		}
 	}
 	return true
@@ -881,4 +925,13 @@ func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) us
 		return copy(dst, p.StrSlice(e.Types[tid].A))
 	}
 	return copy(dst, const []byte("T"))
+}
+
+func (e const *TypeEnv) FindMonoType(tid u32) i32 {
+	for i := u32(0); i < e.MonoTypeCount; i++ {
+		if e.MonoTypes[i].InstTypeID == tid {
+			return i32(i)
+		}
+	}
+	return -1
 }

@@ -36,10 +36,10 @@ jobs:
           make test
           ./bin/zerogo version
 
-      - name: Differential test all 9 real Go examples vs official Go 1.27.5 build
+      - name: Differential test all 10 real Go examples vs official Go 1.27.5 build
         run: |
           set -euo pipefail
-          for ex in hello.go fib.go quicksort.go shapes bibop_cache.go linear_drop.go stdlib_demo.go upstream_stdlib.go closures_and_encoding.go; do
+          for ex in hello.go fib.go quicksort.go shapes bibop_cache.go linear_drop.go stdlib_demo.go upstream_stdlib.go closures_and_encoding.go iterators_and_crypto.go; do
             echo "=== Testing $ex ==="
             ./bin/zerogo build -v -o "/tmp/zg_$ex" "examples/$ex"
             if [ -d "examples/$ex" ]; then

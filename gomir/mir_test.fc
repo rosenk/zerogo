@@ -283,3 +283,51 @@ func main() {
 	t.Assert(hasLoadEnv, "emitted OpLoadEnv inside closure")
 	t.Assert(tm.Tier1Count >= 2, "escaping closure env & captured cell promoted off stack by Andersen")
 }
+
+func TestGenericTypesRangeFuncIteratorsAndQuadReturn(t *testing.T) {
+	src := `package main
+type Box[T any] struct {
+	Val T
+}
+type Seq[V any] func(yield func(V) bool)
+func countUp(n int) Seq[int] {
+	return func(yield func(int) bool) {
+		for i := 0; i < n; i++ {
+			if !yield(i) {
+				return
+			}
+		}
+	}
+}
+func quad(x int) (a int, b int, c int, d int) {
+	return x, x + 1, x + 2, x + 3
+}
+func main() {
+	b := Box[int]{Val: 42}
+	arr := [...]int{10, 20, 30, 40}
+	sub := arr[1:3:3]
+	sum := b.Val + len(sub)
+	for v := range countUp(5) {
+		if v == 3 {
+			break
+		}
+		sum += v
+	}
+	a, c1, c2, d := quad(sum)
+	_ = a + c1 + c2 + d
+}
+`
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: false})
+	gomir.PruneDeadFuncs(&tp, &tr, &te, &tm)
+	t.Assert(!tp.HasErrors(), "generic types + range-over-func + [...]T + 3-index slice + 4-return check cleanly")
+	t.Assert(te.MonoTypeCount >= 2, "monomorphized Box[int] and Seq[int]")
+	t.Assert(te.ClosureCount >= 2, "lifted iterator closure and synthesized range-over-func yield closure")
+	has3Idx := false
+	hasQuadRet := false
+	for ii := u32(0); ii < tm.InstCount; ii++ {
+		if tm.Insts[ii].Op == gomir.OpSliceExpr && tm.Insts[ii].Aux == 1 { has3Idx = true }
+		if tm.Insts[ii].Op == gomir.OpReturn && tm.Insts[ii].Aux == 4 { hasQuadRet = true }
+	}
+	t.Assert(has3Idx, "emitted 3-index OpSliceExpr")
+	t.Assert(hasQuadRet, "emitted 4-value OpReturn")
+}

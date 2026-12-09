@@ -3,8 +3,8 @@
 package goast pure
 
 const (
-	MaxNodes   usize = 32768
-	MaxList    usize = 32768
+	MaxNodes   usize = 65536
+	MaxList    usize = 65536
 	MaxParseDepth u32 = 128
 
 	// AST Node Kinds
@@ -166,6 +166,9 @@ func (t *Tree) cloneDepth(id u32, depth u32) u32 decreases(MaxParseDepth - depth
 		n.A = as; n.B = ac; n.C = cs; n.D = cc
 	} else if k == NKCall || k == NKCompLit {
 		n.A = t.cloneDepth(n.A, depth+1)
+		bs, bc := t.cloneList(n.B, n.C, depth+1)
+		n.B = bs; n.C = bc
+	} else if k == NKTypeName && n.C > 0 {
 		bs, bc := t.cloneList(n.B, n.C, depth+1)
 		n.B = bs; n.C = bc
 	} else if k == NKIndex && n.Flags == 1 {
