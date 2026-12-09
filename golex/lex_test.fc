@@ -1,0 +1,47 @@
+package golex
+
+import (
+	"std/testing"
+	"github.com/zerogo-lang/zerogo/gopool"
+)
+
+var testPool gopool.Pool
+var testStream TokenStream
+
+func TestGoLexerKeywordsNumbersStringsAndASI(t *testing.T) {
+	testPool.Reset()
+	src := "package main\n" +
+		"func main() {\n" +
+		"  x := 0x1_A + 0b1010 + 'A'\n" +
+		"  s := \"hi\\n\" + `raw`\n" +
+		"  x++\n" +
+		"  return\n" +
+		"}\n"
+	fid, ok := testPool.AddFile(const []byte("main.go"), const []byte(src))
+	t.Assert(ok, "AddFile succeeded")
+	Lex(&testPool, fid, &testStream)
+	t.Assert(!testPool.HasErrors(), "zero lex errors")
+
+	// Verify ASI after `main`, `}`, `x++`, `return`, `'A'`, `` `raw` ``
+	t.AssertEqUint(u64(testStream.Toks[0].Kind), u64(TokPackage), "package")
+	t.AssertEqUint(u64(testStream.Toks[1].Kind), u64(TokIdent), "main")
+	t.AssertEqUint(u64(testStream.Toks[2].Kind), u64(TokSemi), "ASI after package main")
+	t.AssertEqUint(u64(testStream.Toks[3].Kind), u64(TokFunc), "func")
+
+	// Check decoded integer/rune literals 0x1_A=26, 0b1010=10, 'A'=65
+	found26 := false
+	found10 := false
+	found65 := false
+	semiCnt := u32(0)
+	for i := u32(0); i < testStream.Count; i++ {
+		tk := testStream.Toks[i]
+		if tk.Kind == TokInt && tk.IntV == 26 { found26 = true }
+		if tk.Kind == TokInt && tk.IntV == 10 { found10 = true }
+		if tk.Kind == TokRune && tk.IntV == 65 { found65 = true }
+		if tk.Kind == TokSemi { semiCnt++ }
+	}
+	t.Assert(found26, "0x1_A == 26")
+	t.Assert(found10, "0b1010 == 10")
+	t.Assert(found65, "'A' == 65")
+	t.Assert(semiCnt >= 6, "ASI inserted >= 6 semicolons")
+}

@@ -1,0 +1,47 @@
+package gocodegen
+
+import (
+	"std/testing"
+	"github.com/zerogo-lang/zerogo/gopool"
+	"github.com/zerogo-lang/zerogo/golex"
+	"github.com/zerogo-lang/zerogo/goast"
+	"github.com/zerogo-lang/zerogo/gotype"
+)
+
+var cgPool gopool.Pool
+var cgToks golex.TokenStream
+var cgTree goast.Tree
+var cgEnv gotype.TypeEnv
+var cg CodeGen
+
+func TestCompileGoToNativeELF64WithDWARF(t *testing.T) {
+	cgPool.Reset()
+	cgTree.Reset()
+	cgEnv.Reset()
+	src := "package main\n" +
+		"import \"fmt\"\n" +
+		"func fib(n int) int {\n" +
+		"  if n <= 1 { return n }\n" +
+		"  return fib(n-1) + fib(n-2)\n" +
+		"}\n" +
+		"func main() {\n" +
+		"  fmt.Printf(\"fib(10)=%d\\n\", fib(10))\n" +
+		"}\n"
+	fid, ok := cgPool.AddFile(const []byte("fib.go"), const []byte(src))
+	t.Assert(ok, "AddFile ok")
+	golex.Lex(&cgPool, fid, &cgToks)
+	root := goast.ParseFile(&cgPool, &cgToks, &cgTree, fid)
+	gotype.CheckFile(&cgPool, &cgTree, &cgEnv, root)
+	t.Assert(!cgPool.HasErrors(), "zero frontend errors")
+
+	cg.EmitDebug = true
+	okC := CompileFile(&cgPool, &cgTree, &cgEnv, &cg, root)
+	t.Assert(okC, "CompileFile succeeded")
+	okL := cg.LinkELF64(&cgPool)
+	t.Assert(okL, "LinkELF64 succeeded")
+	t.Assert(cg.ElfLen > 512, "non-empty ELF64 binary")
+	t.AssertEqUint(u64(cg.ElfBuf[0]), 0x7F, "ELF magic 0x7F")
+	t.AssertEqUint(u64(cg.ElfBuf[1]), u64('E'), "ELF magic E")
+	t.AssertEqUint(u64(cg.ElfBuf[2]), u64('L'), "ELF magic L")
+	t.AssertEqUint(u64(cg.ElfBuf[3]), u64('F'), "ELF magic F")
+}

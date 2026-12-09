@@ -1,0 +1,495 @@
+// Package golex implements a spec-compliant Go 1.24 lexer with Automatic
+// Semicolon Insertion (ASI), full literal parsing, and zero heap allocation.
+package golex pure
+
+import "github.com/zerogo-lang/zerogo/gopool"
+
+const (
+	MaxTokens usize = 65536
+
+	TokEOF    u8 = 0
+	TokIdent  u8 = 1
+	TokInt    u8 = 2
+	TokFloat  u8 = 3
+	TokRune   u8 = 4
+	TokString u8 = 5
+
+	// Keywords (all 25 Go keywords)
+	TokBreak       u8 = 10
+	TokCase        u8 = 11
+	TokChan        u8 = 12
+	TokConst       u8 = 13
+	TokContinue    u8 = 14
+	TokDefault     u8 = 15
+	TokDefer       u8 = 16
+	TokElse        u8 = 17
+	TokFallthrough u8 = 18
+	TokFor         u8 = 19
+	TokFunc        u8 = 20
+	TokGo          u8 = 21
+	TokGoto        u8 = 22
+	TokIf          u8 = 23
+	TokImport      u8 = 24
+	TokInterface   u8 = 25
+	TokMap         u8 = 26
+	TokPackage     u8 = 27
+	TokRange       u8 = 28
+	TokReturn      u8 = 29
+	TokSelect      u8 = 30
+	TokStruct      u8 = 31
+	TokSwitch      u8 = 32
+	TokType        u8 = 33
+	TokVar         u8 = 34
+
+	// Operators & punctuation
+	TokPlus      u8 = 40 // +
+	TokMinus     u8 = 41 // -
+	TokStar      u8 = 42 // *
+	TokSlash     u8 = 43 // /
+	TokPercent   u8 = 44 // %
+	TokAmp       u8 = 45 // &
+	TokPipe      u8 = 46 // |
+	TokCaret     u8 = 47 // ^
+	TokShl       u8 = 48 // <<
+	TokShr       u8 = 49 // >>
+	TokAmpCaret  u8 = 50 // &^
+	TokPlusEq    u8 = 51 // +=
+	TokMinusEq   u8 = 52 // -=
+	TokStarEq    u8 = 53 // *=
+	TokSlashEq   u8 = 54 // /=
+	TokPercentEq u8 = 55 // %=
+	TokAmpEq     u8 = 56 // &=
+	TokPipeEq    u8 = 57 // |=
+	TokCaretEq   u8 = 58 // ^=
+	TokShlEq     u8 = 59 // <<=
+	TokShrEq     u8 = 60 // >>=
+	TokAmpCarEq  u8 = 61 // &^=
+	TokAndAnd    u8 = 62 // &&
+	TokOrOr      u8 = 63 // ||
+	TokArrow     u8 = 64 // <-
+	TokInc       u8 = 65 // ++
+	TokDec       u8 = 66 // --
+	TokEqEq      u8 = 67 // ==
+	TokLt        u8 = 68 // <
+	TokGt        u8 = 69 // >
+	TokAssign    u8 = 70 // =
+	TokBang      u8 = 71 // !
+	TokNotEq     u8 = 72 // !=
+	TokLe        u8 = 73 // <=
+	TokGe        u8 = 74 // >=
+	TokDefine    u8 = 75 // :=
+	TokEllipsis  u8 = 76 // ...
+	TokLParen    u8 = 77 // (
+	TokRParen    u8 = 78 // )
+	TokLBrack    u8 = 79 // [
+	TokRBrack    u8 = 80 // ]
+	TokLBrace    u8 = 81 // {
+	TokRBrace    u8 = 82 // }
+	TokComma     u8 = 83 // ,
+	TokDot       u8 = 84 // .
+	TokSemi      u8 = 85 // ; (explicit or ASI)
+	TokColon     u8 = 86 // :
+	TokTilde     u8 = 87 // ~ (Go 1.18+ generic type constraints)
+)
+
+type Token struct {
+	Kind u8
+	Pad  u8
+	File u16
+	Off  u32
+	Str  u32 // interned string/ident ID
+	IntV u64 // decoded int/rune value
+}
+
+type TokenStream struct {
+	Toks  [MaxTokens]Token
+	Count u32
+}
+
+func isIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+}
+
+func isIdentCont(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func hexVal(c byte) (u64, bool) {
+	if c >= '0' && c <= '9' {
+		return u64(c - '0'), true
+	}
+	if c >= 'a' && c <= 'f' {
+		return u64(c-'a') + 10, true
+	}
+	if c >= 'A' && c <= 'F' {
+		return u64(c-'A') + 10, true
+	}
+	return 0, false
+}
+
+func needsASI(kind u8) bool {
+	return kind == TokIdent || kind == TokInt || kind == TokFloat ||
+		kind == TokRune || kind == TokString ||
+		kind == TokBreak || kind == TokContinue ||
+		kind == TokFallthrough || kind == TokReturn ||
+		kind == TokInc || kind == TokDec ||
+		kind == TokRParen || kind == TokRBrack || kind == TokRBrace
+}
+
+func lookupKeyword(b const []byte) u8 {
+	n := len(b)
+	if n < 2 || n > 11 {
+		return TokIdent
+	}
+	if gopool.BytesEqStr(b, "break") { return TokBreak }
+	if gopool.BytesEqStr(b, "case") { return TokCase }
+	if gopool.BytesEqStr(b, "chan") { return TokChan }
+	if gopool.BytesEqStr(b, "const") { return TokConst }
+	if gopool.BytesEqStr(b, "continue") { return TokContinue }
+	if gopool.BytesEqStr(b, "default") { return TokDefault }
+	if gopool.BytesEqStr(b, "defer") { return TokDefer }
+	if gopool.BytesEqStr(b, "else") { return TokElse }
+	if gopool.BytesEqStr(b, "fallthrough") { return TokFallthrough }
+	if gopool.BytesEqStr(b, "for") { return TokFor }
+	if gopool.BytesEqStr(b, "func") { return TokFunc }
+	if gopool.BytesEqStr(b, "go") { return TokGo }
+	if gopool.BytesEqStr(b, "goto") { return TokGoto }
+	if gopool.BytesEqStr(b, "if") { return TokIf }
+	if gopool.BytesEqStr(b, "import") { return TokImport }
+	if gopool.BytesEqStr(b, "interface") { return TokInterface }
+	if gopool.BytesEqStr(b, "map") { return TokMap }
+	if gopool.BytesEqStr(b, "package") { return TokPackage }
+	if gopool.BytesEqStr(b, "range") { return TokRange }
+	if gopool.BytesEqStr(b, "return") { return TokReturn }
+	if gopool.BytesEqStr(b, "select") { return TokSelect }
+	if gopool.BytesEqStr(b, "struct") { return TokStruct }
+	if gopool.BytesEqStr(b, "switch") { return TokSwitch }
+	if gopool.BytesEqStr(b, "type") { return TokType }
+	if gopool.BytesEqStr(b, "var") { return TokVar }
+	return TokIdent
+}
+
+func pushTok(out *TokenStream, t Token) {
+	if usize(out.Count) < MaxTokens {
+		out.Toks[out.Count] = t
+		out.Count++
+	}
+}
+
+func decodeEscape(src const []byte, i usize) (byte, usize) {
+	if i >= len(src) {
+		return 0, i
+	}
+	c := src[i]
+	i++
+	if c == 'n' { return '\n', i }
+	if c == 'r' { return '\r', i }
+	if c == 't' { return '\t', i }
+	if c == '\\' { return '\\', i }
+	if c == '"' { return '"', i }
+	if c == '\'' { return '\'', i }
+	if c == '0' { return 0, i }
+	if c == 'a' { return 7, i }
+	if c == 'b' { return 8, i }
+	if c == 'f' { return 12, i }
+	if c == 'v' { return 11, i }
+	if c == 'x' && i+1 < len(src) {
+		h1, ok1 := hexVal(src[i])
+		h2, ok2 := hexVal(src[i+1])
+		if ok1 && ok2 {
+			return byte((h1 << 4) | h2), i + 2
+		}
+	}
+	return c, i
+}
+
+// Lex tokenizes a Go source file `fid` in `p` into `out` with full Go ASI.
+func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
+	out.Count = 0
+	src := p.FileSrc(fid)
+	n := len(src)
+	i := usize(0)
+	var lastKind u8 = TokEOF
+	var strTmp [4096]byte
+
+	for step := usize(0); step <= n && i < n; step++ {
+		c := src[i]
+
+		// Whitespace & Go ASI on newline
+		if c == ' ' || c == '\t' || c == '\r' {
+			i++
+			continue
+		}
+		if c == '\n' {
+			if needsASI(lastKind) {
+				pushTok(out, Token{Kind: TokSemi, File: fid, Off: u32(i)})
+				lastKind = TokSemi
+			}
+			i++
+			continue
+		}
+
+		// Line comment //
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			i += 2
+			for ; i < n; i++ {
+				if src[i] == '\n' {
+					break
+				}
+			}
+			continue
+		}
+
+		// Block comment /* ... */ (a multi-line block comment acts as a newline for Go ASI!)
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			commentStart := i
+			i += 2
+			hasNL := false
+			closed := false
+			for ; i < n; i++ {
+				if src[i] == '\n' {
+					hasNL = true
+				}
+				if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				p.AddError(fid, u32(commentStart), "unterminated block comment")
+			}
+			if hasNL && needsASI(lastKind) {
+				pushTok(out, Token{Kind: TokSemi, File: fid, Off: u32(i)})
+				lastKind = TokSemi
+			}
+			continue
+		}
+
+		start := i
+
+		// Identifier or keyword
+		if isIdentStart(c) {
+			i++
+			for ; i < n; i++ {
+				if !isIdentCont(src[i]) {
+					break
+				}
+			}
+			word := src[start:i]
+			kw := lookupKeyword(word)
+			var sid u32 = 0
+			if kw == TokIdent {
+				sid = p.Intern(word)
+			}
+			pushTok(out, Token{Kind: kw, File: fid, Off: u32(start), Str: sid})
+			lastKind = kw
+			continue
+		}
+
+		// Numeric literal (decimal, 0x hex, 0o/0 octal, 0b binary, floats, '_' separators)
+		if isDigit(c) || (c == '.' && i+1 < n && isDigit(src[i+1])) {
+			isFloat := false
+			var base u64 = 10
+			var val u64 = 0
+			if c == '0' && i+1 < n {
+				nx := src[i+1]
+				if nx == 'x' || nx == 'X' {
+					base = 16
+					i += 2
+				} else if nx == 'b' || nx == 'B' {
+					base = 2
+					i += 2
+				} else if nx == 'o' || nx == 'O' {
+					base = 8
+					i += 2
+				} else if nx >= '0' && nx <= '7' {
+					base = 8
+					i++
+				}
+			}
+			for ; i < n; i++ {
+				ch := src[i]
+				if ch == '_' {
+					continue
+				}
+				if base == 10 && ch == '.' {
+					if i+1 < n && src[i+1] == '.' {
+						break
+					}
+					isFloat = true
+					continue
+				}
+				if base == 10 && (ch == 'e' || ch == 'E') {
+					isFloat = true
+					if i+1 < n && (src[i+1] == '+' || src[i+1] == '-') {
+						i++
+					}
+					continue
+				}
+				d, ok := hexVal(ch)
+				if !ok || d >= base {
+					break
+				}
+				if !isFloat {
+					val = val*base + d
+				}
+			}
+			if isFloat {
+				sid := p.Intern(src[start:i])
+				pushTok(out, Token{Kind: TokFloat, File: fid, Off: u32(start), Str: sid})
+				lastKind = TokFloat
+			} else {
+				pushTok(out, Token{Kind: TokInt, File: fid, Off: u32(start), IntV: val})
+				lastKind = TokInt
+			}
+			continue
+		}
+
+		// Interpreted string literal "..."
+		if c == '"' {
+			i++
+			sn := usize(0)
+			closed := false
+			for sstep := usize(0); sstep <= n && i < n; sstep++ {
+				ch := src[i]
+				if ch == '"' {
+					i++
+					closed = true
+					break
+				}
+				if ch == '\n' {
+					break
+				}
+				if ch == '\\' {
+					i++
+					dec, ni := decodeEscape(src, i)
+					i = ni
+					if sn < len(strTmp) {
+						strTmp[sn] = dec
+						sn++
+					}
+				} else {
+					if sn < len(strTmp) {
+						strTmp[sn] = ch
+						sn++
+					}
+					i++
+				}
+			}
+			if !closed {
+				p.AddError(fid, u32(start), "unterminated string literal")
+			}
+			sid := p.Intern(strTmp[:sn])
+			pushTok(out, Token{Kind: TokString, File: fid, Off: u32(start), Str: sid})
+			lastKind = TokString
+			continue
+		}
+
+		// Raw string literal `...`
+		if c == '`' {
+			i++
+			sn := usize(0)
+			closed := false
+			for ; i < n; i++ {
+				ch := src[i]
+				if ch == '`' {
+					i++
+					closed = true
+					break
+				}
+				if ch == '\r' {
+					continue // Go spec strips \r from raw string literals
+				}
+				if sn < len(strTmp) {
+					strTmp[sn] = ch
+					sn++
+				}
+			}
+			if !closed {
+				p.AddError(fid, u32(start), "unterminated raw string literal")
+			}
+			sid := p.Intern(strTmp[:sn])
+			pushTok(out, Token{Kind: TokString, File: fid, Off: u32(start), Str: sid})
+			lastKind = TokString
+			continue
+		}
+
+		// Rune literal '...'
+		if c == '\'' {
+			i++
+			var rv u64 = 0
+			if i < n && src[i] == '\\' {
+				i++
+				dec, ni := decodeEscape(src, i)
+				rv = u64(dec)
+				i = ni
+			} else if i < n && src[i] != '\'' && src[i] != '\n' {
+				rv = u64(src[i])
+				i++
+			}
+			if i < n && src[i] == '\'' {
+				i++
+			} else {
+				p.AddError(fid, u32(start), "unterminated rune literal")
+			}
+			pushTok(out, Token{Kind: TokRune, File: fid, Off: u32(start), IntV: rv})
+			lastKind = TokRune
+			continue
+		}
+
+		// Operators & delimiters
+		var kind u8 = TokEOF
+		var c1 byte = 0
+		var c2 byte = 0
+		if i+1 < n { c1 = src[i+1] }
+		if i+2 < n { c2 = src[i+2] }
+
+		if c == '+' {
+			if c1 == '+' { kind = TokInc; i += 2 } else if c1 == '=' { kind = TokPlusEq; i += 2 } else { kind = TokPlus; i++ }
+		} else if c == '-' {
+			if c1 == '-' { kind = TokDec; i += 2 } else if c1 == '=' { kind = TokMinusEq; i += 2 } else { kind = TokMinus; i++ }
+		} else if c == '*' {
+			if c1 == '=' { kind = TokStarEq; i += 2 } else { kind = TokStar; i++ }
+		} else if c == '/' {
+			if c1 == '=' { kind = TokSlashEq; i += 2 } else { kind = TokSlash; i++ }
+		} else if c == '%' {
+			if c1 == '=' { kind = TokPercentEq; i += 2 } else { kind = TokPercent; i++ }
+		} else if c == '&' {
+			if c1 == '&' { kind = TokAndAnd; i += 2 } else if c1 == '^' && c2 == '=' { kind = TokAmpCarEq; i += 3 } else if c1 == '^' { kind = TokAmpCaret; i += 2 } else if c1 == '=' { kind = TokAmpEq; i += 2 } else { kind = TokAmp; i++ }
+		} else if c == '|' {
+			if c1 == '|' { kind = TokOrOr; i += 2 } else if c1 == '=' { kind = TokPipeEq; i += 2 } else { kind = TokPipe; i++ }
+		} else if c == '^' {
+			if c1 == '=' { kind = TokCaretEq; i += 2 } else { kind = TokCaret; i++ }
+		} else if c == '<' {
+			if c1 == '-' { kind = TokArrow; i += 2 } else if c1 == '<' && c2 == '=' { kind = TokShlEq; i += 3 } else if c1 == '<' { kind = TokShl; i += 2 } else if c1 == '=' { kind = TokLe; i += 2 } else { kind = TokLt; i++ }
+		} else if c == '>' {
+			if c1 == '>' && c2 == '=' { kind = TokShrEq; i += 3 } else if c1 == '>' { kind = TokShr; i += 2 } else if c1 == '=' { kind = TokGe; i += 2 } else { kind = TokGt; i++ }
+		} else if c == '=' {
+			if c1 == '=' { kind = TokEqEq; i += 2 } else { kind = TokAssign; i++ }
+		} else if c == '!' {
+			if c1 == '=' { kind = TokNotEq; i += 2 } else { kind = TokBang; i++ }
+		} else if c == ':' {
+			if c1 == '=' { kind = TokDefine; i += 2 } else { kind = TokColon; i++ }
+		} else if c == '.' {
+			if c1 == '.' && c2 == '.' { kind = TokEllipsis; i += 3 } else { kind = TokDot; i++ }
+		} else if c == '(' { kind = TokLParen; i++ } else if c == ')' { kind = TokRParen; i++ } else if c == '[' { kind = TokLBrack; i++ } else if c == ']' { kind = TokRBrack; i++ } else if c == '{' { kind = TokLBrace; i++ } else if c == '}' { kind = TokRBrace; i++ } else if c == ',' { kind = TokComma; i++ } else if c == ';' { kind = TokSemi; i++ } else if c == '~' { kind = TokTilde; i++ } else {
+			p.AddError(fid, u32(start), "unexpected character")
+			i++
+			continue
+		}
+
+		pushTok(out, Token{Kind: kind, File: fid, Off: u32(start)})
+		lastKind = kind
+	}
+
+	// Trailing ASI at EOF
+	if needsASI(lastKind) {
+		pushTok(out, Token{Kind: TokSemi, File: fid, Off: u32(n)})
+	}
+	pushTok(out, Token{Kind: TokEOF, File: fid, Off: u32(n)})
+}

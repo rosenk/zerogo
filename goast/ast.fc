@@ -1,0 +1,116 @@
+// Package goast defines the flat-arena AST and spec-compliant recursive-descent
+// + Pratt parser for standard Go source files (zero extra syntax, Layer-2 Total).
+package goast pure
+
+const (
+	MaxNodes   usize = 32768
+	MaxList    usize = 32768
+	MaxParseDepth u32 = 128
+
+	// AST Node Kinds
+	NKInvalid     u8 = 0
+	NKFile        u8 = 1  // Name=pkgStr, List=[imports+decls]
+	NKImport      u8 = 2  // Name=aliasStr (0 if none), A=pathStr
+	NKFuncDecl    u8 = 3  // Name=fnStr, A=recvParam (0 if none), B=sigNode, C=bodyBlock
+	NKTypeDecl    u8 = 4  // Name=typeStr, A=typeExpr, Flags: 1=alias (=)
+	NKVarDecl     u8 = 5  // Name=varStr (or List of names in A/B), C=typeNode (0=inferred), D=initExpr (or List)
+	NKConstDecl   u8 = 6  // Name=constStr, A=typeNode, B=initExpr, IntV=iotaIndex
+	NKParam       u8 = 7  // Name=paramStr, A=typeNode
+	NKField       u8 = 8  // Name=fieldStr, A=typeNode, B=tagStr
+	NKFuncSig     u8 = 9  // A=paramStart, B=paramCount, C=retStart, D=retCount (in List)
+
+	// Type expressions
+	NKTypeName    u8 = 15 // Name=identStr, A=pkgStr (0 if local)
+	NKTypePtr     u8 = 16 // A=elemType
+	NKTypeSlice   u8 = 17 // A=elemType
+	NKTypeArray   u8 = 18 // A=lenExpr, B=elemType
+	NKTypeMap     u8 = 19 // A=keyType, B=valType
+	NKTypeStruct  u8 = 20 // A=fieldStart, B=fieldCount (in List)
+	NKTypeIface   u8 = 21 // A=methStart, B=methCount (in List)
+	NKTypeChan    u8 = 22 // A=elemType, Flags: 1=send, 2=recv, 3=both
+	NKTypeFunc    u8 = 23 // A=sigNode
+
+	// Statements
+	NKBlock       u8 = 30 // A=stmtStart, B=stmtCount
+	NKShortDecl   u8 = 31 // A=lhsStart, B=lhsCount, C=rhsStart, D=rhsCount
+	NKAssign      u8 = 32 // Op=assignTok, A=lhsStart, B=lhsCount, C=rhsStart, D=rhsCount
+	NKIncDec      u8 = 33 // Op=TokInc|TokDec, A=expr
+	NKExprStmt    u8 = 34 // A=expr
+	NKReturn      u8 = 35 // A=valStart, B=valCount
+	NKIf          u8 = 36 // A=initStmt (0=none), B=condExpr, C=thenBlock, D=elseNode (0=none, NKBlock or NKIf)
+	NKFor         u8 = 37 // A=initStmt, B=condExpr, C=postStmt, D=bodyBlock
+	NKForRange    u8 = 38 // A=keyExpr (0=none), B=valExpr (0=none), C=iterExpr, D=bodyBlock, Flags: 1=define(:=)
+	NKSwitch      u8 = 39 // A=initStmt, B=tagExpr, C=caseStart, D=caseCount
+	NKCase        u8 = 40 // A=exprStart, B=exprCount (0=default), C=stmtStart, D=stmtCount
+	NKBreak       u8 = 41
+	NKContinue    u8 = 42
+	NKDefer       u8 = 43 // A=callExpr
+	NKGo          u8 = 44 // A=callExpr
+
+	// Expressions
+	NKIdent       u8 = 50 // Name=identStr
+	NKIntLit      u8 = 51 // IntV=value
+	NKFloatLit    u8 = 52 // Name=rawStr
+	NKRuneLit     u8 = 53 // IntV=value
+	NKStrLit      u8 = 54 // Name=decodedStr
+	NKBinary      u8 = 55 // Op=tokKind, A=lhs, B=rhs
+	NKUnary       u8 = 56 // Op=tokKind, A=operand
+	NKCall        u8 = 57 // A=calleeExpr, B=argStart, C=argCount, Flags: 1=ellipsis(...)
+	NKSelector    u8 = 58 // A=baseExpr, Name=fieldStr
+	NKIndex       u8 = 59 // A=baseExpr, B=indexExpr
+	NKSliceExpr   u8 = 60 // A=baseExpr, B=lowExpr (0=none), C=highExpr (0=none), D=maxExpr (0=none)
+	NKCompLit     u8 = 61 // A=typeNode (0=elided), B=elemStart, C=elemCount
+	NKKeyVal      u8 = 62 // A=keyExpr, B=valExpr
+	NKFuncLit     u8 = 63 // A=sigNode, B=bodyBlock
+	NKTypeAssert  u8 = 64 // A=expr, B=typeNode (0=.(type))
+)
+
+type Node struct {
+	Kind  u8
+	Op    u8
+	Flags u8
+	Pad   u8
+	File  u16
+	Off   u32
+	Name  u32
+	A     u32
+	B     u32
+	C     u32
+	D     u32
+	IntV  u64
+}
+
+type Tree struct {
+	Nodes     [MaxNodes]Node
+	NodeCount u32
+	List      [MaxList]u32
+	ListCount u32
+}
+
+func (t *Tree) Reset() {
+	t.NodeCount = 1 // Node 0 = Invalid/None
+	t.Nodes[0] = Node{}
+	t.ListCount = 0
+}
+
+func (t *Tree) AddNode(n Node) u32 {
+	if usize(t.NodeCount) >= MaxNodes {
+		return 0
+	}
+	id := t.NodeCount
+	t.Nodes[id] = n
+	t.NodeCount++
+	return id
+}
+
+func (t *Tree) PushList(ids const []u32) (u32, u32) {
+	if len(ids) == 0 {
+		return 0, 0
+	}
+	start := t.ListCount
+	for i := usize(0); i < len(ids) && usize(t.ListCount) < MaxList; i++ {
+		t.List[t.ListCount] = ids[i]
+		t.ListCount++
+	}
+	return start, t.ListCount - start
+}

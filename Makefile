@@ -1,0 +1,27 @@
+FINC ?= /home/rossen/dev/fincore-lang/fincore/bin/finc
+
+.PHONY: all build test clean demo
+
+all: build
+
+build:
+	mkdir -p bin
+	$(FINC) build -o bin/zerogo .
+
+test:
+	$(FINC) test -v ./golex
+	$(FINC) test -v ./goast
+	$(FINC) test -v ./gotype
+	$(FINC) test -v ./gocodegen
+
+demo: build
+	./bin/zerogo build -g -o /tmp/zerogo_hello examples/hello.go
+	/tmp/zerogo_hello
+	./bin/zerogo build -g -o /tmp/zerogo_fib examples/fib.go
+	/tmp/zerogo_fib
+	./bin/zerogo build -g -o /tmp/zerogo_qsort examples/quicksort.go
+	/tmp/zerogo_qsort
+	./bin/zerogo audit examples/quicksort.go
+
+clean:
+	rm -rf bin

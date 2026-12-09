@@ -1,0 +1,388 @@
+// Direct static Linux x86-64 ELF64 + DWARF v4 linker (zero gcc/as/ld!).
+package gocodegen pure
+
+import "github.com/zerogo-lang/zerogo/gopool"
+
+const (
+	ELFBaseVaddr u64 = 0x400000
+	ELFDataAlign u64 = 0x1000
+)
+
+func (g *CodeGen) elfPut1(off usize, v u8) {
+	if off < MaxELFBytes { g.ElfBuf[off] = v }
+}
+
+func (g *CodeGen) elfPut2(off usize, v u16) {
+	g.elfPut1(off, u8(v))
+	g.elfPut1(off+1, u8(v>>8))
+}
+
+func (g *CodeGen) elfPut4(off usize, v u32) {
+	g.elfPut1(off, u8(v))
+	g.elfPut1(off+1, u8(v>>8))
+	g.elfPut1(off+2, u8(v>>16))
+	g.elfPut1(off+3, u8(v>>24))
+}
+
+func (g *CodeGen) elfPut8(off usize, v u64) {
+	g.elfPut4(off, u32(v))
+	g.elfPut4(off+4, u32(v>>32))
+}
+
+func (g *CodeGen) dbgPut1(pos usize, v u8) usize { g.elfPut1(pos, v); return pos + 1 }
+func (g *CodeGen) dbgPut2(pos usize, v u16) usize { g.elfPut2(pos, v); return pos + 2 }
+func (g *CodeGen) dbgPut4(pos usize, v u32) usize { g.elfPut4(pos, v); return pos + 4 }
+func (g *CodeGen) dbgPut8(pos usize, v u64) usize { g.elfPut8(pos, v); return pos + 8 }
+
+func (g *CodeGen) dbgPutCStr(pos usize, b const []byte) usize {
+	for i := usize(0); i < len(b); i++ {
+		pos = g.dbgPut1(pos, b[i])
+	}
+	return g.dbgPut1(pos, 0)
+}
+
+func (g *CodeGen) dbgPutUleb(pos usize, val u64) usize {
+	v := val
+	for step := u32(0); step < 12; step++ {
+		b := u8(v & 0x7F)
+		v >>= 7
+		if v != 0 {
+			pos = g.dbgPut1(pos, b|0x80)
+		} else {
+			return g.dbgPut1(pos, b)
+		}
+	}
+	return pos
+}
+
+func (g *CodeGen) dbgPutSleb(pos usize, val i64) usize {
+	v := val
+	for step := u32(0); step < 12; step++ {
+		b := u8(v & 0x7F)
+		v >>= 7
+		more := !((v == 0 && (b&0x40) == 0) || (v == -1 && (b&0x40) != 0))
+		if more {
+			pos = g.dbgPut1(pos, b|0x80)
+		} else {
+			return g.dbgPut1(pos, b)
+		}
+	}
+	return pos
+}
+
+func (g *CodeGen) putShdr(off usize, nameOff u32, shType u32, flags u64, addr u64, fileOff u64, size u64, link u32, info u32, align u64, entsize u64) {
+	g.elfPut4(off+0, nameOff)
+	g.elfPut4(off+4, shType)
+	g.elfPut8(off+8, flags)
+	g.elfPut8(off+16, addr)
+	g.elfPut8(off+24, fileOff)
+	g.elfPut8(off+32, size)
+	g.elfPut4(off+40, link)
+	g.elfPut4(off+44, info)
+	g.elfPut8(off+48, align)
+	g.elfPut8(off+56, entsize)
+}
+
+// LinkELF64 resolves all relocations and emits a complete static Linux x86-64
+// ELF64 binary (with optional DWARF v4 `.debug_info`/`.debug_abbrev`/`.debug_line`
+// + `.symtab` when `g.EmitDebug == true`) into `g.ElfBuf[:g.ElfLen]`.
+func (g *CodeGen) LinkELF64(p const *gopool.Pool) bool {
+	// Layout:
+	//   [0x000..0x040) ELF64 header (64B)
+	//   [0x040..0x0B0) 2 Program headers (2*56=112B): LOAD0 (R-X text+ro), LOAD1 (RW- bss)
+	//   [0x0C0..)      .text + .rodata
+	const textFileOff usize = 0xC0
+	textVaddr := ELFBaseVaddr + u64(textFileOff)
+	roFileOff := (textFileOff + g.CodeLen + 15) & ^usize(15)
+	roVaddr := ELFBaseVaddr + u64(roFileOff)
+	load0End := roFileOff + g.RoLen
+	bssVaddr := (ELFBaseVaddr + u64(load0End) + ELFDataAlign - 1) & ^(ELFDataAlign - 1)
+	if bssVaddr == ELFBaseVaddr {
+		bssVaddr = ELFBaseVaddr + ELFDataAlign
+	}
+
+	// Resolve all x86-64 code fixups!
+	for i := usize(0); i < g.FixupCount; i++ {
+		fx := g.Fixups[i]
+		off := usize(fx.CodeOff)
+		if fx.Kind == FixRel32Label {
+			tgt := i64(g.LabelOff[fx.Target])
+			rel := tgt - i64(off+4)
+			g.patch4(off, u32(i32(rel)))
+		} else if fx.Kind == FixRel32Func {
+			var tgtOff u32 = 0
+			if fx.Target >= RtStart {
+				tgtOff = g.RtOff[fx.Target-RtStart]
+			} else {
+				tgtOff = g.FuncOff[fx.Target]
+			}
+			rel := i64(tgtOff) - i64(off+4)
+			g.patch4(off, u32(i32(rel)))
+		} else if fx.Kind == FixAbsRo64 {
+			g.patch8(off, roVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsBss64 {
+			g.patch8(off, bssVaddr+u64(fx.Target))
+		}
+	}
+
+	if load0End > MaxELFBytes {
+		return false
+	}
+	for i := usize(0); i < load0End; i++ {
+		g.ElfBuf[i] = 0
+	}
+
+	// ELF64 Header (64 bytes)
+	g.elfPut1(0, 0x7F); g.elfPut1(1, 'E'); g.elfPut1(2, 'L'); g.elfPut1(3, 'F')
+	g.elfPut1(4, 2) // ELFCLASS64
+	g.elfPut1(5, 1) // ELFDATA2LSB
+	g.elfPut1(6, 1) // EV_CURRENT
+	g.elfPut2(16, 2)  // ET_EXEC
+	g.elfPut2(18, 62) // EM_X86_64
+	g.elfPut4(20, 1)  // EV_CURRENT
+	g.elfPut8(24, textVaddr+u64(g.RtOff[0])) // e_entry = _start
+	g.elfPut8(32, 64) // e_phoff
+	g.elfPut2(52, 64) // e_ehsize
+	g.elfPut2(54, 56) // e_phentsize
+	g.elfPut2(56, 2)  // e_phnum
+
+	// PHDR 0: LOAD R-X (.text + .rodata)
+	p0 := usize(64)
+	g.elfPut4(p0+0, 1) // PT_LOAD
+	g.elfPut4(p0+4, 5) // PF_R | PF_X
+	g.elfPut8(p0+8, 0)
+	g.elfPut8(p0+16, ELFBaseVaddr)
+	g.elfPut8(p0+24, ELFBaseVaddr)
+	g.elfPut8(p0+32, u64(load0End))
+	g.elfPut8(p0+40, u64(load0End))
+	g.elfPut8(p0+48, 0x1000)
+
+	// PHDR 1: LOAD RW- (.bss)
+	p1 := usize(64 + 56)
+	g.elfPut4(p1+0, 1) // PT_LOAD
+	g.elfPut4(p1+4, 6) // PF_R | PF_W
+	g.elfPut8(p1+8, 0)
+	g.elfPut8(p1+16, bssVaddr)
+	g.elfPut8(p1+24, bssVaddr)
+	g.elfPut8(p1+32, 0)
+	bssSz := (u64(g.BssLen) + 4095) & ^u64(4095)
+	g.elfPut8(p1+40, bssSz)
+	g.elfPut8(p1+48, 0x1000)
+
+	// Copy .text and .rodata
+	_ = copy(g.ElfBuf[textFileOff:], g.Code[:g.CodeLen])
+	if g.RoLen > 0 {
+		_ = copy(g.ElfBuf[roFileOff:], g.Ro[:g.RoLen])
+	}
+
+	if !g.EmitDebug {
+		g.ElfLen = load0End
+		return true
+	}
+
+	// Append DWARF v4 (.debug_abbrev, .debug_info, .debug_line) + .strtab + .symtab + .shstrtab + SHDRs
+	pos := (load0End + 7) & ^usize(7)
+
+	// 1. .debug_abbrev
+	abbrevOff := pos
+	// Abbrev 1: DW_TAG_compile_unit (0x11), DW_CHILDREN_yes (1)
+	pos = g.dbgPut1(pos, 1); pos = g.dbgPut1(pos, 0x11); pos = g.dbgPut1(pos, 1)
+	pos = g.dbgPut1(pos, 0x25); pos = g.dbgPut1(pos, 0x08) // DW_AT_producer (string)
+	pos = g.dbgPut1(pos, 0x13); pos = g.dbgPut1(pos, 0x05) // DW_AT_language (data2)
+	pos = g.dbgPut1(pos, 0x03); pos = g.dbgPut1(pos, 0x08) // DW_AT_name (string)
+	pos = g.dbgPut1(pos, 0x1B); pos = g.dbgPut1(pos, 0x08) // DW_AT_comp_dir (string)
+	pos = g.dbgPut1(pos, 0x11); pos = g.dbgPut1(pos, 0x01) // DW_AT_low_pc (addr)
+	pos = g.dbgPut1(pos, 0x12); pos = g.dbgPut1(pos, 0x01) // DW_AT_high_pc (addr)
+	pos = g.dbgPut1(pos, 0x10); pos = g.dbgPut1(pos, 0x17) // DW_AT_stmt_list (sec_offset)
+	pos = g.dbgPut1(pos, 0); pos = g.dbgPut1(pos, 0)
+	// Abbrev 2: DW_TAG_subprogram (0x2e), DW_CHILDREN_no (0)
+	pos = g.dbgPut1(pos, 2); pos = g.dbgPut1(pos, 0x2E); pos = g.dbgPut1(pos, 0)
+	pos = g.dbgPut1(pos, 0x03); pos = g.dbgPut1(pos, 0x08) // DW_AT_name (string)
+	pos = g.dbgPut1(pos, 0x11); pos = g.dbgPut1(pos, 0x01) // DW_AT_low_pc (addr)
+	pos = g.dbgPut1(pos, 0x12); pos = g.dbgPut1(pos, 0x01) // DW_AT_high_pc (addr)
+	pos = g.dbgPut1(pos, 0); pos = g.dbgPut1(pos, 0)
+	pos = g.dbgPut1(pos, 0) // end abbrev table
+	abbrevLen := pos - abbrevOff
+
+	// 2. .debug_info
+	infoOff := pos
+	infoLenPos := pos
+	pos += 4
+	pos = g.dbgPut2(pos, 4) // DWARF v4
+	pos = g.dbgPut4(pos, 0) // abbrev offset
+	pos = g.dbgPut1(pos, 8) // addr size = 8
+	// CU DIE
+	pos = g.dbgPut1(pos, 1)
+	pos = g.dbgPutCStr(pos, const []byte("zerogo"))
+	pos = g.dbgPut2(pos, 0x000C) // DW_LANG_C99
+	if p.FileCount > 0 {
+		pos = g.dbgPutCStr(pos, p.FilePath(0))
+	} else {
+		pos = g.dbgPutCStr(pos, const []byte("main.go"))
+	}
+	if g.CompDirLen > 0 {
+		pos = g.dbgPutCStr(pos, g.CompDir[:g.CompDirLen])
+	} else {
+		pos = g.dbgPutCStr(pos, const []byte("."))
+	}
+	pos = g.dbgPut8(pos, textVaddr)
+	pos = g.dbgPut8(pos, textVaddr+u64(g.CodeLen))
+	pos = g.dbgPut4(pos, 0)
+	// Subprograms
+	for i := usize(0); i < g.FuncCount; i++ {
+		fr := g.FuncRecs[i]
+		nm := g.FuncNames[usize(fr.NameOff) : usize(fr.NameOff)+usize(fr.NameLen)]
+		pos = g.dbgPut1(pos, 2)
+		pos = g.dbgPutCStr(pos, nm)
+		pos = g.dbgPut8(pos, textVaddr+u64(fr.CodeOff))
+		pos = g.dbgPut8(pos, textVaddr+u64(fr.CodeEnd))
+	}
+	pos = g.dbgPut1(pos, 0) // end children
+	g.elfPut4(infoLenPos, u32(pos-(infoLenPos+4)))
+	infoLen := pos - infoOff
+
+	// 3. .debug_line (DWARF v4)
+	lineOff := pos
+	unitLenPos := pos
+	pos += 4
+	pos = g.dbgPut2(pos, 4) // DWARF v4
+	hdrLenPos := pos
+	pos += 4
+	hdrStart := pos
+	pos = g.dbgPut1(pos, 1)    // min_inst_len
+	pos = g.dbgPut1(pos, 1)    // max_ops
+	pos = g.dbgPut1(pos, 1)    // default_is_stmt
+	pos = g.dbgPut1(pos, 0xFB) // line_base = -5
+	pos = g.dbgPut1(pos, 14)   // line_range = 14
+	pos = g.dbgPut1(pos, 13)   // opcode_base = 13
+	stdLens := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
+	for i := usize(0); i < 12; i++ { pos = g.dbgPut1(pos, stdLens[i]) }
+	pos = g.dbgPut1(pos, 0) // include_directories (empty)
+	for fi := u32(0); fi < p.FileCount; fi++ {
+		pos = g.dbgPutCStr(pos, p.FilePath(u16(fi)))
+		pos = g.dbgPut1(pos, 0) // dir index 0 -> DW_AT_comp_dir
+		pos = g.dbgPut1(pos, 0) // mtime
+		pos = g.dbgPut1(pos, 0) // size
+	}
+	pos = g.dbgPut1(pos, 0) // end file_names
+	g.elfPut4(hdrLenPos, u32(pos-hdrStart))
+
+	var curFile u32 = 1
+	var curLine i64 = 1
+	var curAddr u64 = 0
+	addrSet := false
+	for i := usize(0); i < g.DbgLineCnt; i++ {
+		dl := g.DbgLines[i]
+		addr := textVaddr + u64(dl.CodeOff)
+		if !addrSet {
+			pos = g.dbgPut1(pos, 0); pos = g.dbgPut1(pos, 9); pos = g.dbgPut1(pos, 2)
+			pos = g.dbgPut8(pos, addr)
+			addrSet = true
+			curAddr = addr
+		} else if addr > curAddr {
+			pos = g.dbgPut1(pos, 2)
+			pos = g.dbgPutUleb(pos, addr-curAddr)
+			curAddr = addr
+		}
+		f := u32(dl.File) + 1
+		if f != curFile {
+			pos = g.dbgPut1(pos, 4)
+			pos = g.dbgPutUleb(pos, u64(f))
+			curFile = f
+		}
+		ln := i64(dl.Line)
+		if ln != curLine {
+			pos = g.dbgPut1(pos, 3)
+			pos = g.dbgPutSleb(pos, ln-curLine)
+			curLine = ln
+		}
+		pos = g.dbgPut1(pos, 1) // DW_LNS_copy
+	}
+	endAddr := textVaddr + u64(g.CodeLen)
+	if !addrSet {
+		pos = g.dbgPut1(pos, 0); pos = g.dbgPut1(pos, 9); pos = g.dbgPut1(pos, 2)
+		pos = g.dbgPut8(pos, endAddr)
+	} else if endAddr > curAddr {
+		pos = g.dbgPut1(pos, 2)
+		pos = g.dbgPutUleb(pos, endAddr-curAddr)
+	}
+	pos = g.dbgPut1(pos, 0); pos = g.dbgPut1(pos, 1); pos = g.dbgPut1(pos, 1) // DW_LNE_end_sequence
+	g.elfPut4(unitLenPos, u32(pos-(unitLenPos+4)))
+	lineLen := pos - lineOff
+
+	// 4. .strtab
+	strtabOff := pos
+	pos = g.dbgPut1(pos, 0)
+	var symStrOff [MaxFuncs]u32
+	for i := usize(0); i < g.FuncCount; i++ {
+		fr := g.FuncRecs[i]
+		symStrOff[i] = u32(pos - strtabOff)
+		nm := g.FuncNames[usize(fr.NameOff) : usize(fr.NameOff)+usize(fr.NameLen)]
+		pos = g.dbgPutCStr(pos, nm)
+	}
+	strtabLen := pos - strtabOff
+
+	// 5. .symtab (8-byte aligned)
+	pos = (pos + 7) & ^usize(7)
+	symtabOff := pos
+	// Null symbol 0 (24 bytes)
+	for k := usize(0); k < 24; k++ { pos = g.dbgPut1(pos, 0) }
+	for i := usize(0); i < g.FuncCount; i++ {
+		fr := g.FuncRecs[i]
+		g.elfPut4(pos+0, symStrOff[i])
+		g.elfPut1(pos+4, (1<<4)|2) // STB_GLOBAL | STT_FUNC
+		g.elfPut1(pos+5, 0)
+		g.elfPut2(pos+6, 1) // shndx = 1 (.text)
+		g.elfPut8(pos+8, textVaddr+u64(fr.CodeOff))
+		g.elfPut8(pos+16, u64(fr.CodeEnd-fr.CodeOff))
+		pos += 24
+	}
+	symtabLen := pos - symtabOff
+
+	// 6. .shstrtab
+	shstrOff := pos
+	pos = g.dbgPut1(pos, 0)
+	sText := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".text"))
+	sRo := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".rodata"))
+	sBss := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".bss"))
+	sDbgInfo := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".debug_info"))
+	sDbgAbbrev := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".debug_abbrev"))
+	sDbgLine := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".debug_line"))
+	sSymtab := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".symtab"))
+	sStrtab := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".strtab"))
+	sShstr := u32(pos - shstrOff); pos = g.dbgPutCStr(pos, const []byte(".shstrtab"))
+	shstrLen := pos - shstrOff
+
+	// 7. Section Header Table (10 sections, 8-byte aligned)
+	pos = (pos + 7) & ^usize(7)
+	shoff := pos
+	for k := usize(0); k < 10*64; k++ { g.elfPut1(pos+k, 0) }
+	// [1] .text
+	g.putShdr(shoff+1*64, sText, 1, 6, textVaddr, u64(textFileOff), u64(g.CodeLen), 0, 0, 16, 0)
+	// [2] .rodata
+	g.putShdr(shoff+2*64, sRo, 1, 2, roVaddr, u64(roFileOff), u64(g.RoLen), 0, 0, 16, 0)
+	// [3] .bss
+	g.putShdr(shoff+3*64, sBss, 8, 3, bssVaddr, 0, bssSz, 0, 0, 16, 0)
+	// [4] .debug_info
+	g.putShdr(shoff+4*64, sDbgInfo, 1, 0, 0, u64(infoOff), u64(infoLen), 0, 0, 1, 0)
+	// [5] .debug_abbrev
+	g.putShdr(shoff+5*64, sDbgAbbrev, 1, 0, 0, u64(abbrevOff), u64(abbrevLen), 0, 0, 1, 0)
+	// [6] .debug_line
+	g.putShdr(shoff+6*64, sDbgLine, 1, 0, 0, u64(lineOff), u64(lineLen), 0, 0, 1, 0)
+	// [7] .symtab (link=8 .strtab, info=1 first global)
+	g.putShdr(shoff+7*64, sSymtab, 2, 0, 0, u64(symtabOff), u64(symtabLen), 8, 1, 8, 24)
+	// [8] .strtab
+	g.putShdr(shoff+8*64, sStrtab, 3, 0, 0, u64(strtabOff), u64(strtabLen), 0, 0, 1, 0)
+	// [9] .shstrtab
+	g.putShdr(shoff+9*64, sShstr, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)
+	pos = shoff + 10*64
+
+	// Patch ELF header section table pointers
+	g.elfPut8(40, u64(shoff)) // e_shoff
+	g.elfPut2(58, 64)         // e_shentsize
+	g.elfPut2(60, 10)         // e_shnum
+	g.elfPut2(62, 9)          // e_shstrndx
+
+	g.ElfLen = pos
+	return true
+}

@@ -1,0 +1,83 @@
+package gotype
+
+import (
+	"std/testing"
+	"github.com/zerogo-lang/zerogo/gopool"
+	"github.com/zerogo-lang/zerogo/golex"
+	"github.com/zerogo-lang/zerogo/goast"
+)
+
+var tPool gopool.Pool
+var tToks golex.TokenStream
+var tTree goast.Tree
+var tEnv TypeEnv
+
+func TestGoTypecheckEscapeTiersBCEAndAudit(t *testing.T) {
+	tPool.Reset()
+	tTree.Reset()
+	tEnv.Reset()
+	src := "package main\n" +
+		"import \"fmt\"\n" +
+		"type Point struct { X, Y int }\n" +
+		"type Node struct { Val int; Next *Node }\n" +
+		"func (p *Point) Move(dx, dy int) { p.X += dx; p.Y += dy }\n" +
+		"func sum(s []int) int {\n" +
+		"  tot := 0\n" +
+		"  for i := 0; i < len(s); i++ { tot += s[i] }\n" +
+		"  return tot\n" +
+		"}\n" +
+		"func makePoint(x, y int) *Point {\n" +
+		"  p := Point{X: x, Y: y}\n" +
+		"  return &p\n" +
+		"}\n" +
+		"func main() {\n" +
+		"  local := Point{X: 1, Y: 2}\n" +
+		"  ptr := &local\n" +
+		"  ptr.Move(3, 4)\n" +
+		"  s := make([]int, 4)\n" +
+		"  fmt.Println(sum(s), makePoint(5, 6).X)\n" +
+		"}\n"
+	fid, ok := tPool.AddFile(const []byte("demo.go"), const []byte(src))
+	t.Assert(ok, "AddFile ok")
+	golex.Lex(&tPool, fid, &tToks)
+	root := goast.ParseFile(&tPool, &tToks, &tTree, fid)
+	CheckFile(&tPool, &tTree, &tEnv, root)
+	t.Assert(!tPool.HasErrors(), "zero typecheck errors")
+
+	// Verify static acyclicity proof: Point is acyclic, Node is cyclic!
+	ptName := tPool.InternStr("Point")
+	ndName := tPool.InternStr("Node")
+	var ptTy u32 = 0
+	var ndTy u32 = 0
+	for i := u32(1); i < tEnv.SymCount; i++ {
+		if tEnv.Syms[i].Kind == SymType && tEnv.Syms[i].Name == ptName { ptTy = tEnv.Syms[i].TypeID }
+		if tEnv.Syms[i].Kind == SymType && tEnv.Syms[i].Name == ndName { ndTy = tEnv.Syms[i].TypeID }
+	}
+	t.Assert(ptTy != 0 && !tEnv.IsCyclicType(ptTy), "Point statically proven acyclic (zero ORC)")
+	t.Assert(ndTy != 0 && tEnv.IsCyclicType(ndTy), "Node statically detected as potentially cyclic")
+
+	// Verify inferred capabilities: sum is Pure, main requires Stdio
+	sumName := tPool.InternStr("sum")
+	mainName := tPool.InternStr("main")
+	for i := u32(1); i < tEnv.SymCount; i++ {
+		if tEnv.Syms[i].Kind == SymFunc && tEnv.Syms[i].Name == sumName {
+			t.AssertEqUint(u64(tEnv.Syms[i].CapMask), u64(CapPure), "sum inferred Pure")
+		}
+		if tEnv.Syms[i].Kind == SymFunc && tEnv.Syms[i].Name == mainName {
+			t.Assert((tEnv.Syms[i].CapMask&CapStdio) != 0, "main inferred Stdio")
+		}
+	}
+
+	// Verify BCE proved s[i] inside `for i := 0; i < len(s); i++`
+	t.Assert(tEnv.ProvenBCECount >= 1, "at least 1 slice index proven in-bounds")
+
+	// Verify Tier 0 (non-escaping &local) and Tier 1 (escaping &p + make([]int, 4))
+	t0 := u32(0)
+	t1 := u32(0)
+	for i := u32(0); i < tEnv.AllocCount; i++ {
+		if tEnv.Allocs[i].Tier == Tier0Stack { t0++ }
+		if tEnv.Allocs[i].Tier == Tier1Region { t1++ }
+	}
+	t.Assert(t0 >= 1, "local &Point classified Tier 0 Stack")
+	t.Assert(t1 >= 2, "returned &p and make([]int, 4) classified Tier 1 Region")
+}

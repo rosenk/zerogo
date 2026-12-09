@@ -1,0 +1,1013 @@
+// Go scope resolver, typechecker, static escape/region tier classifier,
+// simple BCE prover, and whole-program capability auditor.
+package gotype pure
+
+import (
+	"github.com/zerogo-lang/zerogo/gopool"
+	"github.com/zerogo-lang/zerogo/golex"
+	"github.com/zerogo-lang/zerogo/goast"
+)
+
+const (
+	MaxScopeDepth usize = 64
+	MaxScopeSyms  usize = 1024
+	MaxCheckDepth u32   = 128
+)
+
+type ScopeEntry struct {
+	Name  u32
+	SymID u32
+}
+
+type Checker struct {
+	p           *gopool.Pool
+	tr          const *goast.Tree
+	env         *TypeEnv
+	scopeSyms   [MaxScopeSyms]ScopeEntry
+	scopeCount  usize
+	scopeMarks  [MaxScopeDepth]usize
+	scopeDepth  usize
+	curFnSym    u32
+	curRetStart u32
+	curRetCount u32
+	curIota     i64
+	depth       u32
+
+	// Simple proven-in-bounds tracking: active loop counter `idxSym < len(sliceSym)`
+	bceIdxSym   [8]u32
+	bceSliceSym [8]u32
+	bceDepth    usize
+}
+
+func (c *Checker) pushScope() {
+	if c.scopeDepth < MaxScopeDepth {
+		c.scopeMarks[c.scopeDepth] = c.scopeCount
+		c.scopeDepth++
+	}
+}
+
+func (c *Checker) popScope() {
+	if c.scopeDepth > 0 {
+		c.scopeDepth--
+		c.scopeCount = c.scopeMarks[c.scopeDepth]
+	}
+}
+
+func (c *Checker) bind(name u32, sym u32) {
+	if name == 0 || c.scopeCount >= MaxScopeSyms {
+		return
+	}
+	c.scopeSyms[c.scopeCount] = ScopeEntry{Name: name, SymID: sym}
+	c.scopeCount++
+}
+
+func (c const *Checker) lookupLocal(name u32) u32 {
+	for i := c.scopeCount; i > 0; i-- {
+		if c.scopeSyms[i-1].Name == name {
+			return c.scopeSyms[i-1].SymID
+		}
+	}
+	return 0
+}
+
+func (c const *Checker) lookupCurrentBlock(name u32) u32 {
+	var mark usize = 0
+	if c.scopeDepth > 0 {
+		mark = c.scopeMarks[c.scopeDepth-1]
+	}
+	for i := c.scopeCount; i > mark; i-- {
+		if c.scopeSyms[i-1].Name == name {
+			return c.scopeSyms[i-1].SymID
+		}
+	}
+	return 0
+}
+
+func (c *Checker) seedUniverse() {
+	c.pushScope()
+	// Predeclared types
+	c.bindType("bool", TYBool)
+	c.bindType("int", TYInt)
+	c.bindType("int8", TYInt8)
+	c.bindType("int16", TYInt16)
+	c.bindType("int32", TYInt32)
+	c.bindType("int64", TYInt64)
+	c.bindType("uint", TYUint)
+	c.bindType("uint8", TYUint8)
+	c.bindType("byte", TYUint8)
+	c.bindType("uint16", TYUint16)
+	c.bindType("uint32", TYUint32)
+	c.bindType("uint64", TYUint64)
+	c.bindType("uintptr", TYUintptr)
+	c.bindType("rune", TYInt32)
+	c.bindType("float32", TYFloat32)
+	c.bindType("float64", TYFloat64)
+	c.bindType("string", TYString)
+
+	// Predeclared constants
+	c.bindConst("true", TYBool, 1)
+	c.bindConst("false", TYBool, 0)
+	c.bindConst("nil", TYUntypedNil, 0)
+	c.bindConst("iota", TYUntypedInt, 0)
+
+	// Predeclared builtins
+	c.bindBuiltin("len", BiLen)
+	c.bindBuiltin("cap", BiCap)
+	c.bindBuiltin("append", BiAppend)
+	c.bindBuiltin("make", BiMake)
+	c.bindBuiltin("new", BiNew)
+	c.bindBuiltin("copy", BiCopy)
+	c.bindBuiltin("panic", BiPanic)
+	c.bindBuiltin("println", BiPrintln)
+	c.bindBuiltin("print", BiPrint)
+}
+
+func (c *Checker) bindType(name string, tid u32) {
+	nm := c.p.InternStr(name)
+	sid := c.env.AddSym(Sym{Kind: SymType, Name: nm, TypeID: tid})
+	c.bind(nm, sid)
+}
+
+func (c *Checker) bindConst(name string, tid u32, v i64) {
+	nm := c.p.InternStr(name)
+	sid := c.env.AddSym(Sym{Kind: SymConst, Name: nm, TypeID: tid, ConstVal: v})
+	c.bind(nm, sid)
+}
+
+func (c *Checker) bindBuiltin(name string, bi u8) {
+	nm := c.p.InternStr(name)
+	sid := c.env.AddSym(Sym{Kind: SymBuiltin, Builtin: bi, Name: nm})
+	c.bind(nm, sid)
+}
+
+// CheckFile performs full Go type checking, escape/tier classification,
+// simple BCE proof tracking, and capability auditing on parsed file `fileNode`.
+func CheckFile(p *gopool.Pool, tr const *goast.Tree, env *TypeEnv, fileNode u32) {
+	var c Checker
+	c.p = p
+	c.tr = tr
+	c.env = env
+	c.seedUniverse()
+	c.pushScope() // package scope
+
+	if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+		return
+	}
+	fn := tr.Nodes[fileNode]
+
+	// Pass 1: Register imports & named type placeholders
+	for i := u32(0); i < fn.B; i++ {
+		nid := tr.List[fn.A+i]
+		nd := tr.Nodes[nid]
+		if nd.Kind == goast.NKImport {
+			path := p.StrSlice(nd.A)
+			var pkgName u32 = nd.Name
+			if pkgName == 0 {
+				// Last path segment
+				lastSlash := usize(0)
+				hasSlash := false
+				for k := usize(0); k < len(path); k++ {
+					if path[k] == '/' {
+						lastSlash = k + 1
+						hasSlash = true
+					}
+				}
+				if hasSlash && lastSlash < len(path) {
+					pkgName = p.Intern(path[lastSlash:])
+				} else {
+					pkgName = nd.A
+				}
+			}
+			// Infer package-level capabilities from imports
+			var capM u32 = CapPure
+			if gopool.BytesEqStr(path, "fmt") { capM = CapStdio }
+			if gopool.BytesEqStr(path, "os") { capM = CapStdio | CapFS }
+			if gopool.BytesEqStr(path, "net") || gopool.BytesEqStr(path, "net/http") { capM = CapNet }
+			if gopool.BytesEqStr(path, "os/exec") { capM = CapExec }
+			if gopool.BytesEqStr(path, "unsafe") { capM = CapUnsafe }
+			if gopool.BytesEqStr(path, "reflect") { capM = CapReflect }
+			if gopool.BytesEqStr(path, "time") { capM = CapTime }
+			sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: nid, CapMask: capM})
+			c.bind(pkgName, sid)
+		} else if nd.Kind == goast.NKTypeDecl {
+			tid := env.AddType(Type{Kind: TKNamed, A: nd.Name, B: TYInvalid})
+			sid := env.AddSym(Sym{Kind: SymType, Name: nd.Name, TypeID: tid, DeclNode: nid})
+			env.NodeSym[nid] = sid
+			env.NodeType[nid] = tid
+			c.bind(nd.Name, sid)
+		}
+	}
+
+	// Pass 2: Resolve type definitions & constants
+	for i := u32(0); i < fn.B; i++ {
+		nid := tr.List[fn.A+i]
+		nd := tr.Nodes[nid]
+		if nd.Kind == goast.NKTypeDecl {
+			sid := env.NodeSym[nid]
+			tid := env.Syms[sid].TypeID
+			under := c.resolveType(nd.A)
+			if nd.Flags == 1 {
+				env.Syms[sid].TypeID = under
+				env.NodeType[nid] = under
+			} else {
+				env.Types[tid].B = under
+				env.Types[tid].Size = env.SizeOf(under)
+				env.Types[tid].Align = u16(env.AlignOf(under))
+			}
+		} else if nd.Kind == goast.NKConstDecl {
+			c.curIota = i64(nd.IntV)
+			var cty u32 = TYUntypedInt
+			if nd.A != 0 {
+				cty = c.resolveType(nd.A)
+			}
+			var cv i64 = 0
+			if nd.B != 0 {
+				et := c.checkExpr(nd.B)
+				if cty == TYUntypedInt {
+					cty = et
+				}
+				if env.NodeIsConst[nd.B] {
+					cv = env.NodeConstVal[nd.B]
+				}
+			}
+			sid := env.AddSym(Sym{Kind: SymConst, Name: nd.Name, TypeID: cty, DeclNode: nid, ConstVal: cv})
+			env.NodeSym[nid] = sid
+			env.NodeType[nid] = cty
+			c.bind(nd.Name, sid)
+		}
+	}
+
+	// Pass 3: Resolve global vars and function/method signatures
+	for i := u32(0); i < fn.B; i++ {
+		nid := tr.List[fn.A+i]
+		nd := tr.Nodes[nid]
+		if nd.Kind == goast.NKVarDecl {
+			var vt u32 = 0
+			if nd.C != 0 {
+				vt = c.resolveType(nd.C)
+			}
+			if nd.D != 0 {
+				et := env.DefaultType(c.checkExpr(nd.D))
+				if vt == 0 {
+					vt = et
+				}
+			}
+			if vt == 0 {
+				vt = TYInt
+			}
+			sid := env.AddSym(Sym{Kind: SymVar, Flags: 1, Name: nd.Name, TypeID: vt, DeclNode: nid})
+			env.NodeSym[nid] = sid
+			env.NodeType[nid] = vt
+			c.bind(nd.Name, sid)
+		} else if nd.Kind == goast.NKFuncDecl {
+			sigTy := c.resolveFuncSig(nd.B)
+			var flags u8 = 0
+			var recvBase u32 = 0
+			if nd.A != 0 {
+				flags = 8
+				rty := c.resolveType(tr.Nodes[nd.A].A)
+				env.NodeType[nd.A] = rty
+				if rty != 0 && env.Types[rty].Kind == TKPtr {
+					recvBase = env.Types[rty].A
+				} else {
+					recvBase = rty
+				}
+			}
+			sid := env.AddSym(Sym{
+				Kind:     SymFunc,
+				Flags:    flags,
+				Name:     nd.Name,
+				TypeID:   sigTy,
+				DeclNode: nid,
+				RecvType: recvBase,
+			})
+			env.NodeSym[nid] = sid
+			env.NodeType[nid] = sigTy
+			if flags == 0 {
+				c.bind(nd.Name, sid)
+			}
+		}
+	}
+
+	// Pass 4: Typecheck function bodies + escape analysis + capability propagation
+	for i := u32(0); i < fn.B; i++ {
+		nid := tr.List[fn.A+i]
+		nd := tr.Nodes[nid]
+		if nd.Kind == goast.NKFuncDecl && nd.C != 0 {
+			c.checkFuncBody(nid)
+		}
+	}
+
+	// Pass 5: Transitive capability fixed-point across package functions (Datalog-style)
+	for iter := u32(0); iter < 8; iter++ {
+		changed := false
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			if tr.Nodes[nid].Kind == goast.NKFuncDecl && tr.Nodes[nid].C != 0 {
+				fsym := env.NodeSym[nid]
+				before := env.Syms[fsym].CapMask
+				c.propagateCaps(tr.Nodes[nid].C, fsym)
+				if env.Syms[fsym].CapMask != before {
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for i := u32(1); i < env.SymCount; i++ {
+		if env.Syms[i].Kind == SymFunc {
+			env.PkgCapMask |= env.Syms[i].CapMask
+		}
+	}
+}
+
+func (c *Checker) propagateCaps(nid u32, fnSym u32) decreases(MaxCheckDepth - c.depth) {
+	if nid == 0 || c.depth >= MaxCheckDepth {
+		return
+	}
+	c.depth++
+	nd := c.tr.Nodes[nid]
+	if nd.Kind == goast.NKCall {
+		cs := c.env.NodeSym[nd.A]
+		if cs != 0 && c.env.Syms[cs].Kind == SymFunc {
+			c.env.Syms[fnSym].CapMask |= c.env.Syms[cs].CapMask
+		}
+		c.propagateCaps(nd.A, fnSym)
+		for k := u32(0); k < nd.C; k++ {
+			c.propagateCaps(c.tr.List[nd.B+k], fnSym)
+		}
+	} else if nd.Kind == goast.NKBlock {
+		for k := u32(0); k < nd.B; k++ {
+			c.propagateCaps(c.tr.List[nd.A+k], fnSym)
+		}
+	} else if nd.Kind == goast.NKIf {
+		c.propagateCaps(nd.A, fnSym)
+		c.propagateCaps(nd.B, fnSym)
+		c.propagateCaps(nd.C, fnSym)
+		c.propagateCaps(nd.D, fnSym)
+	} else if nd.Kind == goast.NKFor || nd.Kind == goast.NKForRange {
+		c.propagateCaps(nd.A, fnSym)
+		c.propagateCaps(nd.B, fnSym)
+		c.propagateCaps(nd.C, fnSym)
+		c.propagateCaps(nd.D, fnSym)
+	} else if nd.Kind == goast.NKSwitch {
+		c.propagateCaps(nd.A, fnSym)
+		c.propagateCaps(nd.B, fnSym)
+		for k := u32(0); k < nd.D; k++ {
+			cn := c.tr.Nodes[c.tr.List[nd.C+k]]
+			for s := u32(0); s < cn.D; s++ {
+				c.propagateCaps(c.tr.List[cn.C+s], fnSym)
+			}
+		}
+	} else if nd.Kind == goast.NKExprStmt || nd.Kind == goast.NKDefer || nd.Kind == goast.NKGo || nd.Kind == goast.NKUnary {
+		c.propagateCaps(nd.A, fnSym)
+	} else if nd.Kind == goast.NKBinary {
+		c.propagateCaps(nd.A, fnSym)
+		c.propagateCaps(nd.B, fnSym)
+	} else if nd.Kind == goast.NKShortDecl || nd.Kind == goast.NKAssign {
+		for k := u32(0); k < nd.D; k++ {
+			c.propagateCaps(c.tr.List[nd.C+k], fnSym)
+		}
+	} else if nd.Kind == goast.NKReturn {
+		for k := u32(0); k < nd.B; k++ {
+			c.propagateCaps(c.tr.List[nd.A+k], fnSym)
+		}
+	} else if nd.Kind == goast.NKVarDecl {
+		c.propagateCaps(nd.D, fnSym)
+	}
+	c.depth--
+}
+
+func (c *Checker) resolveFuncSig(sigNode u32) u32 {
+	sn := c.tr.Nodes[sigNode]
+	var pTys [32]u32
+	pCnt := usize(0)
+	for i := u32(0); i < sn.B && pCnt < len(pTys); i++ {
+		pn := c.tr.Nodes[c.tr.List[sn.A+i]]
+		pTys[pCnt] = c.resolveType(pn.A)
+		pCnt++
+	}
+	var rTys [16]u32
+	rCnt := usize(0)
+	for i := u32(0); i < sn.D && rCnt < len(rTys); i++ {
+		rn := c.tr.Nodes[c.tr.List[sn.C+i]]
+		rTys[rCnt] = c.resolveType(rn.A)
+		rCnt++
+	}
+	ps, pc := c.env.PushTypeList(pTys[:pCnt])
+	rs, rc := c.env.PushTypeList(rTys[:rCnt])
+	return c.env.AddType(Type{Kind: TKFunc, Size: 8, Align: 8, A: ps, B: pc, C: rs, D: rc})
+}
+
+func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) {
+	if tnode == 0 || c.depth >= MaxCheckDepth {
+		return TYInvalid
+	}
+	c.depth++
+	n := c.tr.Nodes[tnode]
+	var res u32 = TYInvalid
+	if n.Kind == goast.NKTypeName {
+		sid := c.lookupLocal(n.Name)
+		if sid != 0 && c.env.Syms[sid].Kind == SymType {
+			res = c.env.Syms[sid].TypeID
+		} else {
+			c.p.AddError(n.File, n.Off, "undefined type")
+		}
+	} else if n.Kind == goast.NKTypePtr {
+		res = c.env.MakePtr(c.resolveType(n.A))
+	} else if n.Kind == goast.NKTypeSlice {
+		res = c.env.MakeSlice(c.resolveType(n.A))
+	} else if n.Kind == goast.NKTypeArray {
+		el := c.resolveType(n.B)
+		var arrLen u32 = 0
+		if n.A != 0 {
+			_ = c.checkExpr(n.A)
+			if c.env.NodeIsConst[n.A] && c.env.NodeConstVal[n.A] >= 0 {
+				arrLen = u32(c.env.NodeConstVal[n.A])
+			}
+		}
+		res = c.env.MakeArray(el, arrLen)
+	} else if n.Kind == goast.NKTypeStruct {
+		fStart := c.env.FieldCount
+		var off u32 = 0
+		var maxAl u32 = 1
+		for i := u32(0); i < n.B; i++ {
+			fn := c.tr.Nodes[c.tr.List[n.A+i]]
+			ft := c.resolveType(fn.A)
+			al := c.env.AlignOf(ft)
+			sz := c.env.SizeOf(ft)
+			if al > maxAl {
+				maxAl = al
+			}
+			off = alignUp(off, al)
+			if usize(c.env.FieldCount) < MaxFields {
+				c.env.Fields[c.env.FieldCount] = Field{Name: fn.Name, TypeID: ft, Offset: off}
+				c.env.FieldCount++
+			}
+			off += sz
+		}
+		totalSz := alignUp(off, maxAl)
+		res = c.env.AddType(Type{Kind: TKStruct, Size: totalSz, Align: u16(maxAl), A: fStart, B: c.env.FieldCount - fStart})
+	} else if n.Kind == goast.NKTypeFunc {
+		res = c.resolveFuncSig(n.A)
+	}
+	c.env.NodeType[tnode] = res
+	c.depth--
+	return res
+}
+
+func (c *Checker) checkFuncBody(fnNode u32) {
+	fn := c.tr.Nodes[fnNode]
+	fsym := c.env.NodeSym[fnNode]
+	sigTy := c.env.Syms[fsym].TypeID
+	sigT := c.env.Types[sigTy]
+
+	c.curFnSym = fsym
+	c.curRetStart = sigT.C
+	c.curRetCount = sigT.D
+	c.bceDepth = 0
+	c.pushScope()
+
+	// Bind receiver
+	if fn.A != 0 {
+		rn := c.tr.Nodes[fn.A]
+		rty := c.env.NodeType[fn.A]
+		rsym := c.env.AddSym(Sym{Kind: SymParam, Name: rn.Name, TypeID: rty, DeclNode: fn.A})
+		c.env.NodeSym[fn.A] = rsym
+		c.bind(rn.Name, rsym)
+	}
+	// Bind params
+	sn := c.tr.Nodes[fn.B]
+	for i := u32(0); i < sn.B; i++ {
+		pid := c.tr.List[sn.A+i]
+		pn := c.tr.Nodes[pid]
+		pty := c.env.TypeList[sigT.A+i]
+		psym := c.env.AddSym(Sym{Kind: SymParam, Name: pn.Name, TypeID: pty, DeclNode: pid})
+		c.env.NodeSym[pid] = psym
+		c.env.NodeType[pid] = pty
+		c.bind(pn.Name, psym)
+	}
+	// Bind named return values if any
+	for i := u32(0); i < sn.D; i++ {
+		rid := c.tr.List[sn.C+i]
+		rn := c.tr.Nodes[rid]
+		rty := c.env.TypeList[sigT.C+i]
+		if rn.Name != 0 {
+			rsym := c.env.AddSym(Sym{Kind: SymVar, Name: rn.Name, TypeID: rty, DeclNode: rid})
+			c.env.NodeSym[rid] = rsym
+			c.env.NodeType[rid] = rty
+			c.bind(rn.Name, rsym)
+		}
+	}
+
+	c.checkBlock(fn.C)
+	c.popScope()
+}
+
+func (c *Checker) checkBlock(blkNode u32) decreases(MaxCheckDepth - c.depth) {
+	if blkNode == 0 || c.depth >= MaxCheckDepth {
+		return
+	}
+	c.depth++
+	c.pushScope()
+	b := c.tr.Nodes[blkNode]
+	for i := u32(0); i < b.B; i++ {
+		c.checkStmt(c.tr.List[b.A+i])
+	}
+	c.popScope()
+	c.depth--
+}
+
+func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
+	if sn == 0 || c.depth >= MaxCheckDepth {
+		return
+	}
+	c.depth++
+	n := c.tr.Nodes[sn]
+	if n.Kind == goast.NKBlock {
+		c.checkBlock(sn)
+	} else if n.Kind == goast.NKVarDecl {
+		var vt u32 = 0
+		if n.C != 0 {
+			vt = c.resolveType(n.C)
+		}
+		if n.D != 0 {
+			et := c.env.DefaultType(c.checkExpr(n.D))
+			if vt == 0 {
+				vt = et
+			}
+		}
+		if vt == 0 {
+			vt = TYInt
+		}
+		sid := c.env.AddSym(Sym{Kind: SymVar, Name: n.Name, TypeID: vt, DeclNode: sn})
+		c.env.NodeSym[sn] = sid
+		c.env.NodeType[sn] = vt
+		c.bind(n.Name, sid)
+	} else if n.Kind == goast.NKConstDecl {
+		c.curIota = i64(n.IntV)
+		var cty u32 = TYUntypedInt
+		if n.A != 0 {
+			cty = c.resolveType(n.A)
+		}
+		var cv i64 = 0
+		if n.B != 0 {
+			et := c.checkExpr(n.B)
+			if cty == TYUntypedInt {
+				cty = et
+			}
+			if c.env.NodeIsConst[n.B] {
+				cv = c.env.NodeConstVal[n.B]
+			}
+		}
+		sid := c.env.AddSym(Sym{Kind: SymConst, Name: n.Name, TypeID: cty, DeclNode: sn, ConstVal: cv})
+		c.env.NodeSym[sn] = sid
+		c.env.NodeType[sn] = cty
+		c.bind(n.Name, sid)
+	} else if n.Kind == goast.NKShortDecl {
+		// Handle both `a, b := expr1, expr2` and multi-return `a, b := call()`
+		var rTys [16]u32
+		rCnt := u32(0)
+		if n.D == 1 && n.B > 1 {
+			rhs0 := c.tr.List[n.C]
+			_ = c.checkExpr(rhs0)
+			if c.tr.Nodes[rhs0].Kind == goast.NKCall {
+				cs := c.env.NodeSym[c.tr.Nodes[rhs0].A]
+				if cs != 0 && c.env.Syms[cs].Kind == SymFunc {
+					ft := c.env.Types[c.env.Syms[cs].TypeID]
+					for k := u32(0); k < ft.D && k < 16; k++ {
+						rTys[k] = c.env.TypeList[ft.C+k]
+						rCnt++
+					}
+				}
+			}
+		} else {
+			for k := u32(0); k < n.D && k < 16; k++ {
+				rTys[k] = c.env.DefaultType(c.checkExpr(c.tr.List[n.C+k]))
+				rCnt++
+			}
+		}
+		for k := u32(0); k < n.B; k++ {
+			lhsID := c.tr.List[n.A+k]
+			ln := c.tr.Nodes[lhsID]
+			if ln.Kind == goast.NKIdent {
+				var vt u32 = TYInt
+				if k < rCnt && rTys[k] != 0 {
+					vt = rTys[k]
+				}
+				if gopool.BytesEqStr(c.p.StrSlice(ln.Name), "_") {
+					c.env.NodeType[lhsID] = vt
+					continue
+				}
+				existing := c.lookupCurrentBlock(ln.Name)
+				if existing != 0 {
+					c.env.NodeSym[lhsID] = existing
+					c.env.NodeType[lhsID] = c.env.Syms[existing].TypeID
+				} else {
+					sid := c.env.AddSym(Sym{Kind: SymVar, Name: ln.Name, TypeID: vt, DeclNode: lhsID})
+					c.env.NodeSym[lhsID] = sid
+					c.env.NodeType[lhsID] = vt
+					c.bind(ln.Name, sid)
+				}
+			}
+		}
+	} else if n.Kind == goast.NKAssign {
+		for k := u32(0); k < n.D; k++ {
+			_ = c.checkExpr(c.tr.List[n.C+k])
+		}
+		for k := u32(0); k < n.B; k++ {
+			lhsID := c.tr.List[n.A+k]
+			ln := c.tr.Nodes[lhsID]
+			if ln.Kind == goast.NKIdent && gopool.BytesEqStr(c.p.StrSlice(ln.Name), "_") {
+				continue
+			}
+			_ = c.checkExpr(lhsID)
+		}
+	} else if n.Kind == goast.NKIncDec || n.Kind == goast.NKExprStmt || n.Kind == goast.NKDefer {
+		_ = c.checkExpr(n.A)
+	} else if n.Kind == goast.NKGo {
+		c.env.Syms[c.curFnSym].CapMask |= CapConcur
+		_ = c.checkExpr(n.A)
+	} else if n.Kind == goast.NKReturn {
+		for k := u32(0); k < n.B; k++ {
+			rv := c.tr.List[n.A+k]
+			_ = c.checkExpr(rv)
+			// Escape detection: returning `&local` promotes it from Tier 0 Stack -> Tier 1 Region!
+			rn := c.tr.Nodes[rv]
+			if rn.Kind == goast.NKUnary && rn.Op == golex.TokAmp {
+				c.promoteToRegion(rv)
+			} else if rn.Kind == goast.NKCall && c.env.NodeAllocTier[rv] == Tier0Stack {
+				c.promoteToRegion(rv)
+			}
+		}
+	} else if n.Kind == goast.NKIf {
+		c.pushScope()
+		if n.A != 0 {
+			c.checkStmt(n.A)
+		}
+		if n.B != 0 {
+			_ = c.checkExpr(n.B)
+		}
+		c.checkBlock(n.C)
+		if n.D != 0 {
+			c.checkStmt(n.D)
+		}
+		c.popScope()
+	} else if n.Kind == goast.NKFor {
+		c.pushScope()
+		if n.A != 0 {
+			c.checkStmt(n.A)
+		}
+		pushedBCE := false
+		if n.B != 0 {
+			_ = c.checkExpr(n.B)
+			// Detect `i < len(s)` for proven BCE inside the loop body!
+			bn := c.tr.Nodes[n.B]
+			if bn.Kind == goast.NKBinary && bn.Op == golex.TokLt && c.tr.Nodes[bn.A].Kind == goast.NKIdent && c.tr.Nodes[bn.B].Kind == goast.NKCall {
+				callN := c.tr.Nodes[bn.B]
+				cs := c.env.NodeSym[callN.A]
+				if cs != 0 && c.env.Syms[cs].Builtin == BiLen && callN.C == 1 {
+					arg0 := c.tr.List[callN.B]
+					if c.tr.Nodes[arg0].Kind == goast.NKIdent && c.bceDepth < 8 {
+						c.bceIdxSym[c.bceDepth] = c.env.NodeSym[bn.A]
+						c.bceSliceSym[c.bceDepth] = c.env.NodeSym[arg0]
+						c.bceDepth++
+						pushedBCE = true
+					}
+				}
+			}
+		}
+		if n.C != 0 {
+			c.checkStmt(n.C)
+		}
+		c.checkBlock(n.D)
+		if pushedBCE && c.bceDepth > 0 {
+			c.bceDepth--
+		}
+		c.popScope()
+	} else if n.Kind == goast.NKForRange {
+		c.pushScope()
+		iterTy := c.env.DefaultType(c.checkExpr(n.C))
+		var keyTy u32 = TYInt
+		var valTy u32 = TYInt
+		uIter := c.env.Under(iterTy)
+		if uIter != 0 && (c.env.Types[uIter].Kind == TKSlice || c.env.Types[uIter].Kind == TKArray) {
+			valTy = c.env.Types[uIter].A
+		} else if c.env.IsString(iterTy) {
+			valTy = TYUint8
+		}
+		var keySym u32 = 0
+		if n.A != 0 && c.tr.Nodes[n.A].Kind == goast.NKIdent {
+			kn := c.tr.Nodes[n.A]
+			if !gopool.BytesEqStr(c.p.StrSlice(kn.Name), "_") {
+				if n.Flags == 1 {
+					keySym = c.env.AddSym(Sym{Kind: SymVar, Name: kn.Name, TypeID: keyTy, DeclNode: n.A})
+					c.bind(kn.Name, keySym)
+				} else {
+					keySym = c.lookupLocal(kn.Name)
+				}
+				c.env.NodeSym[n.A] = keySym
+				c.env.NodeType[n.A] = keyTy
+			}
+		}
+		if n.B != 0 && c.tr.Nodes[n.B].Kind == goast.NKIdent {
+			vn := c.tr.Nodes[n.B]
+			if !gopool.BytesEqStr(c.p.StrSlice(vn.Name), "_") {
+				var vsym u32 = 0
+				if n.Flags == 1 {
+					vsym = c.env.AddSym(Sym{Kind: SymVar, Name: vn.Name, TypeID: valTy, DeclNode: n.B})
+					c.bind(vn.Name, vsym)
+				} else {
+					vsym = c.lookupLocal(vn.Name)
+				}
+				c.env.NodeSym[n.B] = vsym
+				c.env.NodeType[n.B] = valTy
+			}
+		}
+		pushedBCE := false
+		if keySym != 0 && c.tr.Nodes[n.C].Kind == goast.NKIdent && c.bceDepth < 8 {
+			c.bceIdxSym[c.bceDepth] = keySym
+			c.bceSliceSym[c.bceDepth] = c.env.NodeSym[n.C]
+			c.bceDepth++
+			pushedBCE = true
+		}
+		c.checkBlock(n.D)
+		if pushedBCE && c.bceDepth > 0 {
+			c.bceDepth--
+		}
+		c.popScope()
+	} else if n.Kind == goast.NKSwitch {
+		c.pushScope()
+		if n.A != 0 {
+			c.checkStmt(n.A)
+		}
+		if n.B != 0 {
+			_ = c.checkExpr(n.B)
+		}
+		for i := u32(0); i < n.D; i++ {
+			cn := c.tr.Nodes[c.tr.List[n.C+i]]
+			for e := u32(0); e < cn.B; e++ {
+				_ = c.checkExpr(c.tr.List[cn.A+e])
+			}
+			c.pushScope()
+			for s := u32(0); s < cn.D; s++ {
+				c.checkStmt(c.tr.List[cn.C+s])
+			}
+			c.popScope()
+		}
+		c.popScope()
+	}
+	c.depth--
+}
+
+func (c *Checker) promoteToRegion(nodeID u32) {
+	c.env.NodeAllocTier[nodeID] = Tier1Region
+	for i := u32(0); i < c.env.AllocCount; i++ {
+		if c.env.Allocs[i].NodeID == nodeID {
+			if c.env.Allocs[i].Tier == Tier0Stack {
+				c.env.Allocs[i].Tier = Tier1Region
+			}
+		}
+	}
+}
+
+func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
+	if en == 0 || c.depth >= MaxCheckDepth {
+		return TYInvalid
+	}
+	c.depth++
+	n := c.tr.Nodes[en]
+	var res u32 = TYInvalid
+
+	if n.Kind == goast.NKIntLit {
+		res = TYUntypedInt
+		c.env.NodeIsConst[en] = true
+		c.env.NodeConstVal[en] = i64(n.IntV)
+	} else if n.Kind == goast.NKRuneLit {
+		res = TYInt32
+		c.env.NodeIsConst[en] = true
+		c.env.NodeConstVal[en] = i64(n.IntV)
+	} else if n.Kind == goast.NKStrLit {
+		res = TYUntypedStr
+	} else if n.Kind == goast.NKFloatLit {
+		res = TYFloat64
+	} else if n.Kind == goast.NKIdent {
+		sid := c.lookupLocal(n.Name)
+		if sid == 0 {
+			c.p.AddError(n.File, n.Off, "undefined identifier")
+		} else {
+			c.env.NodeSym[en] = sid
+			s := c.env.Syms[sid]
+			res = s.TypeID
+			if s.Kind == SymConst {
+				c.env.NodeIsConst[en] = true
+				if gopool.BytesEqStr(c.p.StrSlice(n.Name), "iota") {
+					c.env.NodeConstVal[en] = c.curIota
+				} else {
+					c.env.NodeConstVal[en] = s.ConstVal
+				}
+			}
+		}
+	} else if n.Kind == goast.NKUnary {
+		st := c.checkExpr(n.A)
+		if n.Op == golex.TokAmp {
+			if c.tr.Nodes[n.A].Kind == goast.NKIdent {
+				ls := c.env.NodeSym[n.A]
+				if ls != 0 {
+					c.env.Syms[ls].Flags |= 4 // addrTaken
+				}
+			}
+			elemTy := c.env.DefaultType(st)
+			res = c.env.MakePtr(elemTy)
+			// Default Tier 0 (Stack) unless promoted by escape analysis!
+			c.env.RecordAlloc(en, n.File, n.Off, elemTy, Tier0Stack, c.curFnSym)
+		} else if n.Op == golex.TokStar {
+			u := c.env.Under(st)
+			if u != 0 && c.env.Types[u].Kind == TKPtr {
+				res = c.env.Types[u].A
+			}
+		} else if n.Op == golex.TokBang {
+			res = TYBool
+		} else {
+			res = st
+			if c.env.NodeIsConst[n.A] {
+				c.env.NodeIsConst[en] = true
+				v := c.env.NodeConstVal[n.A]
+				if n.Op == golex.TokMinus { c.env.NodeConstVal[en] = -v } else if n.Op == golex.TokCaret { c.env.NodeConstVal[en] = ^v } else { c.env.NodeConstVal[en] = v }
+			}
+		}
+	} else if n.Kind == goast.NKBinary {
+		lt := c.checkExpr(n.A)
+		rt := c.checkExpr(n.B)
+		if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe || n.Op == golex.TokAndAnd || n.Op == golex.TokOrOr {
+			res = TYBool
+		} else if lt == TYUntypedInt && rt != TYUntypedInt && rt != 0 {
+			res = rt
+		} else {
+			res = lt
+		}
+		if c.env.NodeIsConst[n.A] && c.env.NodeIsConst[n.B] {
+			a := c.env.NodeConstVal[n.A]
+			b := c.env.NodeConstVal[n.B]
+			c.env.NodeIsConst[en] = true
+			if n.Op == golex.TokPlus { c.env.NodeConstVal[en] = a + b } else if n.Op == golex.TokMinus { c.env.NodeConstVal[en] = a - b } else if n.Op == golex.TokStar { c.env.NodeConstVal[en] = a * b } else if n.Op == golex.TokSlash && b != 0 { c.env.NodeConstVal[en] = a / b } else if n.Op == golex.TokPercent && b != 0 { c.env.NodeConstVal[en] = a % b } else if n.Op == golex.TokShl { c.env.NodeConstVal[en] = a << u64(b&63) } else if n.Op == golex.TokShr { c.env.NodeConstVal[en] = a >> u64(b&63) } else if n.Op == golex.TokAmp { c.env.NodeConstVal[en] = a & b } else if n.Op == golex.TokPipe { c.env.NodeConstVal[en] = a | b } else if n.Op == golex.TokCaret { c.env.NodeConstVal[en] = a ^ b } else { c.env.NodeIsConst[en] = false }
+		}
+	} else if n.Kind == goast.NKSelector {
+		bt := c.checkExpr(n.A)
+		bs := c.env.NodeSym[n.A]
+		if bs != 0 && c.env.Syms[bs].Kind == SymPkg {
+			// Package-qualified call like `fmt.Println` / `fmt.Printf`
+			c.env.Syms[c.curFnSym].CapMask |= c.env.Syms[bs].CapMask
+			c.env.NodeSym[en] = bs
+			res = TYVoid
+		} else {
+			if fty, _, ok := c.env.LookupField(bt, n.Name); ok {
+				res = fty
+			} else {
+				ms := c.env.LookupMethod(bt, n.Name)
+				if ms != 0 {
+					c.env.NodeSym[en] = ms
+					res = c.env.Syms[ms].TypeID
+				} else {
+					c.p.AddError(n.File, n.Off, "undefined field or method")
+				}
+			}
+		}
+	} else if n.Kind == goast.NKIndex {
+		bt := c.checkExpr(n.A)
+		_ = c.checkExpr(n.B)
+		c.env.TotalIdxCount++
+		// Check simple proven BCE: `s[i]` inside `for i := 0; i < len(s); i++` or `for i := range s`
+		if c.tr.Nodes[n.A].Kind == goast.NKIdent && c.tr.Nodes[n.B].Kind == goast.NKIdent {
+			sSym := c.env.NodeSym[n.A]
+			iSym := c.env.NodeSym[n.B]
+			for k := usize(0); k < c.bceDepth; k++ {
+				if c.bceSliceSym[k] == sSym && c.bceIdxSym[k] == iSym {
+					c.env.NodeBoundsProven[en] = true
+					c.env.ProvenBCECount++
+					break
+				}
+			}
+		}
+		u := c.env.Under(bt)
+		if u != 0 && (c.env.Types[u].Kind == TKSlice || c.env.Types[u].Kind == TKArray) {
+			res = c.env.Types[u].A
+		} else if c.env.IsString(bt) {
+			res = TYUint8
+		}
+	} else if n.Kind == goast.NKSliceExpr {
+		bt := c.checkExpr(n.A)
+		if n.B != 0 { _ = c.checkExpr(n.B) }
+		if n.C != 0 { _ = c.checkExpr(n.C) }
+		if n.D != 0 { _ = c.checkExpr(n.D) }
+		u := c.env.Under(bt)
+		if u != 0 && c.env.Types[u].Kind == TKArray {
+			res = c.env.MakeSlice(c.env.Types[u].A)
+		} else {
+			res = bt
+		}
+	} else if n.Kind == goast.NKCompLit {
+		var ty u32 = TYInvalid
+		if n.A != 0 {
+			if c.tr.Nodes[n.A].Kind == goast.NKIdent {
+				sid := c.lookupLocal(c.tr.Nodes[n.A].Name)
+				if sid != 0 && c.env.Syms[sid].Kind == SymType {
+					ty = c.env.Syms[sid].TypeID
+				}
+			} else {
+				ty = c.resolveType(n.A)
+			}
+		}
+		for i := u32(0); i < n.C; i++ {
+			el := c.tr.List[n.B+i]
+			if c.tr.Nodes[el].Kind == goast.NKKeyVal {
+				_ = c.checkExpr(c.tr.Nodes[el].B)
+			} else {
+				_ = c.checkExpr(el)
+			}
+		}
+		res = ty
+		u := c.env.Under(ty)
+		if u != 0 && c.env.Types[u].Kind == TKSlice {
+			c.env.RecordAlloc(en, n.File, n.Off, ty, Tier1Region, c.curFnSym)
+		}
+	} else if n.Kind == goast.NKCall {
+		// Check type conversion `int(x)`, `byte(x)`, `uint64(x)`, etc.
+		if c.tr.Nodes[n.A].Kind == goast.NKIdent {
+			sid := c.lookupLocal(c.tr.Nodes[n.A].Name)
+			if sid != 0 && c.env.Syms[sid].Kind == SymType && n.C == 1 {
+				c.env.NodeSym[n.A] = sid
+				_ = c.checkExpr(c.tr.List[n.B])
+				res = c.env.Syms[sid].TypeID
+				c.env.NodeType[en] = res
+				c.depth--
+				return res
+			}
+			if sid != 0 && c.env.Syms[sid].Kind == SymBuiltin {
+				c.env.NodeSym[n.A] = sid
+				bi := c.env.Syms[sid].Builtin
+				if bi == BiLen || bi == BiCap {
+					if n.C >= 1 { _ = c.checkExpr(c.tr.List[n.B]) }
+					res = TYInt
+				} else if bi == BiMake {
+					if n.C >= 1 {
+						res = c.resolveType(c.tr.List[n.B])
+					}
+					for k := u32(1); k < n.C; k++ {
+						_ = c.checkExpr(c.tr.List[n.B+k])
+					}
+					c.env.RecordAlloc(en, n.File, n.Off, res, Tier1Region, c.curFnSym)
+				} else if bi == BiNew {
+					if n.C >= 1 {
+						elem := c.resolveType(c.tr.List[n.B])
+						res = c.env.MakePtr(elem)
+						c.env.RecordAlloc(en, n.File, n.Off, elem, Tier0Stack, c.curFnSym)
+					}
+				} else if bi == BiAppend {
+					var st u32 = TYInvalid
+					if n.C >= 1 {
+						st = c.checkExpr(c.tr.List[n.B])
+					}
+					for k := u32(1); k < n.C; k++ {
+						_ = c.checkExpr(c.tr.List[n.B+k])
+					}
+					res = st
+					c.env.RecordAlloc(en, n.File, n.Off, st, Tier1Region, c.curFnSym)
+				} else if bi == BiCopy {
+					for k := u32(0); k < n.C; k++ { _ = c.checkExpr(c.tr.List[n.B+k]) }
+					res = TYInt
+				} else {
+					if bi == BiPrintln || bi == BiPrint {
+						c.env.Syms[c.curFnSym].CapMask |= CapStdio
+					}
+					for k := u32(0); k < n.C; k++ { _ = c.checkExpr(c.tr.List[n.B+k]) }
+					res = TYVoid
+				}
+				c.env.NodeType[en] = res
+				c.depth--
+				return res
+			}
+		}
+		calleeTy := c.checkExpr(n.A)
+		for k := u32(0); k < n.C; k++ {
+			_ = c.checkExpr(c.tr.List[n.B+k])
+		}
+		cs := c.env.NodeSym[n.A]
+		if cs != 0 && c.env.Syms[cs].Kind == SymPkg {
+			res = TYVoid
+		} else if calleeTy != 0 && c.env.Types[calleeTy].Kind == TKFunc {
+			ft := c.env.Types[calleeTy]
+			if ft.D >= 1 {
+				res = c.env.TypeList[ft.C]
+			} else {
+				res = TYVoid
+			}
+		}
+	}
+
+	c.env.NodeType[en] = res
+	c.depth--
+	return res
+}

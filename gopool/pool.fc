@@ -1,0 +1,225 @@
+// Package gopool provides zero-GC flat-arena string interning, source file
+// management, line/column lookup, and structured diagnostics for ZeroGo.
+package gopool pure
+
+const (
+	MaxFiles     usize = 256
+	MaxSrcBytes  usize = 2 * 1024 * 1024
+	MaxStrs      usize = 16384
+	MaxStrBytes  usize = 512 * 1024
+	StrHashSize  usize = 32768
+	MaxDiags     usize = 256
+	MaxDiagBytes usize = 32768
+)
+
+type SourceFile struct {
+	PathID u32
+	SrcOff u32
+	SrcLen u32
+}
+
+type Diag struct {
+	FileID u16
+	Off    u32
+	MsgOff u32
+	MsgLen u16
+	IsWarn bool
+}
+
+type Pool struct {
+	Files     [MaxFiles]SourceFile
+	FileCount u32
+	SrcBuf    [MaxSrcBytes]byte
+	SrcLen    usize
+
+	StrOff   [MaxStrs]u32
+	StrLen   [MaxStrs]u32
+	StrCount u32
+	StrData  [MaxStrBytes]byte
+	StrUsed  usize
+	StrHash  [StrHashSize]u32
+
+	Diags     [MaxDiags]Diag
+	DiagCount u32
+	DiagBuf   [MaxDiagBytes]byte
+	DiagUsed  usize
+}
+
+func (p *Pool) Reset() {
+	p.FileCount = 0
+	p.SrcLen = 0
+	p.StrCount = 1 // StrID 0 = empty string
+	p.StrOff[0] = 0
+	p.StrLen[0] = 0
+	p.StrUsed = 0
+	for i := usize(0); i < StrHashSize; i++ {
+		p.StrHash[i] = 0
+	}
+	p.DiagCount = 0
+	p.DiagUsed = 0
+}
+
+func fnv1a(b const []byte) u32 {
+	var h u32 = 2166136261
+	for i := usize(0); i < len(b); i++ {
+		h ^= u32(b[i])
+		h *= 16777619
+	}
+	return h
+}
+
+func BytesEq(a const []byte, b const []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func BytesEqStr(a const []byte, s string) bool {
+	return BytesEq(a, const []byte(s))
+}
+
+func (p *Pool) Intern(b const []byte) u32 {
+	if len(b) == 0 {
+		return 0
+	}
+	if p.StrCount == 0 {
+		p.StrCount = 1
+	}
+	mask := u32(StrHashSize - 1)
+	slot := fnv1a(b) & mask
+	for probe := usize(0); probe < StrHashSize; probe++ {
+		id := p.StrHash[usize(slot)]
+		if id == 0 {
+			if usize(p.StrCount) >= MaxStrs || p.StrUsed+len(b) > MaxStrBytes {
+				return 0
+			}
+			nid := p.StrCount
+			p.StrCount++
+			p.StrOff[nid] = u32(p.StrUsed)
+			p.StrLen[nid] = u32(len(b))
+			p.StrUsed += copy(p.StrData[p.StrUsed:], b)
+			p.StrHash[usize(slot)] = nid
+			return nid
+		}
+		if BytesEq(p.StrSlice(id), b) {
+			return id
+		}
+		slot = (slot + 1) & mask
+	}
+	return 0
+}
+
+func (p *Pool) InternStr(s string) u32 {
+	return p.Intern(const []byte(s))
+}
+
+func (p const *Pool) StrSlice(id u32) const []byte {
+	if id == 0 || id >= p.StrCount {
+		return p.StrData[0:0]
+	}
+	off := usize(p.StrOff[id])
+	ln := usize(p.StrLen[id])
+	return p.StrData[off : off+ln]
+}
+
+func (p *Pool) AddFile(path const []byte, src const []byte) (u16, bool) {
+	if usize(p.FileCount) >= MaxFiles || p.SrcLen+len(src) > MaxSrcBytes {
+		return 0, false
+	}
+	fid := u16(p.FileCount)
+	p.FileCount++
+	off := u32(p.SrcLen)
+	p.SrcLen += copy(p.SrcBuf[p.SrcLen:], src)
+	p.Files[fid] = SourceFile{
+		PathID: p.Intern(path),
+		SrcOff: off,
+		SrcLen: u32(len(src)),
+	}
+	return fid, true
+}
+
+func (p const *Pool) FileSrc(fid u16) const []byte {
+	if u32(fid) >= p.FileCount {
+		return p.SrcBuf[0:0]
+	}
+	f := p.Files[fid]
+	return p.SrcBuf[usize(f.SrcOff) : usize(f.SrcOff)+usize(f.SrcLen)]
+}
+
+func (p const *Pool) FilePath(fid u16) const []byte {
+	if u32(fid) >= p.FileCount {
+		return p.StrData[0:0]
+	}
+	return p.StrSlice(p.Files[fid].PathID)
+}
+
+func (p const *Pool) LineCol(fid u16, off u32) (u32, u32) {
+	src := p.FileSrc(fid)
+	lim := usize(off)
+	if lim > len(src) {
+		lim = len(src)
+	}
+	line := u32(1)
+	col := u32(1)
+	for i := usize(0); i < lim; i++ {
+		if src[i] == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return line, col
+}
+
+func (p *Pool) AddError(fid u16, off u32, msg string) {
+	p.addDiag(fid, off, const []byte(msg), false)
+}
+
+func (p *Pool) AddErrorBytes(fid u16, off u32, msg const []byte) {
+	p.addDiag(fid, off, msg, false)
+}
+
+func (p *Pool) AddWarn(fid u16, off u32, msg string) {
+	p.addDiag(fid, off, const []byte(msg), true)
+}
+
+func (p *Pool) addDiag(fid u16, off u32, msg const []byte, isWarn bool) {
+	if usize(p.DiagCount) >= MaxDiags || p.DiagUsed+len(msg) > MaxDiagBytes {
+		return
+	}
+	mo := u32(p.DiagUsed)
+	n := copy(p.DiagBuf[p.DiagUsed:], msg)
+	p.DiagUsed += n
+	p.Diags[p.DiagCount] = Diag{
+		FileID: fid,
+		Off:    off,
+		MsgOff: mo,
+		MsgLen: u16(n),
+		IsWarn: isWarn,
+	}
+	p.DiagCount++
+}
+
+func (p const *Pool) DiagMsg(idx u32) const []byte {
+	if idx >= p.DiagCount {
+		return p.DiagBuf[0:0]
+	}
+	d := p.Diags[idx]
+	return p.DiagBuf[usize(d.MsgOff) : usize(d.MsgOff)+usize(d.MsgLen)]
+}
+
+func (p const *Pool) HasErrors() bool {
+	for i := u32(0); i < p.DiagCount; i++ {
+		if !p.Diags[i].IsWarn {
+			return true
+		}
+	}
+	return false
+}

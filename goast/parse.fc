@@ -1,0 +1,1151 @@
+// Spec-compliant recursive-descent + Pratt Go parser (Layer-2 Total).
+package goast pure
+
+import (
+	"github.com/zerogo-lang/zerogo/gopool"
+	"github.com/zerogo-lang/zerogo/golex"
+)
+
+type Parser struct {
+	p           *gopool.Pool
+	ts          const *golex.TokenStream
+	tr          *Tree
+	pos         u32
+	fid         u16
+	noCompLit   bool
+	depth       u32
+}
+
+func (ps *Parser) cur() golex.Token {
+	if ps.pos < ps.ts.Count {
+		return ps.ts.Toks[ps.pos]
+	}
+	return golex.Token{Kind: golex.TokEOF, File: ps.fid}
+}
+
+func (ps *Parser) peek(off u32) golex.Token {
+	idx := ps.pos + off
+	if idx < ps.ts.Count {
+		return ps.ts.Toks[idx]
+	}
+	return golex.Token{Kind: golex.TokEOF, File: ps.fid}
+}
+
+func (ps *Parser) adv() golex.Token {
+	t := ps.cur()
+	if ps.pos < ps.ts.Count {
+		ps.pos++
+	}
+	return t
+}
+
+func (ps *Parser) eat(kind u8) bool {
+	if ps.cur().Kind == kind {
+		ps.adv()
+		return true
+	}
+	return false
+}
+
+func (ps *Parser) expect(kind u8, msg string) golex.Token {
+	t := ps.cur()
+	if t.Kind == kind {
+		ps.adv()
+		return t
+	}
+	ps.p.AddError(t.File, t.Off, msg)
+	return t
+}
+
+func (ps *Parser) skipSemis() {
+	for step := u32(0); step < 64 && ps.cur().Kind == golex.TokSemi; step++ {
+		ps.adv()
+	}
+}
+
+// ParseFile parses a complete Go source file and returns the root NKFile node ID.
+func ParseFile(p *gopool.Pool, ts const *golex.TokenStream, tr *Tree, fid u16) u32 {
+	var ps Parser
+	ps.p = p
+	ps.ts = ts
+	ps.tr = tr
+	ps.pos = 0
+	ps.fid = fid
+	ps.noCompLit = false
+	ps.depth = 0
+
+	ps.skipSemis()
+	pkgTok := ps.expect(golex.TokPackage, "expected 'package' clause")
+	pkgNameTok := ps.expect(golex.TokIdent, "expected package name")
+	_ = ps.eat(golex.TokSemi)
+
+	var topItems [2048]u32
+	topCnt := usize(0)
+
+	for step := u32(0); step < 8192 && ps.cur().Kind != golex.TokEOF; step++ {
+		ps.skipSemis()
+		k := ps.cur().Kind
+		if k == golex.TokEOF {
+			break
+		}
+		if k == golex.TokImport {
+			ps.parseImportDecl(topItems[:], &topCnt)
+		} else if k == golex.TokFunc {
+			fn := ps.parseFuncDecl()
+			if fn != 0 && topCnt < len(topItems) {
+				topItems[topCnt] = fn
+				topCnt++
+			}
+		} else if k == golex.TokType {
+			ps.parseTypeDecl(topItems[:], &topCnt)
+		} else if k == golex.TokVar {
+			ps.parseVarDecl(topItems[:], &topCnt)
+		} else if k == golex.TokConst {
+			ps.parseConstDecl(topItems[:], &topCnt)
+		} else {
+			t := ps.cur()
+			ps.p.AddError(t.File, t.Off, "unexpected token at top level")
+			ps.adv()
+		}
+		ps.skipSemis()
+	}
+
+	s, c := tr.PushList(topItems[:topCnt])
+	return tr.AddNode(Node{
+		Kind: NKFile,
+		File: fid,
+		Off:  pkgTok.Off,
+		Name: pkgNameTok.Str,
+		A:    s,
+		B:    c,
+	})
+}
+
+func (ps *Parser) parseImportDecl(out []u32, cnt *usize) {
+	ps.adv() // import
+	if ps.eat(golex.TokLParen) {
+		for step := u32(0); step < 256 && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; step++ {
+			ps.skipSemis()
+			if ps.cur().Kind == golex.TokRParen {
+				break
+			}
+			ps.parseImportSpec(out, cnt)
+			ps.skipSemis()
+		}
+		ps.expect(golex.TokRParen, "expected ')' after import group")
+	} else {
+		ps.parseImportSpec(out, cnt)
+	}
+}
+
+func (ps *Parser) parseImportSpec(out []u32, cnt *usize) {
+	t := ps.cur()
+	var alias u32 = 0
+	if t.Kind == golex.TokIdent {
+		alias = t.Str
+		ps.adv()
+	} else if t.Kind == golex.TokDot {
+		alias = ps.p.InternStr(".")
+		ps.adv()
+	}
+	pathTok := ps.expect(golex.TokString, "expected import path string")
+	nid := ps.tr.AddNode(Node{
+		Kind: NKImport,
+		File: pathTok.File,
+		Off:  pathTok.Off,
+		Name: alias,
+		A:    pathTok.Str,
+	})
+	if nid != 0 && *cnt < len(out) {
+		out[*cnt] = nid
+		*cnt++
+	}
+}
+
+func (ps *Parser) parseTypeDecl(out []u32, cnt *usize) {
+	ps.adv() // type
+	if ps.eat(golex.TokLParen) {
+		for step := u32(0); step < 256 && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; step++ {
+			ps.skipSemis()
+			if ps.cur().Kind == golex.TokRParen {
+				break
+			}
+			ps.parseTypeSpec(out, cnt)
+			ps.skipSemis()
+		}
+		ps.expect(golex.TokRParen, "expected ')' after type group")
+	} else {
+		ps.parseTypeSpec(out, cnt)
+	}
+}
+
+func (ps *Parser) parseTypeSpec(out []u32, cnt *usize) {
+	nameTok := ps.expect(golex.TokIdent, "expected type name")
+	var flags u8 = 0
+	if ps.eat(golex.TokAssign) {
+		flags = 1
+	}
+	ty := ps.parseType()
+	nid := ps.tr.AddNode(Node{
+		Kind:  NKTypeDecl,
+		Flags: flags,
+		File:  nameTok.File,
+		Off:   nameTok.Off,
+		Name:  nameTok.Str,
+		A:     ty,
+	})
+	if nid != 0 && *cnt < len(out) {
+		out[*cnt] = nid
+		*cnt++
+	}
+}
+
+func (ps *Parser) parseConstDecl(out []u32, cnt *usize) {
+	ps.adv() // const
+	var lastTy u32 = 0
+	var lastInit u32 = 0
+	var iotaVal u64 = 0
+	if ps.eat(golex.TokLParen) {
+		for step := u32(0); step < 512 && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; step++ {
+			ps.skipSemis()
+			if ps.cur().Kind == golex.TokRParen {
+				break
+			}
+			ps.parseConstSpec(out, cnt, &lastTy, &lastInit, iotaVal)
+			iotaVal++
+			ps.skipSemis()
+		}
+		ps.expect(golex.TokRParen, "expected ')' after const group")
+	} else {
+		ps.parseConstSpec(out, cnt, &lastTy, &lastInit, 0)
+	}
+}
+
+func (ps *Parser) parseConstSpec(out []u32, cnt *usize, lastTy *u32, lastInit *u32, iotaVal u64) {
+	nameTok := ps.expect(golex.TokIdent, "expected const name")
+	var ty u32 = 0
+	var initExpr u32 = 0
+	if ps.cur().Kind != golex.TokAssign && ps.cur().Kind != golex.TokSemi && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF {
+		ty = ps.parseType()
+	}
+	if ps.eat(golex.TokAssign) {
+		initExpr = ps.parseExpr(1)
+		*lastTy = ty
+		*lastInit = initExpr
+	} else {
+		ty = *lastTy
+		initExpr = *lastInit
+	}
+	nid := ps.tr.AddNode(Node{
+		Kind: NKConstDecl,
+		File: nameTok.File,
+		Off:  nameTok.Off,
+		Name: nameTok.Str,
+		A:    ty,
+		B:    initExpr,
+		IntV: iotaVal,
+	})
+	if nid != 0 && *cnt < len(out) {
+		out[*cnt] = nid
+		*cnt++
+	}
+}
+
+func (ps *Parser) parseVarDecl(out []u32, cnt *usize) {
+	ps.adv() // var
+	if ps.eat(golex.TokLParen) {
+		for step := u32(0); step < 512 && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; step++ {
+			ps.skipSemis()
+			if ps.cur().Kind == golex.TokRParen {
+				break
+			}
+			ps.parseVarSpec(out, cnt)
+			ps.skipSemis()
+		}
+		ps.expect(golex.TokRParen, "expected ')' after var group")
+	} else {
+		ps.parseVarSpec(out, cnt)
+	}
+}
+
+func (ps *Parser) parseVarSpec(out []u32, cnt *usize) {
+	var names [32]golex.Token
+	nCnt := usize(0)
+	names[0] = ps.expect(golex.TokIdent, "expected variable name")
+	nCnt = 1
+	for step := usize(0); step < 31 && ps.eat(golex.TokComma); step++ {
+		names[nCnt] = ps.expect(golex.TokIdent, "expected variable name")
+		nCnt++
+	}
+	var ty u32 = 0
+	if ps.cur().Kind != golex.TokAssign && ps.cur().Kind != golex.TokSemi && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF {
+		ty = ps.parseType()
+	}
+	var inits [32]u32
+	iCnt := usize(0)
+	if ps.eat(golex.TokAssign) {
+		inits[0] = ps.parseExpr(1)
+		iCnt = 1
+		for step := usize(0); step < 31 && ps.eat(golex.TokComma); step++ {
+			inits[iCnt] = ps.parseExpr(1)
+			iCnt++
+		}
+	}
+	for i := usize(0); i < nCnt; i++ {
+		var ie u32 = 0
+		if i < iCnt {
+			ie = inits[i]
+		}
+		nid := ps.tr.AddNode(Node{
+			Kind: NKVarDecl,
+			File: names[i].File,
+			Off:  names[i].Off,
+			Name: names[i].Str,
+			C:    ty,
+			D:    ie,
+		})
+		if nid != 0 && *cnt < len(out) {
+			out[*cnt] = nid
+			*cnt++
+		}
+	}
+}
+
+func (ps *Parser) parseFuncDecl() u32 {
+	fnTok := ps.adv() // func
+	var recv u32 = 0
+	if ps.cur().Kind == golex.TokLParen {
+		var rp [4]u32
+		rc := ps.parseParamList(rp[:])
+		if rc > 0 {
+			recv = rp[0]
+		}
+	}
+	nameTok := ps.expect(golex.TokIdent, "expected function name")
+	sig := ps.parseFuncSig()
+	var body u32 = 0
+	if ps.cur().Kind == golex.TokLBrace {
+		body = ps.parseBlock()
+	}
+	return ps.tr.AddNode(Node{
+		Kind: NKFuncDecl,
+		File: fnTok.File,
+		Off:  fnTok.Off,
+		Name: nameTok.Str,
+		A:    recv,
+		B:    sig,
+		C:    body,
+	})
+}
+
+func (ps *Parser) parseFuncSig() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.cur()
+	var params [64]u32
+	pCnt := ps.parseParamList(params[:])
+	var rets [16]u32
+	rCnt := usize(0)
+	k := ps.cur().Kind
+	if k == golex.TokLParen {
+		rCnt = ps.parseParamList(rets[:])
+	} else if ps.startsType(k) {
+		rty := ps.parseType()
+		rets[0] = ps.tr.AddNode(Node{Kind: NKParam, File: t.File, Off: t.Off, A: rty})
+		rCnt = 1
+	}
+	pStart, pLen := ps.tr.PushList(params[:pCnt])
+	rStart, rLen := ps.tr.PushList(rets[:rCnt])
+	ps.depth--
+	return ps.tr.AddNode(Node{
+		Kind: NKFuncSig,
+		File: t.File,
+		Off:  t.Off,
+		A:    pStart,
+		B:    pLen,
+		C:    rStart,
+		D:    rLen,
+	})
+}
+
+func (ps *Parser) parseParamList(out []u32) usize decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	ps.expect(golex.TokLParen, "expected '('")
+	cnt := usize(0)
+	// Handle both named params `(a, b int, c string)` and unnamed `(int, error)`.
+	var groupNames [32]golex.Token
+	for step := u32(0); step < 64 && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; step++ {
+		if ps.cur().Kind == golex.TokIdent && (ps.peek(1).Kind == golex.TokComma || ps.startsType(ps.peek(1).Kind)) {
+			// Check whether this is `a, b T` or unnamed `T1, T2`
+			savePos := ps.pos
+			gCnt := usize(0)
+			allIdents := true
+			for g := usize(0); g < 32; g++ {
+				if ps.cur().Kind != golex.TokIdent {
+					allIdents = false
+					break
+				}
+				groupNames[gCnt] = ps.adv()
+				gCnt++
+				if !ps.eat(golex.TokComma) {
+					break
+				}
+			}
+			if allIdents && ps.startsType(ps.cur().Kind) && ps.cur().Kind != golex.TokRParen {
+				ty := ps.parseType()
+				for i := usize(0); i < gCnt && cnt < len(out); i++ {
+					out[cnt] = ps.tr.AddNode(Node{
+						Kind: NKParam,
+						File: groupNames[i].File,
+						Off:  groupNames[i].Off,
+						Name: groupNames[i].Str,
+						A:    ty,
+					})
+					cnt++
+				}
+				_ = ps.eat(golex.TokComma)
+				continue
+			}
+			// Unnamed type list like `(int, error)` -> rewind
+			ps.pos = savePos
+		}
+		t := ps.cur()
+		_ = ps.eat(golex.TokEllipsis) // variadic `...T`
+		ty := ps.parseType()
+		if cnt < len(out) {
+			out[cnt] = ps.tr.AddNode(Node{Kind: NKParam, File: t.File, Off: t.Off, A: ty})
+			cnt++
+		}
+		if !ps.eat(golex.TokComma) {
+			break
+		}
+	}
+	ps.expect(golex.TokRParen, "expected ')'")
+	ps.depth--
+	return cnt
+}
+
+func (ps *Parser) startsType(k u8) bool {
+	return k == golex.TokIdent || k == golex.TokStar || k == golex.TokLBrack ||
+		k == golex.TokStruct || k == golex.TokInterface || k == golex.TokMap ||
+		k == golex.TokChan || k == golex.TokArrow || k == golex.TokFunc || k == golex.TokEllipsis
+}
+
+func (ps *Parser) parseType() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.cur()
+	var res u32 = 0
+	if t.Kind == golex.TokEllipsis {
+		ps.adv()
+		elem := ps.parseType()
+		res = ps.tr.AddNode(Node{Kind: NKTypeSlice, File: t.File, Off: t.Off, A: elem, Flags: 1})
+	} else if t.Kind == golex.TokStar {
+		ps.adv()
+		elem := ps.parseType()
+		res = ps.tr.AddNode(Node{Kind: NKTypePtr, File: t.File, Off: t.Off, A: elem})
+	} else if t.Kind == golex.TokLBrack {
+		ps.adv()
+		if ps.eat(golex.TokRBrack) {
+			elem := ps.parseType()
+			res = ps.tr.AddNode(Node{Kind: NKTypeSlice, File: t.File, Off: t.Off, A: elem})
+		} else {
+			lenE := ps.parseExpr(1)
+			ps.expect(golex.TokRBrack, "expected ']' in array type")
+			elem := ps.parseType()
+			res = ps.tr.AddNode(Node{Kind: NKTypeArray, File: t.File, Off: t.Off, A: lenE, B: elem})
+		}
+	} else if t.Kind == golex.TokMap {
+		ps.adv()
+		ps.expect(golex.TokLBrack, "expected '[' after map")
+		kt := ps.parseType()
+		ps.expect(golex.TokRBrack, "expected ']' in map type")
+		vt := ps.parseType()
+		res = ps.tr.AddNode(Node{Kind: NKTypeMap, File: t.File, Off: t.Off, A: kt, B: vt})
+	} else if t.Kind == golex.TokChan {
+		ps.adv()
+		var fl u8 = 3
+		if ps.eat(golex.TokArrow) {
+			fl = 1
+		}
+		et := ps.parseType()
+		res = ps.tr.AddNode(Node{Kind: NKTypeChan, Flags: fl, File: t.File, Off: t.Off, A: et})
+	} else if t.Kind == golex.TokArrow {
+		ps.adv()
+		ps.expect(golex.TokChan, "expected 'chan' after '<-'")
+		et := ps.parseType()
+		res = ps.tr.AddNode(Node{Kind: NKTypeChan, Flags: 2, File: t.File, Off: t.Off, A: et})
+	} else if t.Kind == golex.TokFunc {
+		ps.adv()
+		sig := ps.parseFuncSig()
+		res = ps.tr.AddNode(Node{Kind: NKTypeFunc, File: t.File, Off: t.Off, A: sig})
+	} else if t.Kind == golex.TokStruct {
+		ps.adv()
+		ps.expect(golex.TokLBrace, "expected '{' after struct")
+		var fields [128]u32
+		fCnt := usize(0)
+		var fNames [32]golex.Token
+		for step := u32(0); step < 256 && ps.cur().Kind != golex.TokRBrace && ps.cur().Kind != golex.TokEOF; step++ {
+			ps.skipSemis()
+			if ps.cur().Kind == golex.TokRBrace {
+				break
+			}
+			gCnt := usize(0)
+			fNames[0] = ps.expect(golex.TokIdent, "expected field name")
+			gCnt = 1
+			for g := usize(0); g < 31 && ps.eat(golex.TokComma); g++ {
+				fNames[gCnt] = ps.expect(golex.TokIdent, "expected field name")
+				gCnt++
+			}
+			ft := ps.parseType()
+			var tag u32 = 0
+			if ps.cur().Kind == golex.TokString {
+				tag = ps.adv().Str
+			}
+			for i := usize(0); i < gCnt && fCnt < len(fields); i++ {
+				fields[fCnt] = ps.tr.AddNode(Node{
+					Kind: NKField,
+					File: fNames[i].File,
+					Off:  fNames[i].Off,
+					Name: fNames[i].Str,
+					A:    ft,
+					B:    tag,
+				})
+				fCnt++
+			}
+			ps.skipSemis()
+		}
+		ps.expect(golex.TokRBrace, "expected '}' after struct")
+		fs, fc := ps.tr.PushList(fields[:fCnt])
+		res = ps.tr.AddNode(Node{Kind: NKTypeStruct, File: t.File, Off: t.Off, A: fs, B: fc})
+	} else if t.Kind == golex.TokInterface {
+		ps.adv()
+		ps.expect(golex.TokLBrace, "expected '{' after interface")
+		for step := u32(0); step < 256 && ps.cur().Kind != golex.TokRBrace && ps.cur().Kind != golex.TokEOF; step++ {
+			ps.adv()
+		}
+		ps.expect(golex.TokRBrace, "expected '}' after interface")
+		res = ps.tr.AddNode(Node{Kind: NKTypeIface, File: t.File, Off: t.Off})
+	} else if t.Kind == golex.TokIdent {
+		ps.adv()
+		var pkg u32 = 0
+		name := t.Str
+		if ps.eat(golex.TokDot) {
+			pkg = name
+			name = ps.expect(golex.TokIdent, "expected qualified type name").Str
+		}
+		res = ps.tr.AddNode(Node{Kind: NKTypeName, File: t.File, Off: t.Off, Name: name, A: pkg})
+	} else {
+		ps.p.AddError(t.File, t.Off, "expected type")
+	}
+	ps.depth--
+	return res
+}
+
+func (ps *Parser) parseBlock() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	lb := ps.expect(golex.TokLBrace, "expected '{'")
+	var stmts [512]u32
+	sCnt := usize(0)
+	for step := u32(0); step < 2048 && ps.cur().Kind != golex.TokRBrace && ps.cur().Kind != golex.TokEOF; step++ {
+		ps.skipSemis()
+		if ps.cur().Kind == golex.TokRBrace || ps.cur().Kind == golex.TokEOF {
+			break
+		}
+		ps.parseStmtInto(stmts[:], &sCnt)
+		ps.skipSemis()
+	}
+	ps.expect(golex.TokRBrace, "expected '}'")
+	ss, sc := ps.tr.PushList(stmts[:sCnt])
+	ps.depth--
+	return ps.tr.AddNode(Node{Kind: NKBlock, File: lb.File, Off: lb.Off, A: ss, B: sc})
+}
+
+func (ps *Parser) parseStmtInto(out []u32, cnt *usize) decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return
+	}
+	ps.depth++
+	k := ps.cur().Kind
+	if k == golex.TokVar {
+		ps.parseVarDecl(out, cnt)
+		ps.depth--
+		return
+	}
+	if k == golex.TokConst {
+		ps.parseConstDecl(out, cnt)
+		ps.depth--
+		return
+	}
+	if k == golex.TokType {
+		ps.parseTypeDecl(out, cnt)
+		ps.depth--
+		return
+	}
+	st := ps.parseSingleStmt()
+	if st != 0 && *cnt < len(out) {
+		out[*cnt] = st
+		*cnt++
+	}
+	ps.depth--
+}
+
+func isAssignOp(k u8) bool {
+	return k == golex.TokAssign || k == golex.TokPlusEq || k == golex.TokMinusEq ||
+		k == golex.TokStarEq || k == golex.TokSlashEq || k == golex.TokPercentEq ||
+		k == golex.TokAmpEq || k == golex.TokPipeEq || k == golex.TokCaretEq ||
+		k == golex.TokShlEq || k == golex.TokShrEq || k == golex.TokAmpCarEq
+}
+
+func (ps *Parser) parseSimpleStmt() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.cur()
+	var lhs [16]u32
+	lhs[0] = ps.parseExpr(1)
+	lCnt := usize(1)
+	for step := usize(0); step < 15 && ps.eat(golex.TokComma); step++ {
+		lhs[lCnt] = ps.parseExpr(1)
+		lCnt++
+	}
+	k := ps.cur().Kind
+	if k == golex.TokDefine {
+		ps.adv()
+		var rhs [16]u32
+		rhs[0] = ps.parseExpr(1)
+		rCnt := usize(1)
+		for step := usize(0); step < 15 && ps.eat(golex.TokComma); step++ {
+			rhs[rCnt] = ps.parseExpr(1)
+			rCnt++
+		}
+		ls, lc := ps.tr.PushList(lhs[:lCnt])
+		rs, rc := ps.tr.PushList(rhs[:rCnt])
+		ps.depth--
+		return ps.tr.AddNode(Node{Kind: NKShortDecl, File: t.File, Off: t.Off, A: ls, B: lc, C: rs, D: rc})
+	}
+	if isAssignOp(k) {
+		ps.adv()
+		var rhs [16]u32
+		rhs[0] = ps.parseExpr(1)
+		rCnt := usize(1)
+		for step := usize(0); step < 15 && ps.eat(golex.TokComma); step++ {
+			rhs[rCnt] = ps.parseExpr(1)
+			rCnt++
+		}
+		ls, lc := ps.tr.PushList(lhs[:lCnt])
+		rs, rc := ps.tr.PushList(rhs[:rCnt])
+		ps.depth--
+		return ps.tr.AddNode(Node{Kind: NKAssign, Op: k, File: t.File, Off: t.Off, A: ls, B: lc, C: rs, D: rc})
+	}
+	if k == golex.TokInc || k == golex.TokDec {
+		ps.adv()
+		ps.depth--
+		return ps.tr.AddNode(Node{Kind: NKIncDec, Op: k, File: t.File, Off: t.Off, A: lhs[0]})
+	}
+	ps.depth--
+	return ps.tr.AddNode(Node{Kind: NKExprStmt, File: t.File, Off: t.Off, A: lhs[0]})
+}
+
+func (ps *Parser) parseSingleStmt() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.cur()
+	var res u32 = 0
+	if t.Kind == golex.TokLBrace {
+		res = ps.parseBlock()
+	} else if t.Kind == golex.TokReturn {
+		ps.adv()
+		var vals [16]u32
+		vCnt := usize(0)
+		nk := ps.cur().Kind
+		if nk != golex.TokSemi && nk != golex.TokRBrace && nk != golex.TokEOF {
+			vals[0] = ps.parseExpr(1)
+			vCnt = 1
+			for step := usize(0); step < 15 && ps.eat(golex.TokComma); step++ {
+				vals[vCnt] = ps.parseExpr(1)
+				vCnt++
+			}
+		}
+		vs, vc := ps.tr.PushList(vals[:vCnt])
+		res = ps.tr.AddNode(Node{Kind: NKReturn, File: t.File, Off: t.Off, A: vs, B: vc})
+	} else if t.Kind == golex.TokIf {
+		res = ps.parseIfStmt()
+	} else if t.Kind == golex.TokFor {
+		res = ps.parseForStmt()
+	} else if t.Kind == golex.TokSwitch {
+		res = ps.parseSwitchStmt()
+	} else if t.Kind == golex.TokBreak {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKBreak, File: t.File, Off: t.Off})
+	} else if t.Kind == golex.TokContinue {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKContinue, File: t.File, Off: t.Off})
+	} else if t.Kind == golex.TokDefer {
+		ps.adv()
+		ce := ps.parseExpr(1)
+		res = ps.tr.AddNode(Node{Kind: NKDefer, File: t.File, Off: t.Off, A: ce})
+	} else if t.Kind == golex.TokGo {
+		ps.adv()
+		ce := ps.parseExpr(1)
+		res = ps.tr.AddNode(Node{Kind: NKGo, File: t.File, Off: t.Off, A: ce})
+	} else {
+		res = ps.parseSimpleStmt()
+	}
+	ps.depth--
+	return res
+}
+
+func (ps *Parser) parseIfStmt() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.adv() // if
+	prevNo := ps.noCompLit
+	ps.noCompLit = true
+	var initStmt u32 = 0
+	first := ps.parseSimpleStmt()
+	var cond u32 = 0
+	if ps.eat(golex.TokSemi) {
+		initStmt = first
+		cond = ps.parseExpr(1)
+	} else if ps.tr.Nodes[first].Kind == NKExprStmt {
+		cond = ps.tr.Nodes[first].A
+	} else {
+		cond = first
+	}
+	ps.noCompLit = prevNo
+	thenBlk := ps.parseBlock()
+	var elseNode u32 = 0
+	if ps.eat(golex.TokElse) {
+		if ps.cur().Kind == golex.TokIf {
+			elseNode = ps.parseIfStmt()
+		} else {
+			elseNode = ps.parseBlock()
+		}
+	}
+	ps.depth--
+	return ps.tr.AddNode(Node{Kind: NKIf, File: t.File, Off: t.Off, A: initStmt, B: cond, C: thenBlk, D: elseNode})
+}
+
+func (ps *Parser) parseForStmt() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.adv() // for
+	if ps.cur().Kind == golex.TokLBrace {
+		blk := ps.parseBlock()
+		ps.depth--
+		return ps.tr.AddNode(Node{Kind: NKFor, File: t.File, Off: t.Off, D: blk})
+	}
+	prevNo := ps.noCompLit
+	ps.noCompLit = true
+
+	// `for range expr {`
+	if ps.eat(golex.TokRange) {
+		iterE := ps.parseExpr(1)
+		ps.noCompLit = prevNo
+		blk := ps.parseBlock()
+		ps.depth--
+		return ps.tr.AddNode(Node{Kind: NKForRange, File: t.File, Off: t.Off, C: iterE, D: blk})
+	}
+
+	// Lookahead for `for k [, v] := range expr` or `for k [, v] = range expr`
+	savePos := ps.pos
+	isRange := false
+	var rKey u32 = 0
+	var rVal u32 = 0
+	var rDef u8 = 0
+	if ps.cur().Kind != golex.TokSemi {
+		e1 := ps.parseExpr(1)
+		var e2 u32 = 0
+		if ps.eat(golex.TokComma) {
+			e2 = ps.parseExpr(1)
+		}
+		if (ps.cur().Kind == golex.TokDefine || ps.cur().Kind == golex.TokAssign) && ps.peek(1).Kind == golex.TokRange {
+			if ps.cur().Kind == golex.TokDefine {
+				rDef = 1
+			}
+			ps.adv() // := or =
+			ps.adv() // range
+			rKey = e1
+			rVal = e2
+			isRange = true
+		} else {
+			ps.pos = savePos
+		}
+	}
+	if isRange {
+		iterE := ps.parseExpr(1)
+		ps.noCompLit = prevNo
+		blk := ps.parseBlock()
+		ps.depth--
+		return ps.tr.AddNode(Node{Kind: NKForRange, Flags: rDef, File: t.File, Off: t.Off, A: rKey, B: rVal, C: iterE, D: blk})
+	}
+
+	var initStmt u32 = 0
+	var cond u32 = 0
+	var postStmt u32 = 0
+	if ps.cur().Kind != golex.TokSemi {
+		first := ps.parseSimpleStmt()
+		if ps.eat(golex.TokSemi) {
+			initStmt = first
+			if ps.cur().Kind != golex.TokSemi {
+				cond = ps.parseExpr(1)
+			}
+			ps.expect(golex.TokSemi, "expected ';' in for header")
+			if ps.cur().Kind != golex.TokLBrace {
+				postStmt = ps.parseSimpleStmt()
+			}
+		} else if ps.tr.Nodes[first].Kind == NKExprStmt {
+			cond = ps.tr.Nodes[first].A
+		} else {
+			cond = first
+		}
+	} else {
+		ps.adv() // ;
+		if ps.cur().Kind != golex.TokSemi {
+			cond = ps.parseExpr(1)
+		}
+		ps.expect(golex.TokSemi, "expected ';' in for header")
+		if ps.cur().Kind != golex.TokLBrace {
+			postStmt = ps.parseSimpleStmt()
+		}
+	}
+	ps.noCompLit = prevNo
+	blk := ps.parseBlock()
+	ps.depth--
+	return ps.tr.AddNode(Node{Kind: NKFor, File: t.File, Off: t.Off, A: initStmt, B: cond, C: postStmt, D: blk})
+}
+
+func (ps *Parser) parseSwitchStmt() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.adv() // switch
+	prevNo := ps.noCompLit
+	ps.noCompLit = true
+	var initStmt u32 = 0
+	var tag u32 = 0
+	if ps.cur().Kind != golex.TokLBrace {
+		first := ps.parseSimpleStmt()
+		if ps.eat(golex.TokSemi) {
+			initStmt = first
+			if ps.cur().Kind != golex.TokLBrace {
+				tag = ps.parseExpr(1)
+			}
+		} else if ps.tr.Nodes[first].Kind == NKExprStmt {
+			tag = ps.tr.Nodes[first].A
+		}
+	}
+	ps.noCompLit = prevNo
+	ps.expect(golex.TokLBrace, "expected '{' in switch")
+	var cases [64]u32
+	cCnt := usize(0)
+	for step := u32(0); step < 128 && ps.cur().Kind != golex.TokRBrace && ps.cur().Kind != golex.TokEOF; step++ {
+		ps.skipSemis()
+		ck := ps.cur().Kind
+		if ck == golex.TokRBrace || ck == golex.TokEOF {
+			break
+		}
+		ct := ps.cur()
+		var exprs [16]u32
+		eCnt := usize(0)
+		if ck == golex.TokCase {
+			ps.adv()
+			exprs[0] = ps.parseExpr(1)
+			eCnt = 1
+			for g := usize(0); g < 15 && ps.eat(golex.TokComma); g++ {
+				exprs[eCnt] = ps.parseExpr(1)
+				eCnt++
+			}
+			ps.expect(golex.TokColon, "expected ':' after case")
+		} else if ck == golex.TokDefault {
+			ps.adv()
+			ps.expect(golex.TokColon, "expected ':' after default")
+		} else {
+			ps.p.AddError(ct.File, ct.Off, "expected 'case' or 'default'")
+			ps.adv()
+			continue
+		}
+		var stmts [128]u32
+		sCnt := usize(0)
+		for st := u32(0); st < 256; st++ {
+			ps.skipSemis()
+			nk := ps.cur().Kind
+			if nk == golex.TokCase || nk == golex.TokDefault || nk == golex.TokRBrace || nk == golex.TokEOF {
+				break
+			}
+			ps.parseStmtInto(stmts[:], &sCnt)
+			ps.skipSemis()
+		}
+		es, ec := ps.tr.PushList(exprs[:eCnt])
+		ss, sc := ps.tr.PushList(stmts[:sCnt])
+		if cCnt < len(cases) {
+			cases[cCnt] = ps.tr.AddNode(Node{Kind: NKCase, File: ct.File, Off: ct.Off, A: es, B: ec, C: ss, D: sc})
+			cCnt++
+		}
+	}
+	ps.expect(golex.TokRBrace, "expected '}' after switch")
+	cs, cc := ps.tr.PushList(cases[:cCnt])
+	ps.depth--
+	return ps.tr.AddNode(Node{Kind: NKSwitch, File: t.File, Off: t.Off, A: initStmt, B: tag, C: cs, D: cc})
+}
+
+func binPrec(k u8) u8 {
+	if k == golex.TokOrOr { return 1 }
+	if k == golex.TokAndAnd { return 2 }
+	if k == golex.TokEqEq || k == golex.TokNotEq || k == golex.TokLt || k == golex.TokLe || k == golex.TokGt || k == golex.TokGe { return 3 }
+	if k == golex.TokPlus || k == golex.TokMinus || k == golex.TokPipe || k == golex.TokCaret { return 4 }
+	if k == golex.TokStar || k == golex.TokSlash || k == golex.TokPercent || k == golex.TokShl || k == golex.TokShr || k == golex.TokAmp || k == golex.TokAmpCaret { return 5 }
+	return 0
+}
+
+func (ps *Parser) parseExpr(minPrec u8) u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	lhs := ps.parseUnary()
+	for step := u32(0); step < 256; step++ {
+		op := ps.cur()
+		prec := binPrec(op.Kind)
+		if prec < minPrec {
+			break
+		}
+		ps.adv()
+		rhs := ps.parseExpr(prec + 1)
+		lhs = ps.tr.AddNode(Node{Kind: NKBinary, Op: op.Kind, File: op.File, Off: op.Off, A: lhs, B: rhs})
+	}
+	ps.depth--
+	return lhs
+}
+
+func (ps *Parser) parseUnary() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.cur()
+	if t.Kind == golex.TokPlus || t.Kind == golex.TokMinus || t.Kind == golex.TokBang ||
+		t.Kind == golex.TokCaret || t.Kind == golex.TokStar || t.Kind == golex.TokAmp || t.Kind == golex.TokArrow {
+		ps.adv()
+		sub := ps.parseUnary()
+		ps.depth--
+		return ps.tr.AddNode(Node{Kind: NKUnary, Op: t.Kind, File: t.File, Off: t.Off, A: sub})
+	}
+	res := ps.parsePostfix()
+	ps.depth--
+	return res
+}
+
+func (ps *Parser) parsePrimary() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	t := ps.cur()
+	var res u32 = 0
+	if t.Kind == golex.TokIdent {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKIdent, File: t.File, Off: t.Off, Name: t.Str})
+	} else if t.Kind == golex.TokInt {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKIntLit, File: t.File, Off: t.Off, IntV: t.IntV})
+	} else if t.Kind == golex.TokFloat {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKFloatLit, File: t.File, Off: t.Off, Name: t.Str})
+	} else if t.Kind == golex.TokRune {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKRuneLit, File: t.File, Off: t.Off, IntV: t.IntV})
+	} else if t.Kind == golex.TokString {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKStrLit, File: t.File, Off: t.Off, Name: t.Str})
+	} else if t.Kind == golex.TokLParen {
+		ps.adv()
+		prevNo := ps.noCompLit
+		ps.noCompLit = false
+		res = ps.parseExpr(1)
+		ps.noCompLit = prevNo
+		ps.expect(golex.TokRParen, "expected ')'")
+	} else if t.Kind == golex.TokLBrack || t.Kind == golex.TokMap || t.Kind == golex.TokStruct {
+		// Composite literal with slice/array/map/struct type: `[]int{1, 2, 3}`, `[4]int{...}`
+		ty := ps.parseType()
+		if ps.cur().Kind == golex.TokLBrace {
+			res = ps.parseCompLitBody(ty, t)
+		} else {
+			res = ty
+		}
+	} else if t.Kind == golex.TokFunc {
+		ps.adv()
+		sig := ps.parseFuncSig()
+		blk := ps.parseBlock()
+		res = ps.tr.AddNode(Node{Kind: NKFuncLit, File: t.File, Off: t.Off, A: sig, B: blk})
+	} else {
+		ps.p.AddError(t.File, t.Off, "expected expression")
+		ps.adv()
+	}
+	ps.depth--
+	return res
+}
+
+func (ps *Parser) parseCompLitBody(tyNode u32, startTok golex.Token) u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	ps.expect(golex.TokLBrace, "expected '{' in composite literal")
+	prevNo := ps.noCompLit
+	ps.noCompLit = false
+	var elems [256]u32
+	eCnt := usize(0)
+	for step := u32(0); step < 512 && ps.cur().Kind != golex.TokRBrace && ps.cur().Kind != golex.TokEOF; step++ {
+		ps.skipSemis()
+		if ps.cur().Kind == golex.TokRBrace {
+			break
+		}
+		var el u32 = 0
+		if ps.cur().Kind == golex.TokLBrace {
+			el = ps.parseCompLitBody(0, ps.cur())
+		} else {
+			e1 := ps.parseExpr(1)
+			if ps.eat(golex.TokColon) {
+				var e2 u32 = 0
+				if ps.cur().Kind == golex.TokLBrace {
+					e2 = ps.parseCompLitBody(0, ps.cur())
+				} else {
+					e2 = ps.parseExpr(1)
+				}
+				el = ps.tr.AddNode(Node{Kind: NKKeyVal, File: startTok.File, Off: startTok.Off, A: e1, B: e2})
+			} else {
+				el = e1
+			}
+		}
+		if el != 0 && eCnt < len(elems) {
+			elems[eCnt] = el
+			eCnt++
+		}
+		if !ps.eat(golex.TokComma) {
+			break
+		}
+	}
+	ps.noCompLit = prevNo
+	ps.expect(golex.TokRBrace, "expected '}' after composite literal")
+	es, ec := ps.tr.PushList(elems[:eCnt])
+	ps.depth--
+	return ps.tr.AddNode(Node{Kind: NKCompLit, File: startTok.File, Off: startTok.Off, A: tyNode, B: es, C: ec})
+}
+
+func (ps *Parser) parsePostfix() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.depth >= MaxParseDepth {
+		return 0
+	}
+	ps.depth++
+	expr := ps.parsePrimary()
+	for step := u32(0); step < 128; step++ {
+		t := ps.cur()
+		if t.Kind == golex.TokDot {
+			ps.adv()
+			if ps.eat(golex.TokLParen) {
+				var ty u32 = 0
+				if ps.eat(golex.TokType) {
+					ty = 0
+				} else {
+					ty = ps.parseType()
+				}
+				ps.expect(golex.TokRParen, "expected ')' in type assertion")
+				expr = ps.tr.AddNode(Node{Kind: NKTypeAssert, File: t.File, Off: t.Off, A: expr, B: ty})
+			} else {
+				fld := ps.expect(golex.TokIdent, "expected field or method name")
+				expr = ps.tr.AddNode(Node{Kind: NKSelector, File: t.File, Off: t.Off, A: expr, Name: fld.Str})
+			}
+		} else if t.Kind == golex.TokLParen {
+			ps.adv()
+			prevNo := ps.noCompLit
+			ps.noCompLit = false
+			var args [32]u32
+			aCnt := usize(0)
+			var flags u8 = 0
+			// Special handling for Go's `make(T, ...)` and `new(T)` where arg0 is a type!
+			isTypeArg0 := false
+			if ps.tr.Nodes[expr].Kind == NKIdent {
+				nm := ps.p.StrSlice(ps.tr.Nodes[expr].Name)
+				if gopool.BytesEqStr(nm, "make") || gopool.BytesEqStr(nm, "new") {
+					isTypeArg0 = true
+				}
+			}
+			for a := usize(0); a < 32 && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; a++ {
+				if a == 0 && isTypeArg0 {
+					args[aCnt] = ps.parseType()
+				} else {
+					args[aCnt] = ps.parseExpr(1)
+				}
+				aCnt++
+				if ps.eat(golex.TokEllipsis) {
+					flags = 1
+				}
+				if !ps.eat(golex.TokComma) {
+					break
+				}
+			}
+			ps.noCompLit = prevNo
+			ps.expect(golex.TokRParen, "expected ')' after arguments")
+			as, ac := ps.tr.PushList(args[:aCnt])
+			expr = ps.tr.AddNode(Node{Kind: NKCall, Flags: flags, File: t.File, Off: t.Off, A: expr, B: as, C: ac})
+		} else if t.Kind == golex.TokLBrack {
+			ps.adv()
+			prevNo := ps.noCompLit
+			ps.noCompLit = false
+			var low u32 = 0
+			isSlice := false
+			if ps.cur().Kind == golex.TokColon {
+				isSlice = true
+			} else {
+				low = ps.parseExpr(1)
+				if ps.cur().Kind == golex.TokColon {
+					isSlice = true
+				}
+			}
+			if isSlice {
+				ps.adv() // :
+				var hi u32 = 0
+				var mx u32 = 0
+				if ps.cur().Kind != golex.TokRBrack && ps.cur().Kind != golex.TokColon {
+					hi = ps.parseExpr(1)
+				}
+				if ps.eat(golex.TokColon) {
+					mx = ps.parseExpr(1)
+				}
+				ps.noCompLit = prevNo
+				ps.expect(golex.TokRBrack, "expected ']' in slice expression")
+				expr = ps.tr.AddNode(Node{Kind: NKSliceExpr, File: t.File, Off: t.Off, A: expr, B: low, C: hi, D: mx})
+			} else {
+				ps.noCompLit = prevNo
+				ps.expect(golex.TokRBrack, "expected ']' in index expression")
+				expr = ps.tr.AddNode(Node{Kind: NKIndex, File: t.File, Off: t.Off, A: expr, B: low})
+			}
+		} else if t.Kind == golex.TokLBrace && !ps.noCompLit && (ps.tr.Nodes[expr].Kind == NKIdent || ps.tr.Nodes[expr].Kind == NKSelector) {
+			expr = ps.parseCompLitBody(expr, t)
+		} else {
+			break
+		}
+	}
+	ps.depth--
+	return expr
+}

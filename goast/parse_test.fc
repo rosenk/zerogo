@@ -1,0 +1,45 @@
+package goast
+
+import (
+	"std/testing"
+	"github.com/zerogo-lang/zerogo/gopool"
+	"github.com/zerogo-lang/zerogo/golex"
+)
+
+var testPool gopool.Pool
+var testToks golex.TokenStream
+var testTree Tree
+
+func TestParseRealGoProgram(t *testing.T) {
+	testPool.Reset()
+	testTree.Reset()
+	src := "package main\n" +
+		"import \"fmt\"\n" +
+		"type Point struct { X, Y int }\n" +
+		"func (p *Point) Move(dx, dy int) {\n" +
+		"  p.X += dx\n" +
+		"  p.Y += dy\n" +
+		"}\n" +
+		"func fib(n int) int {\n" +
+		"  if n <= 1 { return n }\n" +
+		"  return fib(n-1) + fib(n-2)\n" +
+		"}\n" +
+		"func main() {\n" +
+		"  p := Point{X: 1, Y: 2}\n" +
+		"  p.Move(3, 4)\n" +
+		"  s := []int{5, 2, 8, 1}\n" +
+		"  for i, v := range s {\n" +
+		"    fmt.Printf(\"%d:%d \", i, v)\n" +
+		"  }\n" +
+		"  fmt.Println(fib(10), p.X+p.Y)\n" +
+		"}\n"
+	fid, ok := testPool.AddFile(const []byte("test.go"), const []byte(src))
+	t.Assert(ok, "AddFile ok")
+	golex.Lex(&testPool, fid, &testToks)
+	t.Assert(!testPool.HasErrors(), "zero lex errors")
+	root := ParseFile(&testPool, &testToks, &testTree, fid)
+	t.Assert(!testPool.HasErrors(), "zero parse errors")
+	t.Assert(root != 0, "valid root NKFile")
+	t.AssertEqUint(u64(testTree.Nodes[root].Kind), u64(NKFile), "root is NKFile")
+	t.AssertEqUint(u64(testTree.Nodes[root].B), 5, "1 import + 1 struct + 3 funcs = 5 top-level items")
+}
