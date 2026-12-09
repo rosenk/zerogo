@@ -10,6 +10,15 @@ const (
 	SYS_LSEEK         uintptr = 8
 	SYS_NANOSLEEP     uintptr = 35
 	SYS_GETPID        uintptr = 39
+	SYS_SOCKET        uintptr = 41
+	SYS_CONNECT       uintptr = 42
+	SYS_ACCEPT        uintptr = 43
+	SYS_SHUTDOWN      uintptr = 48
+	SYS_BIND          uintptr = 49
+	SYS_LISTEN        uintptr = 50
+	SYS_GETSOCKNAME   uintptr = 51
+	SYS_GETPEERNAME   uintptr = 52
+	SYS_SETSOCKOPT    uintptr = 54
 	SYS_EXIT          uintptr = 60
 	SYS_GETCWD        uintptr = 79
 	SYS_MKDIR         uintptr = 83
@@ -18,6 +27,18 @@ const (
 	SYS_CLOCK_GETTIME uintptr = 228
 	SYS_EXIT_GROUP    uintptr = 231
 	SYS_OPENAT        uintptr = 257
+	SYS_ACCEPT4       uintptr = 288
+
+	// Socket constants (Linux x86-64)
+	AF_INET      int = 2
+	SOCK_STREAM  int = 1
+	SOCK_DGRAM   int = 2
+	SOCK_CLOEXEC int = 0x80000
+	SOL_SOCKET   int = 1
+	SO_REUSEADDR int = 2
+	SHUT_RD      int = 0
+	SHUT_WR      int = 1
+	SHUT_RDWR    int = 2
 
 	// Open flags (Linux)
 	O_RDONLY int = 0x0
@@ -45,9 +66,13 @@ const (
 	ENOTDIR Errno = 20
 	EISDIR  Errno = 21
 	EINVAL  Errno = 22
-	ENOSPC  Errno = 28
-	EROFS   Errno = 30
-	EPIPE   Errno = 32
+	ENOSPC       Errno = 28
+	EROFS        Errno = 30
+	EPIPE        Errno = 32
+	EADDRINUSE   Errno = 98
+	ECONNRESET   Errno = 104
+	ETIMEDOUT    Errno = 110
+	ECONNREFUSED Errno = 111
 )
 
 // Errno is an unsigned integer describing a Linux system call error condition.
@@ -87,6 +112,14 @@ func (e Errno) Error() string {
 		return "read-only file system"
 	case EPIPE:
 		return "broken pipe"
+	case EADDRINUSE:
+		return "address already in use"
+	case ECONNRESET:
+		return "connection reset by peer"
+	case ETIMEDOUT:
+		return "connection timed out"
+	case ECONNREFUSED:
+		return "connection refused"
 	}
 	return "syscall error"
 }
@@ -265,6 +298,126 @@ func Nanosleep(sec int64, nsec int64) error {
 	putLeI64(req[0:8], sec)
 	putLeI64(req[8:16], nsec)
 	_, _, e1 := rawSyscall6(SYS_NANOSLEEP, slicePtr(req[:]), 0, 0, 0, 0, 0)
+	if e1 != 0 {
+		return e1
+	}
+	return nil
+}
+
+func encodeSockaddrInet4(ip [4]byte, port int) [16]byte {
+	var sa [16]byte
+	sa[0] = byte(AF_INET)
+	sa[1] = 0
+	sa[2] = byte(port >> 8)
+	sa[3] = byte(port)
+	sa[4] = ip[0]
+	sa[5] = ip[1]
+	sa[6] = ip[2]
+	sa[7] = ip[3]
+	return sa
+}
+
+func decodeSockaddrInet4(sa []byte) ([4]byte, int) {
+	var ip [4]byte
+	if len(sa) < 8 {
+		return ip, 0
+	}
+	port := (int(sa[2]) << 8) | int(sa[3])
+	ip[0] = sa[4]
+	ip[1] = sa[5]
+	ip[2] = sa[6]
+	ip[3] = sa[7]
+	return ip, port
+}
+
+func Socket(domain, typ, proto int) (int, error) {
+	r1, _, e1 := rawSyscall6(SYS_SOCKET, uintptr(domain), uintptr(typ), uintptr(proto), 0, 0, 0)
+	if e1 != 0 {
+		return -1, e1
+	}
+	return int(r1), nil
+}
+
+func SetsockoptInt(fd, level, opt, value int) error {
+	var v [4]byte
+	v[0] = byte(value)
+	v[1] = byte(value >> 8)
+	v[2] = byte(value >> 16)
+	v[3] = byte(value >> 24)
+	_, _, e1 := rawSyscall6(SYS_SETSOCKOPT, uintptr(fd), uintptr(level), uintptr(opt), slicePtr(v[:]), 4, 0)
+	if e1 != 0 {
+		return e1
+	}
+	return nil
+}
+
+func BindInet4(fd int, ip [4]byte, port int) error {
+	sa := encodeSockaddrInet4(ip, port)
+	_, _, e1 := rawSyscall6(SYS_BIND, uintptr(fd), slicePtr(sa[:]), 16, 0, 0, 0)
+	if e1 != 0 {
+		return e1
+	}
+	return nil
+}
+
+func Listen(fd, backlog int) error {
+	_, _, e1 := rawSyscall6(SYS_LISTEN, uintptr(fd), uintptr(backlog), 0, 0, 0, 0)
+	if e1 != 0 {
+		return e1
+	}
+	return nil
+}
+
+func AcceptInet4(fd int) (int, [4]byte, int, error) {
+	var sa [16]byte
+	var slen [4]byte
+	slen[0] = 16
+	r1, _, e1 := rawSyscall6(SYS_ACCEPT4, uintptr(fd), slicePtr(sa[:]), slicePtr(slen[:]), uintptr(SOCK_CLOEXEC), 0, 0)
+	if e1 != 0 {
+		var zero [4]byte
+		return -1, zero, 0, e1
+	}
+	ip, port := decodeSockaddrInet4(sa[:])
+	return int(r1), ip, port, nil
+}
+
+func ConnectInet4(fd int, ip [4]byte, port int) error {
+	sa := encodeSockaddrInet4(ip, port)
+	_, _, e1 := rawSyscall6(SYS_CONNECT, uintptr(fd), slicePtr(sa[:]), 16, 0, 0, 0)
+	if e1 != 0 {
+		return e1
+	}
+	return nil
+}
+
+func GetsocknameInet4(fd int) ([4]byte, int, error) {
+	var sa [16]byte
+	var slen [4]byte
+	slen[0] = 16
+	_, _, e1 := rawSyscall6(SYS_GETSOCKNAME, uintptr(fd), slicePtr(sa[:]), slicePtr(slen[:]), 0, 0, 0)
+	if e1 != 0 {
+		var zero [4]byte
+		return zero, 0, e1
+	}
+	ip, port := decodeSockaddrInet4(sa[:])
+	return ip, port, nil
+}
+
+func GetpeernameInet4(fd int) ([4]byte, int, error) {
+	var sa [16]byte
+	var slen [4]byte
+	slen[0] = 16
+	_, _, e1 := rawSyscall6(SYS_GETPEERNAME, uintptr(fd), slicePtr(sa[:]), slicePtr(slen[:]), 0, 0, 0)
+	if e1 != 0 {
+		var zero [4]byte
+		return zero, 0, e1
+	}
+	ip, port := decodeSockaddrInet4(sa[:])
+	return ip, port, nil
+}
+
+func Shutdown(fd, how int) error {
+	_, _, e1 := rawSyscall6(SYS_SHUTDOWN, uintptr(fd), uintptr(how), 0, 0, 0, 0)
 	if e1 != 0 {
 		return e1
 	}

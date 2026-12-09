@@ -105,7 +105,7 @@ func TestPathSensitiveLeaksDoubleCloseAndAliasRace(t *testing.T) {
 	//    (Syntactic checker misses this; MIR CFG linear tracker catches it!)
 	leakSrc := `package main
 type Conn struct { fd int }
-func (c *Conn) Close() {}
+func (c *Conn) Close() { c.fd = -1 }
 func badBranch(ok bool) {
 	c := &Conn{fd: 1}
 	if ok {
@@ -120,7 +120,7 @@ func main() { badBranch(false) }
 	// 2. Closed on BOTH branches -> 0 leaks!
 	goodSrc := `package main
 type Conn struct { fd int }
-func (c *Conn) Close() {}
+func (c *Conn) Close() { c.fd = -1 }
 func goodBranch(ok bool) {
 	c := &Conn{fd: 1}
 	if ok {
@@ -138,7 +138,7 @@ func main() { goodBranch(true) }
 	// 3. Double-close bug (ZGO-E005)
 	dblSrc := `package main
 type Conn struct { fd int }
-func (c *Conn) Close() {}
+func (c *Conn) Close() { c.fd = -1 }
 func main() {
 	c := &Conn{fd: 1}
 	c.Close()
@@ -454,6 +454,41 @@ func main() {
 	t.Assert(diagHas("ZGO-E001"), "diagnostic contains ZGO-E001")
 	t.Assert(diagHas("ZGO-E005"), "diagnostic contains ZGO-E005")
 
+	// 1b. Principle-based 1-way consuming resource inference (ZERO hardcoded "Close" method name!)
+	//     Tests both sentinel invalidation (`Dispose() { h.fd = -1 }`) and guarded 1-way flag (`Release()`).
+	customDisposeBad := `package main
+type RawHandle struct { fd int }
+func (h *RawHandle) Dispose() { h.fd = -1 }
+type Disposable interface { Dispose() }
+func openRaw() Disposable { return &RawHandle{fd: 7} }
+func leakIface(fast bool) {
+	d := openRaw()
+	if fast {
+		return
+	}
+	d.Dispose()
+}
+func doubleDispose() {
+	h := &RawHandle{fd: 9}
+	h.Dispose()
+	h.Dispose()
+}
+func okDispose() {
+	h := &RawHandle{fd: 5}
+	defer h.Dispose()
+	_ = h.fd
+}
+func main() {
+	leakIface(true)
+	doubleDispose()
+	okDispose()
+}
+`
+	analyzeSrc(customDisposeBad, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(tm.LinearResTypes >= 2, "inferred *RawHandle and Disposable interface as linear without any 'Close' name")
+	t.Assert(tm.PathLeakCount >= 1, "inferred Disposable interface caught branch leak [ZGO-E001]")
+	t.Assert(tm.DoubleCloseCount >= 1, "inferred Dispose() caught double-release [ZGO-E005]")
+
 	// 2. CFG Loop Progress (ZGO-E006) & Call-Graph Unconditional Mutual Recursion (ZGO-E007)
 	badLoops := `package main
 func spin() {
@@ -524,4 +559,44 @@ func main() {
 	t.Assert(diagHas("ZGO-E009"), "diagnostic contains ZGO-E009")
 	t.Assert(diagHas("ZGO-W006"), "diagnostic contains ZGO-W006 unreachable code")
 	t.Assert(diagHas("ZGO-W007"), "diagnostic contains ZGO-W007 redundant self-op (skipping float64 NaN)")
+}
+
+func TestGo127NewExprPtrArraySliceAndMultiRetBox(t *testing.T) {
+	src := `package main
+type Runner interface { Run() int }
+type Impl struct { N int }
+func (i *Impl) Run() int { return i.N }
+func makeConcrete(n int) (*Impl, error) {
+	return &Impl{N: n}, nil
+}
+func makeRunner(n int) (Runner, error) {
+	return makeConcrete(n)
+}
+func ptrArr(b []byte) int {
+	p := (*[4]byte)(b)
+	s := p[len(p)-2:]
+	return len(s)
+}
+func main() {
+	r, err := makeRunner(42)
+	if err != nil {
+		return
+	}
+	v := new(r.Run())
+	msg := "hi"
+	msg += "!"
+	buf := []byte{1, 2, 3, 4}
+	_ = *v + len(msg) + ptrArr(buf)
+}
+`
+	analyzeSrc(src, gomir.AnalyzeOpts{NoHeap: false})
+	t.Assert(!tp.HasErrors(), "Go 1.27 new(expr) + (*[N]T)(slice) + len(*[N]T) + string += + multi-ret iface box check cleanly")
+	hasConcat := false
+	hasBox := false
+	for ii := u32(0); ii < tm.InstCount; ii++ {
+		if tm.Insts[ii].Op == gomir.OpStrConcat { hasConcat = true }
+		if tm.Insts[ii].Op == gomir.OpIfaceBox { hasBox = true }
+	}
+	t.Assert(hasConcat, "string += lowered to OpStrConcat")
+	t.Assert(hasBox, "forwarding multi-return call boxed concrete return into interface")
 }

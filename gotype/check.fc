@@ -41,12 +41,6 @@ type Checker struct {
 	bceSliceSym [8]u32
 	bceDepth    usize
 
-	// ZeroGo ZGO-E001: Linear-style resource leak tracking for types with Close()
-	resSyms      [32]u32
-	resClosed    [32]bool
-	resNode      [32]u32
-	resCount     usize
-	closeNameStr u32
 	inGoroutine  bool
 	inCallCallee bool
 	curPkgID     u32
@@ -160,7 +154,6 @@ func (c *Checker) seedUniverse() {
 	c.bindBuiltin("clear", BiClear)
 	c.bindBuiltin("min", BiMin)
 	c.bindBuiltin("max", BiMax)
-	c.closeNameStr = c.p.InternStr("Close")
 	c.univEnd = c.scopeCount
 }
 
@@ -343,7 +336,43 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		}
 	}
 
-	// Pass 2: Resolve type definitions & constants across all files
+	// Pass 1b: Resolve package-level constants across all files BEFORE Pass 2 type layouts
+	// (e.g. `[literalCount + offsetCodeCount + 1]uint8` referencing a const from another file!).
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fileNode := fileNodes[fi]
+		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fileNode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKConstDecl {
+				c.curIota = i64(nd.IntV)
+				var cty u32 = TYUntypedInt
+				if nd.A != 0 {
+					cty = c.resolveType(nd.A)
+				}
+				var cv i64 = 0
+				if nd.B != 0 {
+					et := c.checkExpr(nd.B)
+					if cty == TYUntypedInt {
+						cty = et
+					}
+					if env.NodeIsConst[nd.B] {
+						cv = env.NodeConstVal[nd.B]
+					}
+				}
+				sid := env.AddSym(Sym{Kind: SymConst, Name: nd.Name, TypeID: cty, DeclNode: nid, ConstVal: cv, PkgID: u16(pkgID)})
+				env.NodeSym[nid] = sid
+				env.NodeType[nid] = cty
+				c.bind(nd.Name, sid)
+				c.exportSym(pkgID, nd.Name, sid)
+			}
+		}
+	}
+
+	// Pass 2: Resolve type definitions across all files
 	for fi := usize(0); fi < len(fileNodes); fi++ {
 		fileNode := fileNodes[fi]
 		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
@@ -369,27 +398,6 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 					env.Types[tid].Size = env.SizeOf(under)
 					env.Types[tid].Align = u16(env.AlignOf(under))
 				}
-			} else if nd.Kind == goast.NKConstDecl {
-				c.curIota = i64(nd.IntV)
-				var cty u32 = TYUntypedInt
-				if nd.A != 0 {
-					cty = c.resolveType(nd.A)
-				}
-				var cv i64 = 0
-				if nd.B != 0 {
-					et := c.checkExpr(nd.B)
-					if cty == TYUntypedInt {
-						cty = et
-					}
-					if env.NodeIsConst[nd.B] {
-						cv = env.NodeConstVal[nd.B]
-					}
-				}
-				sid := env.AddSym(Sym{Kind: SymConst, Name: nd.Name, TypeID: cty, DeclNode: nid, ConstVal: cv, PkgID: u16(pkgID)})
-				env.NodeSym[nid] = sid
-				env.NodeType[nid] = cty
-				c.bind(nd.Name, sid)
-				c.exportSym(pkgID, nd.Name, sid)
 			}
 		}
 	}
@@ -808,26 +816,6 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 	return res
 }
 
-func (c *Checker) trackResource(sym u32, ty u32, nid u32) {
-	if sym == 0 || ty == 0 || c.resCount >= len(c.resSyms) {
-		return
-	}
-	if c.env.LookupMethod(ty, c.closeNameStr) != 0 {
-		c.resSyms[c.resCount] = sym
-		c.resClosed[c.resCount] = false
-		c.resNode[c.resCount] = nid
-		c.resCount++
-	}
-}
-
-func (c *Checker) markResourceClosed(sym u32) {
-	for i := usize(0); i < c.resCount; i++ {
-		if c.resSyms[i] == sym {
-			c.resClosed[i] = true
-		}
-	}
-}
-
 func (c *Checker) checkIfaceFlow(targetTy u32, srcTy u32, file u16, off u32) {
 	if targetTy == 0 || srcTy == 0 || !c.env.IsIface(targetTy) {
 		return
@@ -857,7 +845,6 @@ func (c *Checker) checkFuncBody(fnNode u32) decreases(MaxCheckDepth - c.depth) {
 	c.curRetStart = sigT.C
 	c.curRetCount = sigT.D
 	c.bceDepth = 0
-	c.resCount = 0
 	c.inGoroutine = false
 	c.pushScope()
 
@@ -894,14 +881,6 @@ func (c *Checker) checkFuncBody(fnNode u32) decreases(MaxCheckDepth - c.depth) {
 	}
 
 	c.checkBlockStmts(fn.C)
-	// ZGO-E001: Catch unclosed Close()-implementing resources (official `go build` silently leaks these!)
-	for i := usize(0); i < c.resCount; i++ {
-		if !c.resClosed[i] {
-			rn := c.tr.Nodes[c.resNode[i]]
-			c.env.LeakCount++
-			c.p.AddError(rn.File, rn.Off, "[ZGO-E001] unclosed resource (implements Close() but never closed or returned)")
-		}
-	}
 	c.popScope()
 	c.depth--
 }
@@ -962,9 +941,6 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 		c.env.NodeSym[sn] = sid
 		c.env.NodeType[sn] = vt
 		c.bind(n.Name, sid)
-		if n.D != 0 {
-			c.trackResource(sid, vt, sn)
-		}
 	} else if n.Kind == goast.NKConstDecl {
 		c.curIota = i64(n.IntV)
 		var cty u32 = TYUntypedInt
@@ -1041,7 +1017,6 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 					c.env.NodeSym[lhsID] = sid
 					c.env.NodeType[lhsID] = vt
 					c.bind(ln.Name, sid)
-					c.trackResource(sid, vt, lhsID)
 				}
 			}
 		}
@@ -1134,16 +1109,9 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 			if k < c.curRetCount {
 				c.checkIfaceFlow(c.env.TypeList[c.curRetStart+k], rt, c.tr.Nodes[rv].File, c.tr.Nodes[rv].Off)
 			}
-			// Returning a Close()-able resource transfers ownership to caller (discharges ZGO-E001!)
 			rn := c.tr.Nodes[rv]
-			if rn.Kind == goast.NKIdent && c.env.NodeSym[rv] != 0 {
-				c.markResourceClosed(c.env.NodeSym[rv])
-			}
 			if rn.Kind == goast.NKUnary && rn.Op == golex.TokAmp {
 				c.promoteToRegion(rv)
-				if c.tr.Nodes[rn.A].Kind == goast.NKIdent && c.env.NodeSym[rn.A] != 0 {
-					c.markResourceClosed(c.env.NodeSym[rn.A])
-				}
 			} else if rn.Kind == goast.NKCall && c.env.NodeAllocTier[rv] == Tier0Stack {
 				c.promoteToRegion(rv)
 			}
@@ -1651,9 +1619,6 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				} else if mSig, okI := c.env.LookupIfaceMethod(bt, n.Name); okI {
 					c.env.NodeIfaceMeth[en] = n.Name
 					res = mSig
-					if n.Name == c.closeNameStr && c.tr.Nodes[n.A].Kind == goast.NKIdent && c.env.NodeSym[n.A] != 0 {
-						c.markResourceClosed(c.env.NodeSym[n.A])
-					}
 					if !isCallee {
 						// Interface method value (`fn := r.Read`)
 						_ = c.synthesizeMethodWrapper(en, 0, n.Name, c.env.DefaultType(bt), mSig, false)
@@ -1663,9 +1628,6 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					if ms != 0 {
 						c.env.NodeSym[en] = ms
 						res = c.env.Syms[ms].TypeID
-						if n.Name == c.closeNameStr && c.tr.Nodes[n.A].Kind == goast.NKIdent && c.env.NodeSym[n.A] != 0 {
-							c.markResourceClosed(c.env.NodeSym[n.A])
-						}
 						if !isCallee {
 							// Concrete method value (`fn := obj.Method`)
 							mDecl := c.tr.Nodes[c.env.Syms[ms].DeclNode]
@@ -1858,6 +1820,12 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 		if n.C != 0 { _ = c.checkExpr(n.C) }
 		if n.D != 0 { _ = c.checkExpr(n.D) }
 		u := c.env.Under(bt)
+		if u != 0 && c.env.Types[u].Kind == TKPtr {
+			pe := c.env.Under(c.env.Types[u].A)
+			if pe != 0 && c.env.Types[pe].Kind == TKArray {
+				u = pe
+			}
+		}
 		if u != 0 && c.env.Types[u].Kind == TKArray {
 			res = c.env.MakeSlice(c.env.Types[u].A)
 		} else {
@@ -1963,17 +1931,22 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			c.env.RecordAlloc(en, n.File, n.Off, ty, Tier1Region, c.curFnSym)
 		}
 	} else if n.Kind == goast.NKCall {
-		// Check pointer type conversion `(*T)(x)` (e.g. `(*uint64)(unsafe.Pointer(&f))`)!
+		// Check pointer type conversion `(*T)(x)` (e.g. `(*uint64)(p)`, `(*[32]byte)(slice)`)!
+		if c.tr.Nodes[n.A].Kind == goast.NKTypePtr && n.C == 1 {
+			_ = c.checkExpr(c.tr.List[n.B])
+			res = c.resolveType(n.A)
+			c.env.NodeType[n.A] = res
+			c.env.NodeType[en] = res
+			c.depth--
+			return res
+		}
 		if c.tr.Nodes[n.A].Kind == goast.NKUnary && c.tr.Nodes[n.A].Op == golex.TokStar && n.C == 1 {
 			inner := c.tr.Nodes[n.A].A
 			var baseTy u32 = 0
-			if c.tr.Nodes[inner].Kind == goast.NKIdent {
-				tsym := c.lookupLocal(c.tr.Nodes[inner].Name)
-				if tsym != 0 && c.env.Syms[tsym].Kind == SymType {
-					baseTy = c.env.Syms[tsym].TypeID
-				}
+			if c.isExprTypeNode(inner) {
+				baseTy = c.resolveExprAsType(inner)
 			}
-			if baseTy != 0 {
+			if baseTy != 0 && baseTy != TYInvalid {
 				_ = c.checkExpr(c.tr.List[n.B])
 				res = c.env.MakePtr(baseTy)
 				c.env.NodeType[n.A] = res
@@ -2078,7 +2051,41 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					c.env.RecordAlloc(en, n.File, n.Off, res, Tier1Region, c.curFnSym)
 				} else if bi == BiNew {
 					if n.C >= 1 {
-						elem := c.resolveType(c.tr.List[n.B])
+						argN := c.tr.List[n.B]
+						curN := argN
+						for step := u32(0); step < 4 && curN != 0 && c.tr.Nodes[curN].Kind == goast.NKUnary && c.tr.Nodes[curN].Op == golex.TokStar; step++ {
+							curN = c.tr.Nodes[curN].A
+						}
+						an := c.tr.Nodes[curN]
+						isTypeArg := false
+						if an.Kind == goast.NKTypeName || an.Kind == goast.NKTypePtr || an.Kind == goast.NKTypeSlice ||
+							an.Kind == goast.NKTypeArray || an.Kind == goast.NKTypeMap || an.Kind == goast.NKTypeStruct ||
+							an.Kind == goast.NKTypeIface || an.Kind == goast.NKTypeFunc || an.Kind == goast.NKTypeChan {
+							isTypeArg = true
+						} else if an.Kind == goast.NKIdent {
+							if sid := c.lookupLocal(an.Name); sid != 0 && c.env.Syms[sid].Kind == SymType {
+								isTypeArg = true
+							}
+						} else if an.Kind == goast.NKSelector && an.A != 0 && c.tr.Nodes[an.A].Kind == goast.NKIdent {
+							if psid := c.lookupLocal(c.tr.Nodes[an.A].Name); psid != 0 && c.env.Syms[psid].Kind == SymPkg && c.env.Syms[psid].DeclNode != 0 {
+								if msid := c.env.LookupPkgExport(c.env.Syms[psid].DeclNode, an.Name); msid != 0 && c.env.Syms[msid].Kind == SymType {
+									isTypeArg = true
+								}
+							}
+						} else if an.Kind == goast.NKIndex && an.A != 0 && c.tr.Nodes[an.A].Kind == goast.NKIdent {
+							if sid := c.lookupLocal(c.tr.Nodes[an.A].Name); sid != 0 && c.env.Syms[sid].Kind == SymType {
+								isTypeArg = true
+							}
+						}
+						var elem u32 = TYInvalid
+						if isTypeArg {
+							elem = c.resolveExprAsType(argN)
+							c.env.NodeConstVal[en] = 0
+						} else {
+							// Go 1.26/1.27 `new(expr)`: allocates variable initialized to expr value!
+							elem = c.env.DefaultType(c.checkExpr(argN))
+							c.env.NodeConstVal[en] = 1
+						}
 						res = c.env.MakePtr(elem)
 						c.env.RecordAlloc(en, n.File, n.Off, elem, Tier0Stack, c.curFnSym)
 					}
@@ -2328,6 +2335,11 @@ func (c const *Checker) isExprTypeNode(en u32) bool {
 func (c const *Checker) isExprTypeNodeDepth(en u32, depth u32) bool decreases(8 - depth) {
 	if en == 0 || depth >= 8 { return false }
 	n := c.tr.Nodes[en]
+	if n.Kind == goast.NKTypeName || n.Kind == goast.NKTypePtr || n.Kind == goast.NKTypeSlice ||
+		n.Kind == goast.NKTypeArray || n.Kind == goast.NKTypeMap || n.Kind == goast.NKTypeStruct ||
+		n.Kind == goast.NKTypeIface || n.Kind == goast.NKTypeFunc || n.Kind == goast.NKTypeChan {
+		return true
+	}
 	if n.Kind == goast.NKIdent {
 		sid := c.lookupLocal(n.Name)
 		return sid != 0 && c.env.Syms[sid].Kind == SymType
@@ -2677,7 +2689,6 @@ func (c *Checker) instantiateGenericTypeMethods(genSym u32, instTid u32, tArgs c
 	savedRetCount := c.curRetCount
 	savedPkgID := c.curPkgID
 	savedBceDepth := c.bceDepth
-	savedResCount := c.resCount
 	savedInGo := c.inGoroutine
 	savedFloor := c.scopeFloor
 	savedClDepth := c.closureDepth
@@ -2775,7 +2786,6 @@ func (c *Checker) instantiateGenericTypeMethods(genSym u32, instTid u32, tArgs c
 	c.curRetCount = savedRetCount
 	c.curPkgID = savedPkgID
 	c.bceDepth = savedBceDepth
-	c.resCount = savedResCount
 	c.inGoroutine = savedInGo
 	c.closureDepth = savedClDepth
 	c.monoDepth--
@@ -2834,7 +2844,6 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 	savedRetCount := c.curRetCount
 	savedPkgID := c.curPkgID
 	savedBceDepth := c.bceDepth
-	savedResCount := c.resCount
 	savedInGo := c.inGoroutine
 	savedFloor := c.scopeFloor
 	savedClDepth := c.closureDepth
@@ -2901,7 +2910,6 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 	c.curRetCount = savedRetCount
 	c.curPkgID = savedPkgID
 	c.bceDepth = savedBceDepth
-	c.resCount = savedResCount
 	c.inGoroutine = savedInGo
 	c.closureDepth = savedClDepth
 

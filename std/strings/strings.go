@@ -316,3 +316,19 @@ func IndexAny(s, chars string) int {
 func ContainsAny(s, chars string) bool {
 	return IndexAny(s, chars) >= 0
 }
+
+func Cut(s, sep string) (before, after string, found bool) {
+	if i := Index(s, sep); i >= 0 {
+		return s[:i], s[i+len(sep):], true
+	}
+	return s, "", false
+}
+
+func LastIndexByte(s string, c byte) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}

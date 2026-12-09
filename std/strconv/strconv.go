@@ -136,3 +136,29 @@ func ParseBool(str string) (bool, error) {
 	}
 	return false, ErrSyntax
 }
+
+func Quote(s string) string {
+	const hex = "0123456789abcdef"
+	buf := make([]byte, 0, len(s)+2)
+	buf = append(buf, '"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' {
+			buf = append(buf, '\\', '"')
+		} else if c == '\\' {
+			buf = append(buf, '\\', '\\')
+		} else if c == '\n' {
+			buf = append(buf, '\\', 'n')
+		} else if c == '\r' {
+			buf = append(buf, '\\', 'r')
+		} else if c == '\t' {
+			buf = append(buf, '\\', 't')
+		} else if c < 0x20 || c >= 0x7f {
+			buf = append(buf, '\\', 'x', hex[c>>4], hex[c&0xf])
+		} else {
+			buf = append(buf, c)
+		}
+	}
+	buf = append(buf, '"')
+	return string(buf)
+}

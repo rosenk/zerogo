@@ -159,13 +159,13 @@ func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreas
 			gLoadedImportCnt++
 		}
 
-		var entries [16]gostd.FileEntry
+		var entries [32]gostd.FileEntry
 		cnt := gostd.PackageFiles(impBytes, entries[:])
 		if cnt == 0 {
 			return true
 		}
 		arc := gostd.Archive()
-		var localRoots [16]u32
+		var localRoots [32]u32
 		localCnt := usize(0)
 		var pkgNameStr u32 = 0
 
@@ -583,8 +583,8 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 	n = formatTo(buf[:], "Strict Bug Audit: leaks(ZGO-E001)=%d double-close(ZGO-E005)=%d OOB(ZGO-E002)=%d races(ZGO-E003)=%d | --no-heap: %s\n",
 		u64(gEnv.LeakCount+gMir.PathLeakCount), u64(gMir.DoubleCloseCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount+gMir.AliasRaceCount), noHeapStatus)
 	_ = io.WriteStdout(buf[:n])
-	n = formatTo(buf[:], "Deep Verification: inferred-typestate-pairs=%d hangs(ZGO-E006)=%d inf-rec(ZGO-E007)=%d div-zero(ZGO-E008)=%d nil-deref(ZGO-E009)=%d\n",
-		u64(gMir.TypestatePairs), u64(gMir.HangCount), u64(gMir.InfRecurseCount), u64(gMir.DivZeroCount), u64(gMir.NilDerefCount))
+	n = formatTo(buf[:], "Deep Verification: inferred-linear-res=%d inferred-typestate-pairs=%d hangs(ZGO-E006)=%d inf-rec(ZGO-E007)=%d div-zero(ZGO-E008)=%d nil-deref(ZGO-E009)=%d\n",
+		u64(gMir.LinearResTypes), u64(gMir.TypestatePairs), u64(gMir.HangCount), u64(gMir.InfRecurseCount), u64(gMir.DivZeroCount), u64(gMir.NilDerefCount))
 	_ = io.WriteStdout(buf[:n])
 	return nil
 }
@@ -625,12 +625,12 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.10.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.11.0 — zero-GC native Go compiler & static linter (MIR + Andersen + Linear + BiBOP)\nUsage:\n  zerogo build [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.10.0 (Go 1.27.5 target, deep static verifier + syscall/os/time + go.mod/lint ./... + 54 embedded stdlib pkgs, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.11.0 (Go 1.27.5 target, net TCP + net/url + FIPS-140 aes/gcm/ctr + compress/flate/zlib/gzip + Go 1.27 new(expr) + 66 embedded stdlib pkgs, MIR->x86-64 + Andersen + Linear + BiBOP)\n"))
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "lint") {

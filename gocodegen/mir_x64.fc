@@ -31,11 +31,11 @@ type MirGenCtx struct {
 	//   valConst[v] = true if v is a pure compile-time OpConst (loaded on demand, 0 stack write!)
 	//   valImm[v]   = 64-bit constant value
 	//   valStr[v]   = Pool.StrID if v is OpStrLit (loaded on demand!)
-	valOff   [4096]i32
-	valConst [4096]bool
-	valImm   [4096]i64
-	valStr   [4096]u32
-	valHwReg [4096]u8 // nonzero if MirVal currently lives directly in a callee-saved hw reg!
+	valOff   [16384]i32
+	valConst [16384]bool
+	valImm   [16384]i64
+	valStr   [16384]u32
+	valHwReg [16384]u8 // nonzero if MirVal currently lives directly in a callee-saved hw reg!
 	valBase  u32      // first MirVal ID in current function (for compact indexing `v - valBase`)
 
 	// Saved callee-saved register frame offsets
@@ -128,8 +128,8 @@ func (mc *MirGenCtx) vIdx(v u32) usize {
 		return 0
 	}
 	d := usize(v - mc.valBase)
-	if d >= 4096 {
-		return 4095
+	if d >= 16384 {
+		return 16383
 	}
 	return d
 }
@@ -348,7 +348,7 @@ func (mc *MirGenCtx) emitMirFunc(fi u32) {
 	}
 	if minV == mc.Mir.ValCount { minV = 0 }
 	mc.valBase = minV
-	for i := usize(0); i < 4096; i++ {
+	for i := usize(0); i < 16384; i++ {
 		mc.valOff[i] = 0
 		mc.valConst[i] = false
 		mc.valImm[i] = 0
@@ -1051,6 +1051,9 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 	if op == gomir.OpSliceExpr {
 		bt := ins.Type
 		ub := mc.Env.Under(bt)
+		if ub != 0 && mc.Env.Types[ub].Kind == gotype.TKPtr {
+			ub = mc.Env.Under(mc.Env.Types[ub].A)
+		}
 		var elemSz u32 = 1
 		if ub != 0 && (mc.Env.Types[ub].Kind == gotype.TKSlice || mc.Env.Types[ub].Kind == gotype.TKArray) {
 			elemSz = mc.Env.SizeOf(mc.Env.Types[ub].A)
@@ -2100,7 +2103,11 @@ func (mc *MirGenCtx) emitMirBuiltin(ins gomir.Inst) {
 		at := ins.A
 		if at == 0 { at = mc.Mir.ValType[av] }
 		ua := mc.Env.Under(at)
-		if ua != 0 && mc.Env.Types[ua].Kind == gotype.TKMap {
+		if ua != 0 && mc.Env.Types[ua].Kind == gotype.TKArray {
+			mc.G.movRI64(RAX, u64(mc.Env.Types[ua].B))
+		} else if ua != 0 && mc.Env.Types[ua].Kind == gotype.TKPtr && mc.Env.Types[mc.Env.Under(mc.Env.Types[ua].A)].Kind == gotype.TKArray {
+			mc.G.movRI64(RAX, u64(mc.Env.Types[mc.Env.Under(mc.Env.Types[ua].A)].B))
+		} else if ua != 0 && mc.Env.Types[ua].Kind == gotype.TKMap {
 			mc.loadValScalar(RAX, av)
 			nilLbl := mc.G.newLabel()
 			mc.G.testRR(RAX, RAX)
@@ -2120,7 +2127,16 @@ func (mc *MirGenCtx) emitMirBuiltin(ins gomir.Inst) {
 	}
 	if bi == gotype.BiCap && ins.C == 1 {
 		av := mc.Mir.Args[ins.B]
-		mc.loadValSlice(av)
+		at := ins.A
+		if at == 0 { at = mc.Mir.ValType[av] }
+		ua := mc.Env.Under(at)
+		if ua != 0 && mc.Env.Types[ua].Kind == gotype.TKArray {
+			mc.G.movRI64(RCX, u64(mc.Env.Types[ua].B))
+		} else if ua != 0 && mc.Env.Types[ua].Kind == gotype.TKPtr && mc.Env.Types[mc.Env.Under(mc.Env.Types[ua].A)].Kind == gotype.TKArray {
+			mc.G.movRI64(RCX, u64(mc.Env.Types[mc.Env.Under(mc.Env.Types[ua].A)].B))
+		} else {
+			mc.loadValSlice(av)
+		}
 		off := mc.ensureValSlot(ins.Dst, 8)
 		mc.G.store64(RBP, off, RCX)
 		return

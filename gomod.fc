@@ -3,6 +3,8 @@
 package main with Stdio, FS, Env, Globals
 
 import (
+	"std/bytes"
+	"std/path"
 	"github.com/rosenk/zerogo/gopool"
 )
 
@@ -31,51 +33,18 @@ var gModRepCnt usize
 var gModBuf [65536]byte
 
 func startsWithBytes(s const []byte, pfx const []byte) bool {
-	if len(s) < len(pfx) {
-		return false
-	}
-	for i := usize(0); i < len(pfx); i++ {
-		if s[i] != pfx[i] {
-			return false
-		}
-	}
-	return true
+	return bytes.HasPrefix(s, pfx)
 }
 
-func dirnameOf(path const []byte, out []byte) usize {
-	end := len(path)
-	for end > 1 && path[end-1] == '/' {
-		end--
-	}
-	for end > 0 && path[end-1] != '/' {
-		end--
-	}
-	if end == 0 {
-		out[0] = '.'
-		return 1
-	}
-	if end > 1 && path[end-1] == '/' {
-		end--
-	}
-	return copy(out, path[:end])
+func dirnameOf(p const []byte, out []byte) usize {
+	return path.Dir(out, p)
 }
 
 func joinPath(a const []byte, b const []byte, out []byte) usize {
-	if len(b) > 0 && b[0] == '/' {
-		return copy(out, b)
+	if path.IsAbs(b) {
+		return path.Clean(out, b)
 	}
-	if len(a) == 0 || (len(a) == 1 && a[0] == '.') {
-		return copy(out, b)
-	}
-	p := copy(out, a)
-	if p > 0 && p < len(out) && out[p-1] != '/' {
-		out[p] = '/'
-		p++
-	}
-	if p < len(out) {
-		p += copy(out[p:], b)
-	}
-	return p
+	return path.Join(out, a, b)
 }
 
 func splitFieldsLine(line const []byte, starts []usize, ends []usize) usize {

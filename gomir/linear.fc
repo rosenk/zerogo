@@ -12,12 +12,30 @@ type AnalyzeOpts struct {
 	NoHeap bool // `--no-heap`: reject any non-LIFO heap allocation (Tier2Linear/Tier2RC/Tier3Cycle)
 }
 
-func RunLinearAndChecks(p *gopool.Pool, env *gotype.TypeEnv, m *Program, opts AnalyzeOpts) {
-	closeStr := findInternedStr(p, "Close")
+// LinearRes represents a statically inferred must-release linear resource type.
+// Derived purely from MIR semantics (ZERO hardcoded method or type names!):
+//   1. OS kernel handle lifecycle (transitive OpSyscall SYS_CLOSE / SYS_MUNMAP / SYS_SHMDT)
+//   2. 1-way consuming typestate (0-arg method writing sentinel <0 or guarded 1-way terminal flag)
+//   3. Buffered-flush finalizer (0-arg method conditionally flushing via OpIfaceCall & resetting counter=0)
+//   4. Compositional wrapper & whole-program interface propagation (fixed point)
+type LinearRes struct {
+	TypeID     u32
+	RelNameStr u32
+	RelSym     u32
+	Reason     u8
+}
 
-	// 1. Path-sensitive linear resource tracking (ZGO-E001 leak & ZGO-E005 double-close)
-	for fi := u32(0); fi < m.FuncCount; fi++ {
-		checkFuncResources(p, env, m, fi, closeStr)
+func RunLinearAndChecks(p *gopool.Pool, env *gotype.TypeEnv, m *Program, opts AnalyzeOpts) {
+	// 1. Principle-based linear resource inference (ZERO hardcoded method/type names!)
+	var linRes [128]LinearRes
+	linCnt := inferLinearResources(p, env, m, linRes[:])
+	m.LinearResTypes = u32(linCnt)
+
+	// Path-sensitive linear resource tracking (ZGO-E001 leak & ZGO-E005 double-release)
+	if linCnt > 0 {
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			checkFuncResources(p, env, m, fi, linRes[:linCnt])
+		}
 	}
 
 	// 2. Alias-aware goroutine data race check using Andersen points-to sets (ZGO-E003)
@@ -40,16 +58,406 @@ func hasDiagAt(p const *gopool.Pool, file u16, off u32) bool {
 	return false
 }
 
-func symHasClose(env const *gotype.TypeEnv, sid u32, closeStr u32) bool {
-	if sid == 0 || closeStr == 0 {
+func addLinearRes(out []LinearRes, cnt *usize, tid u32, relName u32, relSym u32, reason u8) bool {
+	if tid == 0 || relName == 0 {
 		return false
 	}
-	ty := env.Syms[sid].TypeID
-	if env.LookupMethod(ty, closeStr) != 0 {
-		return true
+	for i := usize(0); i < *cnt; i++ {
+		if out[i].TypeID == tid && out[i].RelNameStr == relName {
+			return false
+		}
 	}
-	if _, ok := env.LookupIfaceMethod(ty, closeStr); ok {
-		return true
+	if *cnt >= len(out) {
+		return false
+	}
+	out[*cnt] = LinearRes{TypeID: tid, RelNameStr: relName, RelSym: relSym, Reason: reason}
+	*cnt++
+	return true
+}
+
+func lookupLinearRes(env const *gotype.TypeEnv, list const []LinearRes, ty u32) (u32, u32, bool) {
+	if ty == 0 {
+		return 0, 0, false
+	}
+	u := env.Under(ty)
+	for i := usize(0); i < len(list); i++ {
+		if list[i].TypeID == ty || (u != 0 && list[i].TypeID == u) {
+			return list[i].RelSym, list[i].RelNameStr, true
+		}
+	}
+	// Also match pointer to a named/underlying struct type in `list`
+	if u != 0 && env.Types[u].Kind == gotype.TKPtr {
+		elem := env.Types[u].A
+		uElem := env.Under(elem)
+		for i := usize(0); i < len(list); i++ {
+			if list[i].TypeID == elem || (uElem != 0 && list[i].TypeID == uElem) {
+				return list[i].RelSym, list[i].RelNameStr, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func isReleaseSyscallTrap(cv i64) bool {
+	// Linux x86-64 resource-releasing syscalls: SYS_close=3, SYS_munmap=11, SYS_shmdt=67
+	return cv == 3 || cv == 11 || cv == 67
+}
+
+func isExportedName(p const *gopool.Pool, strID u32) bool {
+	b := p.StrSlice(strID)
+	return len(b) > 0 && b[0] >= 'A' && b[0] <= 'Z'
+}
+
+func inferLinearResources(p const *gopool.Pool, env const *gotype.TypeEnv, m const *Program, out []LinearRes) usize {
+	cnt := usize(0)
+	if m.FuncCount == 0 {
+		return 0
+	}
+
+	// Collect 2-state acquire/release pairs first so we don't confuse cyclic locks (`Mutex`)
+	// with 1-way consuming resources!
+	var tsPairs [32]TypestatePair
+	tsCnt := inferTypestatePairs(env, m, tsPairs[:])
+
+	// Principle 1: Call-graph fixed point for OS kernel handle release (`OpSyscall` SYS_close/munmap/shmdt)
+	var fnRelOS [MaxFuncs]bool
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == OpSyscall && ins.Aux == 0 && ins.C >= 1 {
+					if cv, ok := findConstInFunc(m, fn, m.Args[ins.B]); ok && isReleaseSyscallTrap(cv) {
+						fnRelOS[fi] = true
+					}
+				}
+			}
+		}
+	}
+	for pass := u32(0); pass < 8; pass++ {
+		changed := false
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			if fnRelOS[fi] {
+				continue
+			}
+			fn := m.Funcs[fi]
+			for rel := u32(0); rel < fn.BlockCount && !fnRelOS[fi]; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == OpCall && ins.A != 0 && usize(ins.A) < gotype.MaxSyms && m.SymToFunc[ins.A] != 0 {
+						cfid := m.SymToFunc[ins.A] - 1
+						if fnRelOS[cfid] {
+							fnRelOS[fi] = true
+							changed = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// Scan all 0-arg methods for Principles 1, 2, and 3!
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.SymID == 0 || fn.IsClosure || fn.AstNode == 0 || fn.BlockCount == 0 || fn.ParamCount != 1 {
+			continue
+		}
+		sym := env.Syms[fn.SymID]
+		if sym.Kind != gotype.SymFunc || (sym.Flags&8) == 0 || sym.RecvType == 0 {
+			continue
+		}
+		sigT := env.Types[sym.TypeID]
+		// Release/finalizer methods are exported, take 0 explicit arguments, and return 0 or 1 result (e.g. `error`)
+		if !isExportedName(p, sym.Name) || sigT.B != 0 || sigT.D > 1 {
+			continue
+		}
+		// Skip methods already belonging to a 2-state acquire/release protocol (e.g. Mutex.Lock/Unlock)
+		is2State := false
+		for ti := usize(0); ti < tsCnt; ti++ {
+			if tsPairs[ti].AcqSym == fn.SymID || tsPairs[ti].RelSym == fn.SymID {
+				is2State = true
+				break
+			}
+		}
+		if is2State {
+			continue
+		}
+
+		recvSym := m.ParamSyms[fn.ParamStart]
+		if recvSym == 0 {
+			continue
+		}
+		recvTy := env.Syms[recvSym].TypeID
+		structTy := env.Under(sym.RecvType)
+		if structTy == 0 || env.Types[structTy].Kind != gotype.TKStruct {
+			continue
+		}
+
+		// Principle 1: Method transitively releases an OS handle via SYS_close / SYS_munmap / SYS_shmdt!
+		if fnRelOS[fi] {
+			_ = addLinearRes(out, &cnt, sym.RecvType, sym.Name, fn.SymID, 1)
+			_ = addLinearRes(out, &cnt, recvTy, sym.Name, fn.SymID, 1)
+			continue
+		}
+
+		// Inspect pointer-receiver method body for Principle 2 (1-way terminal) & Principle 3 (buffered flush)
+		uRecv := env.Under(recvTy)
+		if uRecv == 0 || env.Types[uRecv].Kind != gotype.TKPtr || fn.BlockCount > 24 {
+			continue
+		}
+		hasNegSentinel := false
+		var negSentinelOff u32 = 0
+		hasBranch := false
+		hasIfaceOut := false
+		hasZeroReset := false
+		var zeroResetOff u32 = 0
+		hasGuardedPos := false
+		var guardedPosOff u32 = 0
+		var readFieldOffs [16]u32
+		readCnt := usize(0)
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == OpBranch {
+					hasBranch = true
+				} else if ins.Op == OpIfaceCall {
+					hasIfaceOut = true
+				} else if ins.Op == OpLoad {
+					if fo, ok := findRecvFieldAddr(m, fn, ins.A, recvSym); ok && readCnt < 16 {
+						readFieldOffs[readCnt] = fo
+						readCnt++
+					}
+				} else if ins.Op == OpStore {
+					if fo, ok := findRecvFieldAddr(m, fn, ins.A, recvSym); ok {
+						if cv, isC := findConstInFunc(m, fn, ins.B); isC {
+							if cv < 0 {
+								hasNegSentinel = true
+								negSentinelOff = fo
+							} else if cv == 0 {
+								// Check if this field was also read/guarded in this method
+								for rk := usize(0); rk < readCnt; rk++ {
+									if readFieldOffs[rk] == fo {
+										hasZeroReset = true
+										zeroResetOff = fo
+										break
+									}
+								}
+							} else if cv > 0 {
+								for rk := usize(0); rk < readCnt; rk++ {
+									if readFieldOffs[rk] == fo {
+										hasGuardedPos = true
+										guardedPosOff = fo
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Principle 2a: 1-way negative sentinel invalidation (`r.fd = -1`) where NO other method
+		// on `*S` rewrites `r.fd` (distinguishes destructors from scratch fields like `bufio.Reader.lastByte`!).
+		if hasNegSentinel {
+			otherWrites := false
+			for fi2 := u32(0); fi2 < m.FuncCount && !otherWrites; fi2++ {
+				if fi2 == fi { continue }
+				fn2 := m.Funcs[fi2]
+				if fn2.SymID == 0 || fn2.ParamCount == 0 { continue }
+				s2 := env.Syms[fn2.SymID]
+				if s2.Kind != gotype.SymFunc || (s2.Flags&8) == 0 || env.Under(s2.RecvType) != structTy { continue }
+				rs2 := m.ParamSyms[fn2.ParamStart]
+				for r2 := u32(0); r2 < fn2.BlockCount && !otherWrites; r2++ {
+					b2 := m.Blocks[fn2.BlockStart+r2]
+					for i2 := u32(0); i2 < b2.InstCount; i2++ {
+						in2 := m.Insts[b2.InstStart+i2]
+						if in2.Op == OpStore {
+							if fo2, ok2 := findRecvFieldAddr(m, fn2, in2.A, rs2); ok2 && fo2 == negSentinelOff {
+								otherWrites = true
+								break
+							}
+						}
+					}
+				}
+			}
+			if !otherWrites {
+				_ = addLinearRes(out, &cnt, sym.RecvType, sym.Name, fn.SymID, 2)
+				_ = addLinearRes(out, &cnt, recvTy, sym.Name, fn.SymID, 2)
+				continue
+			}
+		}
+		// Principle 2b: Guarded 1-way monotonic terminal flag (`if r.disposed { return }; r.disposed = true`,
+		// with NO other method mutating `r.disposed` dynamically and NO complementary 0-arg method resetting it to 0)
+		if hasBranch && hasGuardedPos {
+			notTerminal := false
+			for fi2 := u32(0); fi2 < m.FuncCount && !notTerminal; fi2++ {
+				if fi2 == fi { continue }
+				fn2 := m.Funcs[fi2]
+				if fn2.SymID == 0 || fn2.ParamCount == 0 { continue }
+				s2 := env.Syms[fn2.SymID]
+				if s2.Kind != gotype.SymFunc || (s2.Flags&8) == 0 || env.Under(s2.RecvType) != structTy { continue }
+				isZeroArg2 := fn2.ParamCount == 1 && env.Types[s2.TypeID].B == 0
+				rs2 := m.ParamSyms[fn2.ParamStart]
+				for r2 := u32(0); r2 < fn2.BlockCount && !notTerminal; r2++ {
+					b2 := m.Blocks[fn2.BlockStart+r2]
+					for i2 := u32(0); i2 < b2.InstCount; i2++ {
+						in2 := m.Insts[b2.InstStart+i2]
+						if in2.Op == OpStore {
+							if fo2, ok2 := findRecvFieldAddr(m, fn2, in2.A, rs2); ok2 && fo2 == guardedPosOff {
+								cv2, isC2 := findConstInFunc(m, fn2, in2.B)
+								// Dynamic/non-constant mutation (e.g. buffer counter `b.w += n`) or
+								// complementary 0-arg reset (`= 0`) disqualifies a 1-way terminal flag!
+								if !isC2 || (isZeroArg2 && cv2 == 0) {
+									notTerminal = true
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			if !notTerminal {
+				_ = addLinearRes(out, &cnt, sym.RecvType, sym.Name, fn.SymID, 2)
+				_ = addLinearRes(out, &cnt, recvTy, sym.Name, fn.SymID, 2)
+				continue
+			}
+		}
+		// Principle 3: Buffered-flush finalizer (conditional OpIfaceCall output + resets buffered count `r.nbuf = 0`!)
+		if hasBranch && hasIfaceOut && hasZeroReset && sigT.D == 1 {
+			_ = zeroResetOff
+			_ = addLinearRes(out, &cnt, sym.RecvType, sym.Name, fn.SymID, 3)
+			_ = addLinearRes(out, &cnt, recvTy, sym.Name, fn.SymID, 3)
+			continue
+		}
+	}
+
+	// Principle 4: Fixed-point compositional wrapper & interface propagation!
+	for pass := u32(0); pass < 8; pass++ {
+		changed := false
+
+		// 4a. Interface propagation: if a linear concrete type flows into interface I and I declares R, I is linear!
+		for tid := u32(1); tid < env.TypeCount; tid++ {
+			if !env.IsIface(tid) {
+				continue
+			}
+			var impls [32]u32
+			ic := env.GetIfaceImpls(tid, impls[:])
+			for k := usize(0); k < ic; k++ {
+				if _, relNm, ok := lookupLinearRes(env, out[:cnt], impls[k]); ok {
+					if _, hasM := env.LookupIfaceMethod(tid, relNm); hasM {
+						if addLinearRes(out, &cnt, tid, relNm, 0, 5) {
+							changed = true
+						}
+					}
+				}
+			}
+		}
+
+		// 4b. Wrapper structs: if 0-arg method M on W/*W calls a known linear release method, W is linear!
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			fn := m.Funcs[fi]
+			if fn.SymID == 0 || fn.IsClosure || fn.AstNode == 0 || fn.BlockCount == 0 || fn.ParamCount != 1 {
+				continue
+			}
+			sym := env.Syms[fn.SymID]
+			if sym.Kind != gotype.SymFunc || (sym.Flags&8) == 0 || sym.RecvType == 0 {
+				continue
+			}
+			sigT := env.Types[sym.TypeID]
+			if !isExportedName(p, sym.Name) || sigT.B != 0 || sigT.D > 1 {
+				continue
+			}
+			recvSym := m.ParamSyms[fn.ParamStart]
+			if recvSym == 0 {
+				continue
+			}
+			recvTy := env.Syms[recvSym].TypeID
+			if _, _, already := lookupLinearRes(env, out[:cnt], recvTy); already {
+				continue
+			}
+			callsRel := false
+			for rel := u32(0); rel < fn.BlockCount && !callsRel; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == OpCall && ins.A != 0 {
+						for li := usize(0); li < cnt; li++ {
+							if out[li].RelSym != 0 && out[li].RelSym == ins.A {
+								callsRel = true
+								break
+							}
+						}
+					} else if ins.Op == OpIfaceCall && ins.A != 0 && ins.B != 0 {
+						if _, rNm, ok := lookupLinearRes(env, out[:cnt], m.ValType[ins.A]); ok && rNm == ins.B {
+							callsRel = true
+							break
+						}
+					}
+				}
+			}
+			if callsRel {
+				if addLinearRes(out, &cnt, sym.RecvType, sym.Name, fn.SymID, 4) {
+					changed = true
+				}
+				if addLinearRes(out, &cnt, recvTy, sym.Name, fn.SymID, 4) {
+					changed = true
+				}
+			}
+		}
+
+		if !changed {
+			break
+		}
+	}
+
+	return cnt
+}
+
+func symForValInBlk(m const *Program, blk Block, v u32) u32 {
+	cur := v
+	for step := u32(0); step < 6 && cur != 0; step++ {
+		advanced := false
+		for ii := blk.InstCount; ii > 0; ii-- {
+			ins := m.Insts[blk.InstStart+ii-1]
+			if ins.Dst != cur {
+				continue
+			}
+			if ins.Op == OpSymLoad || ins.Op == OpAddrSym {
+				return ins.A
+			}
+			if ins.Op == OpCopy || ins.Op == OpLoad {
+				cur = ins.A
+				advanced = true
+			}
+			break
+		}
+		if !advanced {
+			return 0
+		}
+	}
+	return 0
+}
+
+func instReleasesRes(m const *Program, env const *gotype.TypeEnv, blk Block, ins Inst, resSym u32, relSym u32, relName u32) bool {
+	if ins.Op == OpCall && ins.C >= 1 && ins.A != 0 {
+		if ins.A == relSym || (relName != 0 && env.Syms[ins.A].Name == relName) {
+			if symForValInBlk(m, blk, m.Args[ins.B]) == resSym {
+				return true
+			}
+		}
+	} else if ins.Op == OpIfaceCall && ins.A != 0 && ins.B == relName {
+		if symForValInBlk(m, blk, ins.A) == resSym {
+			return true
+		}
 	}
 	return false
 }
@@ -72,7 +480,25 @@ func isZeroOrGlobalInBlk(m const *Program, env const *gotype.TypeEnv, blk Block,
 			if ins.Op == OpSymLoad && ins.A != 0 && usize(ins.A) < gotype.MaxSyms && (env.Syms[ins.A].Flags&1) != 0 {
 				return true
 			}
-			if ins.Op == OpCopy {
+			if ins.Op == OpLoad {
+				// Borrowing a Close()-able handle from a struct field (`c := z.compressor`)
+				// does not acquire fresh linear ownership; ownership stays with the struct!
+				for jj := u32(0); jj < blk.InstCount; jj++ {
+					d := m.Insts[blk.InstStart+jj]
+					if d.Dst == ins.A && d.Op == OpFieldAddr {
+						return true
+					}
+				}
+			}
+			if ins.Op == OpTypeAssert {
+				// Downcasting an incoming parameter or existing variable (`b, ok := w.(*Writer)`)
+				// creates a borrowed alias view, not a freshly opened linear resource!
+				srcSym := symForValInBlk(m, blk, ins.A)
+				if srcSym != 0 && usize(srcSym) < gotype.MaxSyms && env.Syms[srcSym].Kind == gotype.SymParam {
+					return true
+				}
+			}
+			if ins.Op == OpCopy || ins.Op == OpIfaceBox {
 				cur = ins.A
 				advanced = true
 			}
@@ -130,16 +556,20 @@ func findBranchNilCheck(m const *Program, blk Block, condVal u32) (u32, bool, bo
 	return 0, false, false
 }
 
-func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32, closeStr u32) {
+func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32, linRes const []LinearRes) {
 	fn := m.Funcs[fi]
-	if fn.BlockCount == 0 || closeStr == 0 {
+	if fn.BlockCount == 0 || len(linRes) == 0 {
 		return
 	}
 
-	// Discover up to 32 tracked resource symbols stored in this function,
-	// plus any paired `(res, err) := call(...)` error symbol!
+	// Discover up to 32 tracked inferred-linear resource symbols stored in this function,
+	// plus any paired `(res, err) := call(...)` error symbol or `(res, ok) := x.(T)` bool symbol!
 	var resSyms [32]u32
+	var resRelSym [32]u32
+	var resRelName [32]u32
 	var resErrSym [32]u32
+	var resOkSym [32]u32
+	var resIsAlloc [32]bool
 	var resFile [32]u16
 	var resOff [32]u32
 	resCnt := u32(0)
@@ -148,7 +578,11 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 		blk := m.Blocks[bi]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			ins := m.Insts[blk.InstStart+ii]
-			if ins.Op == OpSymStore && ins.A != 0 && (env.Syms[ins.A].Flags&1) == 0 && symHasClose(env, ins.A, closeStr) {
+			if ins.Op == OpSymStore && ins.A != 0 && (env.Syms[ins.A].Flags&1) == 0 {
+				rSym, rName, isLin := lookupLinearRes(env, linRes, env.Syms[ins.A].TypeID)
+				if !isLin {
+					continue
+				}
 				if isZeroOrGlobalInBlk(m, env, blk, ins.B) {
 					continue
 				}
@@ -163,15 +597,32 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 				}
 				if !found && resCnt < 32 {
 					resSyms[resCnt] = ins.A
+					resRelSym[resCnt] = rSym
+					resRelName[resCnt] = rName
 					resFile[resCnt] = ins.File
 					resOff[resCnt] = ins.Off
 					resCnt++
 				}
-				// Detect Go `(res, err) := call(...)` tuple: next OpSymStore storing `ins.B + 1` of interface/error type!
+				// Check if initialized by local struct allocation `new(T)` / `&T{}` (constructor pattern)
+				if idx < 32 && ins.B != 0 {
+					for jj := u32(0); jj < blk.InstCount; jj++ {
+						d := m.Insts[blk.InstStart+jj]
+						if d.Dst == ins.B && d.Op == OpAlloc {
+							resIsAlloc[idx] = true
+							break
+						}
+					}
+				}
+				// Detect Go `(res, err)` error tuple OR `(res, ok)` comma-ok type-assertion/map tuple!
 				if idx < 32 && ins.B != 0 && ii+1 < blk.InstCount {
 					nxt := m.Insts[blk.InstStart+ii+1]
-					if nxt.Op == OpSymStore && nxt.A != 0 && nxt.B == ins.B+1 && env.IsIface(env.Syms[nxt.A].TypeID) {
-						resErrSym[idx] = nxt.A
+					if nxt.Op == OpSymStore && nxt.A != 0 && nxt.B == ins.B+1 {
+						nt := env.Under(env.Syms[nxt.A].TypeID)
+						if env.IsIface(nt) {
+							resErrSym[idx] = nxt.A
+						} else if nt == gotype.TYBool {
+							resOkSym[idx] = nxt.A
+						}
 					}
 				}
 			}
@@ -249,15 +700,15 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 					}
 				} else if ins.Op == OpDefer && ins.B != 0 {
 					for k := u32(0); k < resCnt; k++ {
-						if resSyms[k] == ins.B {
+						if resSyms[k] == ins.B && (ins.C == 0 || ins.C == resRelName[k]) {
 							bit := u32(1) << k
 							deferSt |= bit
 							openSt &= ^bit
 						}
 					}
-				} else if ins.Op == OpClose && ins.A != 0 {
+				} else if ins.Op == OpCall || ins.Op == OpIfaceCall {
 					for k := u32(0); k < resCnt; k++ {
-						if resSyms[k] == ins.A {
+						if instReleasesRes(m, env, blk, ins, resSyms[k], resRelSym[k], resRelName[k]) {
 							bit := u32(1) << k
 							openSt &= ^bit
 							closedSt |= bit
@@ -287,7 +738,7 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 				}
 			}
 
-			// Edge refinement on OpBranch (`if err != nil` / `if res == nil`)
+			// Edge refinement on OpBranch (`if err != nil`, `if res == nil`, `if ok` / `if !ok`)
 			o0 := openSt
 			o1 := openSt
 			if blk.InstCount > 0 {
@@ -308,6 +759,46 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 									o1 &= ^bit // Succ1 (false branch): err != nil -> open failed!
 								} else {
 									o0 &= ^bit // Succ0 (true branch): err != nil -> open failed!
+								}
+							} else if resOkSym[k] == cSym {
+								if isEqNil {
+									o0 &= ^bit // Succ0 (true branch): ok == false -> assertion failed!
+								} else {
+									o1 &= ^bit // Succ1 (false branch): ok == false -> assertion failed!
+								}
+							}
+						}
+					} else {
+						// Direct boolean branch `if ok { ... }` or `if !ok { ... }`
+						var bSym u32 = 0
+						isNot := false
+						for jj := blk.InstCount; jj > 0; jj-- {
+							d := m.Insts[blk.InstStart+jj-1]
+							if d.Dst == last.A {
+								if d.Op == OpSymLoad && d.A != 0 {
+									bSym = d.A
+								} else if d.Op == OpUn && d.Aux == golex.TokBang {
+									isNot = true
+									for kk := jj - 1; kk > 0; kk-- {
+										d2 := m.Insts[blk.InstStart+kk-1]
+										if d2.Dst == d.A && d2.Op == OpSymLoad && d2.A != 0 {
+											bSym = d2.A
+											break
+										}
+									}
+								}
+								break
+							}
+						}
+						if bSym != 0 {
+							for k := u32(0); k < resCnt; k++ {
+								if resOkSym[k] == bSym {
+									bit := u32(1) << k
+									if isNot {
+										o0 &= ^bit // true branch of `if !ok`
+									} else {
+										o1 &= ^bit // false branch of `if ok`
+									}
 								}
 							}
 						}
@@ -374,19 +865,19 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 				}
 			} else if ins.Op == OpDefer && ins.B != 0 {
 				for k := u32(0); k < resCnt; k++ {
-					if resSyms[k] == ins.B {
+					if resSyms[k] == ins.B && (ins.C == 0 || ins.C == resRelName[k]) {
 						bit := u32(1) << k
 						deferSt |= bit
 						openSt &= ^bit
 					}
 				}
-			} else if ins.Op == OpClose && ins.A != 0 {
+			} else if ins.Op == OpCall || ins.Op == OpIfaceCall {
 				for k := u32(0); k < resCnt; k++ {
-					if resSyms[k] == ins.A {
+					if instReleasesRes(m, env, blk, ins, resSyms[k], resRelSym[k], resRelName[k]) {
 						bit := u32(1) << k
 						if ((closedSt | deferSt) & bit) != 0 {
 							m.DoubleCloseCount++
-							p.AddError(ins.File, ins.Off, "[ZGO-E005] double close: linear resource already closed or deferred on this path")
+							p.AddError(ins.File, ins.Off, "[ZGO-E005] double release: inferred linear resource already released or deferred on this path")
 						}
 						openSt &= ^bit
 						closedSt |= bit
@@ -409,6 +900,15 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 						}
 					}
 				}
+				// Constructor failure path: `z := new(T); if err := z.Reset(...); err != nil { return nil, err }`
+				// Returning `(nil, err)` when `z` was locally allocated via `new(T)`/`&T{}` discharges it!
+				if (ins.Aux&127) == 2 && isZeroOrGlobalInBlk(m, env, blk, r0v) && ins.B != 0 && !isZeroOrGlobalInBlk(m, env, blk, ins.B) {
+					for k := u32(0); k < resCnt; k++ {
+						if resIsAlloc[k] {
+							retMask |= u32(1) << k
+						}
+					}
+				}
 				leaked := openSt & ^deferSt & ^retMask
 				for k := u32(0); k < resCnt; k++ {
 					bit := u32(1) << k
@@ -417,7 +917,7 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 						if !hasDiagAt(p, resFile[k], resOff[k]) {
 							m.PathLeakCount++
 							env.LeakCount++
-							p.AddError(resFile[k], resOff[k], "[ZGO-E001] path-sensitive resource leak: linear resource may exit without Close() on some CFG path")
+							p.AddError(resFile[k], resOff[k], "[ZGO-E001] path-sensitive resource leak: inferred linear resource may exit without release on some CFG path")
 						}
 					}
 				}

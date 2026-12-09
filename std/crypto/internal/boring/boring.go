@@ -4,6 +4,14 @@ import "hash"
 
 const Enabled = false
 
+type aesBlock interface {
+	BlockSize() int
+	Encrypt(dst, src []byte)
+	Decrypt(dst, src []byte)
+}
+
+func NewAESCipher(key []byte) (aesBlock, error) { panic("boringcrypto: not available") }
+
 func NewSHA1() hash.Hash   { panic("boringcrypto: not available") }
 func NewSHA224() hash.Hash { panic("boringcrypto: not available") }
 func NewSHA256() hash.Hash { panic("boringcrypto: not available") }

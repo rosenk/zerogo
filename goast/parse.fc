@@ -1068,11 +1068,11 @@ func (ps *Parser) parseSwitchStmt() u32 decreases(MaxParseDepth - ps.depth) {
 			break
 		}
 		ct := ps.cur()
-		var exprs [16]u32
+		var exprs [64]u32
 		eCnt := usize(0)
 		if ck == golex.TokCase {
 			ps.adv()
-			for g := usize(0); g < 16; g++ {
+			for g := usize(0); g < 64; g++ {
 				if swFlags == 1 {
 					if ps.cur().Kind == golex.TokIdent && gopool.BytesEqStr(ps.p.StrSlice(ps.cur().Str), "nil") {
 						nt := ps.adv()
@@ -1295,12 +1295,17 @@ func (ps *Parser) parsePostfix() u32 decreases(MaxParseDepth - ps.depth) {
 			var args [32]u32
 			aCnt := usize(0)
 			var flags u8 = 0
-			// Special handling for Go's `make(T, ...)` and `new(T)` where arg0 is a type!
+			// Special handling for Go's `make(T, ...)` and Go 1.26+ `new(T | expr)`!
 			isTypeArg0 := false
 			if ps.tr.Nodes[expr].Kind == NKIdent {
 				nm := ps.p.StrSlice(ps.tr.Nodes[expr].Name)
-				if gopool.BytesEqStr(nm, "make") || gopool.BytesEqStr(nm, "new") {
+				if gopool.BytesEqStr(nm, "make") {
 					isTypeArg0 = true
+				} else if gopool.BytesEqStr(nm, "new") {
+					nk := ps.cur().Kind
+					if nk == golex.TokStruct || nk == golex.TokInterface || nk == golex.TokMap || nk == golex.TokChan || nk == golex.TokFunc || nk == golex.TokLBrack {
+						isTypeArg0 = true
+					}
 				}
 			}
 			for a := usize(0); a < 32 && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; a++ {

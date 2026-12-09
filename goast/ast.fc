@@ -3,8 +3,8 @@
 package goast pure
 
 const (
-	MaxNodes   usize = 65536
-	MaxList    usize = 65536
+	MaxNodes   usize = 131072
+	MaxList    usize = 131072
 	MaxParseDepth u32 = 128
 
 	// AST Node Kinds

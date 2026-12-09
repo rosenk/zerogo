@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	MaxCodeBytes usize = 512 * 1024
-	MaxRoBytes   usize = 128 * 1024
-	MaxELFBytes  usize = 1024 * 1024
-	MaxFixups    usize = 16384
-	MaxFuncs     usize = 1024
-	MaxDbgLines  usize = 16384
+	MaxCodeBytes usize = 2 * 1024 * 1024
+	MaxRoBytes   usize = 256 * 1024
+	MaxELFBytes  usize = 3 * 1024 * 1024
+	MaxFixups    usize = 65536
+	MaxLabels    usize = 65536
+	MaxFuncs     usize = 2048
+	MaxDbgLines  usize = 65536
 	MaxGenDepth  u32   = 128
 
 	// x86-64 register encodings
@@ -125,14 +126,14 @@ type CodeGen struct {
 	Fixups     [MaxFixups]Fixup
 	FixupCount usize
 
-	LabelOff   [4096]u32
+	LabelOff   [MaxLabels]u32
 	LabelCount u32
 
 	FuncOff    [gotype.MaxSyms]u32
 	FuncRecs   [MaxFuncs]FuncRecord
 	FuncCount  usize
 	RtOff      [32]u32
-	FuncNames  [16384]byte
+	FuncNames  [65536]byte
 	FuncNameLn usize
 
 	// Local variable frame offsets (negative from %rbp) and BSS global offsets
@@ -240,7 +241,7 @@ func (g *CodeGen) patch8(off usize, v u64) {
 
 func (g *CodeGen) newLabel() u32 {
 	id := g.LabelCount
-	if usize(id) < 4095 {
+	if usize(id)+1 < MaxLabels {
 		g.LabelCount++
 	}
 	g.LabelOff[id] = 0
@@ -248,7 +249,7 @@ func (g *CodeGen) newLabel() u32 {
 }
 
 func (g *CodeGen) bindLabel(id u32) {
-	if usize(id) < 4096 {
+	if usize(id) < MaxLabels {
 		g.LabelOff[id] = u32(g.CodeLen)
 	}
 }

@@ -10,12 +10,12 @@ import (
 )
 
 const (
-	MaxFuncs  usize = 1024
-	MaxBlocks usize = 8192
-	MaxInsts  usize = 65536
-	MaxVals   usize = 32768
-	MaxArgs   usize = 32768
-	MaxConsts usize = 8192
+	MaxFuncs  usize = 2048
+	MaxBlocks usize = 16384
+	MaxInsts  usize = 131072
+	MaxVals   usize = 98304
+	MaxArgs   usize = 65536
+	MaxConsts usize = 16384
 	MaxAllocs usize = 512 // 8 * 64-bit words per points-to bitset
 	PtsWords  usize = 8
 
@@ -255,6 +255,12 @@ type Program struct {
 	FuncReachable   [MaxFuncs]bool
 	PrunedFuncCount u32
 
+	// Scratch buffers for OptimizeMIR (kept in Program BSS arena to keep stack < 4 KiB)
+	optIsConst  [MaxVals]bool
+	optConstVal [MaxVals]i64
+	optCopyOf   [MaxVals]u32
+	optUseCnt   [MaxVals]u32
+
 	// Summary metrics
 	AndersenIters       u32
 	DevirtCallSites     u32
@@ -276,6 +282,7 @@ type Program struct {
 	StackPromotedSlices u32
 	RegPromotedVars     u32
 	TypestatePairs      u32
+	LinearResTypes      u32
 	HangCount           u32
 	InfRecurseCount     u32
 	DivZeroCount        u32
@@ -312,6 +319,7 @@ func (m *Program) Reset() {
 	m.StackPromotedSlices = 0
 	m.RegPromotedVars = 0
 	m.TypestatePairs = 0
+	m.LinearResTypes = 0
 	m.HangCount = 0
 	m.InfRecurseCount = 0
 	m.DivZeroCount = 0

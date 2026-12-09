@@ -22,7 +22,6 @@ type LowerCtx struct {
 	curBlk       u32
 	inGoroutine  bool
 	inDefer      bool
-	closeNameStr u32
 	breakBlk         [16]u32
 	contBlk          [16]u32
 	loopLabels       [16]u32
@@ -101,7 +100,6 @@ func (lc *LowerCtx) getOrCreateLabelBlk(nameStr u32) u32 {
 func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, m *Program, fileNodes const []u32) {
 	m.Reset()
 	lc := LowerCtx{P: p, Tr: tr, Env: env, M: m}
-	lc.closeNameStr = findInternedStr(p, "Close")
 
 	// Pass 1: Allocate MirVal for every global var and create Func headers
 	for fi := usize(0); fi < len(fileNodes); fi++ {
@@ -421,15 +419,6 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 		m.Blocks[lc.curBlk].Flags |= 4
 		m.Funcs[initFid].BlockCount = m.BlockCount - bStart
 	}
-}
-
-func findInternedStr(p const *gopool.Pool, target string) u32 {
-	for i := u32(1); i < p.StrCount; i++ {
-		if gopool.BytesEqStr(p.StrSlice(i), target) {
-			return i
-		}
-	}
-	return 0
 }
 
 func (lc *LowerCtx) symVal(sid u32) u32 {
@@ -921,9 +910,13 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				rv = lc.emitMaybeBox(rv, rty, lty, rhsID, ln.File, ln.Off)
 				lc.lowerStoreToLhs(lhsID, lty, rv)
 			} else {
-				// Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, etc.) including `m[k] += d`
+				// Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, etc.) including `m[k] += d` and string `s += t`
 				lty := lc.Env.DefaultType(lc.Env.NodeType[lhsID])
 				binOp := compoundToBinOp(n.Op)
+				cMirOp := OpBin
+				if binOp == golex.TokPlus && lc.Env.IsString(lty) {
+					cMirOp = OpStrConcat
+				}
 				if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
 					mv := lc.lowerExpr(ln.A)
 					kv := lc.lowerExpr(ln.B)
@@ -933,7 +926,7 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 					lc.M.EmitInst(lc.curBlk, Inst{Op: OpMapGet, Aux: sk, Dst: oldV, Type: lty, A: mv, B: kv, AstNode: lhsID, File: ln.File, Off: ln.Off})
 					rv := lc.lowerExpr(rhsID)
 					nv := lc.M.NewValT(lty)
-					lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: binOp, Dst: nv, Type: lty, A: oldV, B: rv, AstNode: sn, File: n.File, Off: n.Off})
+					lc.M.EmitInst(lc.curBlk, Inst{Op: cMirOp, Aux: binOp, Dst: nv, Type: lty, A: oldV, B: rv, AstNode: sn, File: n.File, Off: n.Off})
 					lc.M.EmitInst(lc.curBlk, Inst{Op: OpMapSet, Aux: sk, Type: lty, A: mv, B: kv, C: nv, AstNode: lhsID, File: ln.File, Off: ln.Off})
 				} else if ln.Kind == goast.NKIdent && lc.Env.NodeSym[lhsID] != 0 && (lc.Env.Syms[lc.Env.NodeSym[lhsID]].Flags&64) == 0 {
 					sid := lc.Env.NodeSym[lhsID]
@@ -942,7 +935,7 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 					lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymLoad, Dst: oldV, Type: lty, A: sid, B: sv, AstNode: lhsID, File: ln.File, Off: ln.Off})
 					rv := lc.lowerExpr(rhsID)
 					nv := lc.M.NewValT(lty)
-					lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: binOp, Dst: nv, Type: lty, A: oldV, B: rv, AstNode: sn, File: n.File, Off: n.Off})
+					lc.M.EmitInst(lc.curBlk, Inst{Op: cMirOp, Aux: binOp, Dst: nv, Type: lty, A: oldV, B: rv, AstNode: sn, File: n.File, Off: n.Off})
 					lc.M.EmitInst(lc.curBlk, Inst{Op: OpSymStore, Dst: sv, Type: lty, A: sid, B: nv, AstNode: lhsID, File: ln.File, Off: ln.Off})
 				} else {
 					addr := lc.lowerLValueAddr(lhsID)
@@ -950,7 +943,7 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 					lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: oldV, Type: lty, A: addr, AstNode: lhsID, File: ln.File, Off: ln.Off})
 					rv := lc.lowerExpr(rhsID)
 					nv := lc.M.NewValT(lty)
-					lc.M.EmitInst(lc.curBlk, Inst{Op: OpBin, Aux: binOp, Dst: nv, Type: lty, A: oldV, B: rv, AstNode: sn, File: n.File, Off: n.Off})
+					lc.M.EmitInst(lc.curBlk, Inst{Op: cMirOp, Aux: binOp, Dst: nv, Type: lty, A: oldV, B: rv, AstNode: sn, File: n.File, Off: n.Off})
 					lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: lty, A: addr, B: nv, AstNode: lhsID, File: ln.File, Off: ln.Off})
 				}
 			}
@@ -992,23 +985,25 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	} else if n.Kind == goast.NKDefer {
 		lc.M.Funcs[lc.curFn].HasDefer = true
 		cn := lc.Tr.Nodes[n.A]
-		var closeSym u32 = 0
+		var deferRecvSym u32 = 0
+		var deferMethName u32 = 0
 		if cn.Kind == goast.NKCall && lc.Tr.Nodes[cn.A].Kind == goast.NKSelector {
 			sel := lc.Tr.Nodes[cn.A]
-			if sel.Name == lc.closeNameStr && lc.Tr.Nodes[sel.A].Kind == goast.NKIdent {
-				closeSym = lc.Env.NodeSym[sel.A]
+			if lc.Tr.Nodes[sel.A].Kind == goast.NKIdent {
+				deferRecvSym = lc.Env.NodeSym[sel.A]
+				deferMethName = sel.Name
 			}
 		}
 		prevDef := lc.inDefer
 		lc.inDefer = true
 		if cn.Kind == goast.NKCall && cn.C == 0 {
-			// Dynamic 0-arg deferred call (`defer func(){...}()`, `defer f()`, `defer obj.Close()`)
+			// Dynamic 0-arg deferred call (`defer func(){...}()`, `defer f()`, `defer obj.Release()`)
 			fnVal := lc.lowerExpr(cn.A)
 			lc.hasDynDefer = true
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpDefer, Aux: 1, A: fnVal, B: closeSym, AstNode: sn, File: n.File, Off: n.Off})
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpDefer, Aux: 1, A: fnVal, B: deferRecvSym, C: deferMethName, AstNode: sn, File: n.File, Off: n.Off})
 		} else {
 			// Legacy deferred call with arguments
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpDefer, Aux: 0, A: n.A, B: closeSym, AstNode: sn, File: n.File, Off: n.Off})
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpDefer, Aux: 0, A: n.A, B: deferRecvSym, C: deferMethName, AstNode: sn, File: n.File, Off: n.Off})
 		}
 		lc.inDefer = prevDef
 	} else if n.Kind == goast.NKGo {
@@ -1070,7 +1065,11 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				rc := ft.D
 				if rc > 8 { rc = 8 }
 				for ri := u32(0); ri < rc; ri++ {
-					rvals[ri] = r0v + ri
+					rv := r0v + ri
+					if ri < ft.D {
+						rv = lc.emitMaybeBox(rv, lc.M.ValType[rv], lc.Env.TypeList[ft.C+ri], r0, n.File, n.Off)
+					}
+					rvals[ri] = rv
 				}
 				retAux = u8(rc)
 				lc.M.EmitInst(lc.curBlk, Inst{Op: OpCopy, Dst: lc.M.Funcs[lc.curFn].RetVal, A: rvals[0], AstNode: r0, File: n.File, Off: n.Off})
@@ -2151,8 +2150,8 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		return 0
 	}
 
-	// 2. Type conversion `(*T)(x)`, `[]byte(s)`, `string(b)`, `int(x)`, `byte(x)`, `uint64(x)`
-	if callee.Kind == goast.NKUnary && callee.Op == golex.TokStar && n.C == 1 {
+	// 2. Type conversion `(*T)(x)`, `(*[N]T)(slice)`, `[]byte(s)`, `string(b)`, `int(x)`, `byte(x)`, `uint64(x)`
+	if (callee.Kind == goast.NKTypePtr || (callee.Kind == goast.NKUnary && callee.Op == golex.TokStar)) && n.C == 1 {
 		uR := lc.Env.Under(resTy)
 		if uR != 0 && lc.Env.Types[uR].Kind == gotype.TKPtr {
 			v := lc.lowerExpr(lc.Tr.List[n.B])
@@ -2225,6 +2224,11 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			if lc.Env.IsCyclicType(elemTy) { lc.M.Allocs[aid].Flags |= AFCyclic }
 			res := lc.M.NewValT(resTy)
 			lc.M.EmitInst(lc.curBlk, Inst{Op: OpAlloc, Dst: res, Type: resTy, A: aid, AstNode: en, File: n.File, Off: n.Off})
+			if lc.Env.NodeConstVal[en] == 1 && n.C >= 1 {
+				// Go 1.26/1.27 `new(expr)`: initialize allocated slot with expr value!
+				iv := lc.lowerExpr(lc.Tr.List[n.B])
+				lc.M.EmitInst(lc.curBlk, Inst{Op: OpStore, Type: elemTy, A: res, B: iv, AstNode: en, File: n.File, Off: n.Off})
+			}
 			return res
 		}
 		if bi == gotype.BiAppend && n.C >= 2 {
@@ -2521,9 +2525,6 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 	if callee.Kind == goast.NKSelector && lc.Env.NodeIfaceMeth[n.A] != 0 {
 		recvV := lc.lowerExpr(callee.A)
 		methName := lc.Env.NodeIfaceMeth[n.A]
-		if !lc.inDefer && methName == lc.closeNameStr && lc.Tr.Nodes[callee.A].Kind == goast.NKIdent {
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpClose, A: lc.Env.NodeSym[callee.A], B: recvV, AstNode: en, File: n.File, Off: n.Off})
-		}
 		var avs [32]u32
 		for k := u32(0); k < n.C && k < 32; k++ {
 			avs[k] = lc.lowerExpr(lc.Tr.List[n.B+k])
@@ -2598,9 +2599,6 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		}
 		avs[0] = rv
 		argCnt = 1
-		if !lc.inDefer && callee.Name == lc.closeNameStr && lc.Tr.Nodes[callee.A].Kind == goast.NKIdent {
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpClose, A: lc.Env.NodeSym[callee.A], B: rv, AstNode: en, File: n.File, Off: n.Off})
-		}
 	}
 	isVariadicPack := hasSig && (ft.Flags&1) != 0 && ft.B >= 1 && n.Flags == 0
 	fixedCnt := ft.B

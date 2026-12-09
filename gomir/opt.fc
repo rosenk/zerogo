@@ -90,18 +90,22 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 	}
 
 	// 3. Constant folding & algebraic strength reduction over MIR instructions
-	var isConst [MaxVals]bool
-	var constVal [MaxVals]i64
+	for v := u32(0); v < m.ValCount; v++ {
+		m.optIsConst[v] = false
+		m.optConstVal[v] = 0
+		m.optCopyOf[v] = 0
+		m.optUseCnt[v] = 0
+	}
 	for bi := u32(1); bi < m.BlockCount; bi++ {
 		blk := m.Blocks[bi]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			idx := blk.InstStart + ii
 			ins := m.Insts[idx]
 			if ins.Op == OpConst && ins.Dst != 0 && usize(ins.Dst) < MaxVals {
-				isConst[ins.Dst] = true
-				constVal[ins.Dst] = m.ConstPool[ins.A]
-			} else if ins.Op == OpUn && ins.Dst != 0 && ins.A != 0 && isConst[ins.A] && !env.IsFloat(m.ValType[ins.A]) {
-				v := constVal[ins.A]
+				m.optIsConst[ins.Dst] = true
+				m.optConstVal[ins.Dst] = m.ConstPool[ins.A]
+			} else if ins.Op == OpUn && ins.Dst != 0 && ins.A != 0 && m.optIsConst[ins.A] && !env.IsFloat(m.ValType[ins.A]) {
+				v := m.optConstVal[ins.A]
 				folded := false
 				var nv i64 = 0
 				if ins.Aux == golex.TokMinus { nv = -v; folded = true } else if ins.Aux == golex.TokCaret { nv = ^v; folded = true } else if ins.Aux == golex.TokBang {
@@ -113,14 +117,14 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 					m.Insts[idx].Op = OpConst
 					m.Insts[idx].A = cid
 					m.Insts[idx].B = 0
-					isConst[ins.Dst] = true
-					constVal[ins.Dst] = nv
+					m.optIsConst[ins.Dst] = true
+					m.optConstVal[ins.Dst] = nv
 					m.OptFolded++
 				}
 			} else if ins.Op == OpBin && ins.Dst != 0 && ins.A != 0 && ins.B != 0 && !env.IsFloat(m.ValType[ins.A]) && !env.IsFloat(m.ValType[ins.B]) {
-				if isConst[ins.A] && isConst[ins.B] {
-					a := constVal[ins.A]
-					b := constVal[ins.B]
+				if m.optIsConst[ins.A] && m.optIsConst[ins.B] {
+					a := m.optConstVal[ins.A]
+					b := m.optConstVal[ins.B]
 					ok := true
 					var nv i64 = 0
 					if ins.Aux == golex.TokPlus { nv = a + b } else if ins.Aux == golex.TokMinus { nv = a - b } else if ins.Aux == golex.TokStar { nv = a * b } else if ins.Aux == golex.TokSlash && b != 0 { nv = a / b } else if ins.Aux == golex.TokPercent && b != 0 { nv = a % b } else if ins.Aux == golex.TokAmp { nv = a & b } else if ins.Aux == golex.TokPipe { nv = a | b } else if ins.Aux == golex.TokCaret { nv = a ^ b } else if ins.Aux == golex.TokAmpCaret { nv = a & ^b } else if ins.Aux == golex.TokShl {
@@ -131,12 +135,12 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 						m.Insts[idx].Op = OpConst
 						m.Insts[idx].A = cid
 						m.Insts[idx].B = 0
-						isConst[ins.Dst] = true
-						constVal[ins.Dst] = nv
+						m.optIsConst[ins.Dst] = true
+						m.optConstVal[ins.Dst] = nv
 						m.OptFolded++
 					}
-				} else if isConst[ins.B] {
-					b := constVal[ins.B]
+				} else if m.optIsConst[ins.B] {
+					b := m.optConstVal[ins.B]
 					if (ins.Aux == golex.TokPlus || ins.Aux == golex.TokMinus) && b == 0 {
 						m.Insts[idx].Op = OpCopy
 						m.Insts[idx].B = 0
@@ -150,8 +154,6 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 						if b == 4 { sh = 2 } else if b == 8 { sh = 3 } else if b == 16 { sh = 4 }
 						cid := m.AddConst(sh)
 						shV := m.NewValT(gotype.TYInt)
-						// Strength-reduce multiply by power-of-2 in place only when safe:
-						// store shift amount in ConstPool and rewrite OpBin(TokShl) with constVal tag
 						_ = cid
 						_ = shV
 					}
@@ -161,7 +163,6 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 	}
 
 	// 4. Copy propagation (replace uses of `OpCopy(dst, src)` with `src` when same scalar type)
-	var copyOf [MaxVals]u32
 	for bi := u32(1); bi < m.BlockCount; bi++ {
 		blk := m.Blocks[bi]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -179,10 +180,10 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 				srcT := m.ValType[ins.A]
 				if !isRetVal && env.SizeOf(dstT) <= 8 && env.SizeOf(srcT) <= 8 && env.SizeOf(dstT) == env.SizeOf(srcT) && env.IsUnsigned(dstT) == env.IsUnsigned(srcT) && env.IsFloat(dstT) == env.IsFloat(srcT) {
 					root := ins.A
-					for step := u32(0); step < 8 && copyOf[root] != 0; step++ {
-						root = copyOf[root]
+					for step := u32(0); step < 8 && m.optCopyOf[root] != 0; step++ {
+						root = m.optCopyOf[root]
 					}
-					copyOf[ins.Dst] = root
+					m.optCopyOf[ins.Dst] = root
 				}
 			}
 		}
@@ -195,22 +196,22 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 			if ins.Op == OpReturn && (ins.Aux&127) >= 4 {
 				for k := u32(0); k < ins.B; k++ {
 					av := m.Args[ins.A+k]
-					if av != 0 && copyOf[av] != 0 {
-						m.Args[ins.A+k] = copyOf[av]
+					if av != 0 && m.optCopyOf[av] != 0 {
+						m.Args[ins.A+k] = m.optCopyOf[av]
 						m.OptCopyProp++
 					}
 				}
 			} else if ins.Op == OpBin || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpStore || ins.Op == OpBranch || ins.Op == OpReturn || ins.Op == OpSymStore {
-				if ins.Op != OpSymStore && ins.A != 0 && copyOf[ins.A] != 0 {
-					m.Insts[idx].A = copyOf[ins.A]
+				if ins.Op != OpSymStore && ins.A != 0 && m.optCopyOf[ins.A] != 0 {
+					m.Insts[idx].A = m.optCopyOf[ins.A]
 					m.OptCopyProp++
 				}
-				if (ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpSymStore || (ins.Op == OpReturn && (ins.Aux&127) >= 2)) && ins.B != 0 && copyOf[ins.B] != 0 {
-					m.Insts[idx].B = copyOf[ins.B]
+				if (ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpSymStore || (ins.Op == OpReturn && (ins.Aux&127) >= 2)) && ins.B != 0 && m.optCopyOf[ins.B] != 0 {
+					m.Insts[idx].B = m.optCopyOf[ins.B]
 					m.OptCopyProp++
 				}
-				if ins.Op == OpReturn && (ins.Aux&127) >= 3 && ins.C != 0 && copyOf[ins.C] != 0 {
-					m.Insts[idx].C = copyOf[ins.C]
+				if ins.Op == OpReturn && (ins.Aux&127) >= 3 && ins.C != 0 && m.optCopyOf[ins.C] != 0 {
+					m.Insts[idx].C = m.optCopyOf[ins.C]
 					m.OptCopyProp++
 				}
 			}
@@ -218,70 +219,69 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 	}
 
 	// 5. Dead Code Elimination (DCE) on pure side-effect-free instructions with 0 uses!
-	var useCnt [MaxVals]u32
 	for bi := u32(1); bi < m.BlockCount; bi++ {
 		blk := m.Blocks[bi]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			ins := m.Insts[blk.InstStart+ii]
 			if ins.Op == OpNop { continue }
 			if ins.Op == OpAlloc {
-				if ins.B != 0 { useCnt[ins.B]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
 			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen || ins.Op == OpStrToBytes || ins.Op == OpBytesToStr || ins.Op == OpDataPtr {
-				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
 			} else if ins.Op == OpMakeClosure {
-				if ins.B != 0 { useCnt[ins.B]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
 			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpStrCmp || ins.Op == OpIfaceCmp || ins.Op == OpMapGet || ins.Op == OpMapDel || ins.Op == OpMakeStr || ins.Op == OpMakeSlice || ins.Op == OpUtf8Next {
-				if ins.A != 0 { useCnt[ins.A]++ }
-				if ins.B != 0 { useCnt[ins.B]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
 			} else if ins.Op == OpSliceExpr && ins.Aux == 1 {
 				for k := u32(0); k < 4; k++ {
 					av := m.Args[ins.A+k]
-					if av != 0 { useCnt[av]++ }
+					if av != 0 { m.optUseCnt[av]++ }
 				}
 			} else if ins.Op == OpMapSet || ins.Op == OpSliceExpr {
-				if ins.A != 0 { useCnt[ins.A]++ }
-				if ins.B != 0 { useCnt[ins.B]++ }
-				if ins.C != 0 { useCnt[ins.C]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
+				if ins.C != 0 { m.optUseCnt[ins.C]++ }
 			} else if ins.Op == OpSymStore {
-				if ins.B != 0 { useCnt[ins.B]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
 			} else if ins.Op == OpDefer && ins.Aux == 1 {
-				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
 			} else if ins.Op == OpReturn {
 				rc := ins.Aux & 127
 				if rc >= 4 {
 					for k := u32(0); k < ins.B; k++ {
 						av := m.Args[ins.A+k]
-						if av != 0 { useCnt[av]++ }
+						if av != 0 { m.optUseCnt[av]++ }
 					}
 				} else {
-					if rc >= 1 && ins.A != 0 { useCnt[ins.A]++ }
-					if rc >= 2 && ins.B != 0 { useCnt[ins.B]++ }
-					if rc >= 3 && ins.C != 0 { useCnt[ins.C]++ }
+					if rc >= 1 && ins.A != 0 { m.optUseCnt[ins.A]++ }
+					if rc >= 2 && ins.B != 0 { m.optUseCnt[ins.B]++ }
+					if rc >= 3 && ins.C != 0 { m.optUseCnt[ins.C]++ }
 				}
 			} else if ins.Op == OpBuiltin && ins.Aux == gotype.BiPanic {
-				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
 			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall || ins.Op == OpSyscall {
 				for k := u32(0); k < ins.C; k++ {
 					av := m.Args[ins.B+k]
-					if av != 0 { useCnt[av]++ }
+					if av != 0 { m.optUseCnt[av]++ }
 				}
 			} else if ins.Op == OpCallIndirect {
-				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
 				for k := u32(0); k < ins.C; k++ {
 					av := m.Args[ins.B+k]
-					if av != 0 { useCnt[av]++ }
+					if av != 0 { m.optUseCnt[av]++ }
 				}
 			} else if ins.Op == OpIfaceCall {
-				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
 				for k := u32(0); k < u32(ins.Aux); k++ {
 					av := m.Args[ins.C+k]
-					if av != 0 { useCnt[av]++ }
+					if av != 0 { m.optUseCnt[av]++ }
 				}
 			} else if ins.Op == OpMapIterEnt {
-				if ins.A != 0 { useCnt[ins.A]++ }
-				if ins.B != 0 { useCnt[ins.B]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
 			} else if ins.Op == OpZeroSlot {
-				if ins.A != 0 { useCnt[ins.A]++ }
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
 			}
 		}
 	}
@@ -290,7 +290,7 @@ func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			idx := blk.InstStart + ii
 			ins := m.Insts[idx]
-			if ins.Dst != 0 && useCnt[ins.Dst] == 0 {
+			if ins.Dst != 0 && m.optUseCnt[ins.Dst] == 0 {
 				if ins.Op == OpConst || ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpBin || ins.Op == OpSymLoad {
 					// Keep RetVal copies intact
 					isRet := false

@@ -83,33 +83,7 @@ func TestGoTypecheckEscapeTiersBCEAndAudit(t *testing.T) {
 }
 
 func TestZeroGoCatchesMoreBugsThanGoBuild(t *testing.T) {
-	// 1. ZGO-E001: Unclosed resource implementing Close() -> compile error!
-	tPool.Reset(); tTree.Reset(); tEnv.Reset()
-	srcLeak := "package main\n" +
-		"type File struct { fd int }\n" +
-		"func (f *File) Close() { f.fd = -1 }\n" +
-		"func openFile() *File { f := File{fd: 3}; return &f }\n" +
-		"func main() { f := openFile(); _ = f.fd }\n"
-	fid1, _ := tPool.AddFile(const []byte("leak.go"), const []byte(srcLeak))
-	golex.Lex(&tPool, fid1, &tToks)
-	r1 := goast.ParseFile(&tPool, &tToks, &tTree, fid1)
-	CheckFile(&tPool, &tTree, &tEnv, r1)
-	t.Assert(tPool.HasErrors() && tEnv.LeakCount == 1, "ZGO-E001 caught forgotten f.Close()")
-
-	// 2. Properly closed via `defer f.Close()` -> ZERO errors!
-	tPool.Reset(); tTree.Reset(); tEnv.Reset()
-	srcOk := "package main\n" +
-		"type File struct { fd int }\n" +
-		"func (f *File) Close() { f.fd = -1 }\n" +
-		"func openFile() *File { f := File{fd: 3}; return &f }\n" +
-		"func main() { f := openFile(); defer f.Close(); _ = f.fd }\n"
-	fid2, _ := tPool.AddFile(const []byte("ok.go"), const []byte(srcOk))
-	golex.Lex(&tPool, fid2, &tToks)
-	r2 := goast.ParseFile(&tPool, &tToks, &tTree, fid2)
-	CheckFile(&tPool, &tTree, &tEnv, r2)
-	t.Assert(!tPool.HasErrors() && tEnv.LeakCount == 0, "defer f.Close() satisfies ZGO-E001")
-
-	// 3. ZGO-E002: Static out-of-bounds array index -> compile error!
+	// 1. ZGO-E002: Static out-of-bounds array index -> compile error!
 	tPool.Reset(); tTree.Reset(); tEnv.Reset()
 	srcOOB := "package main\nfunc main() { var a [4]int; _ = a[5] }\n"
 	fid3, _ := tPool.AddFile(const []byte("oob.go"), const []byte(srcOOB))

@@ -26,7 +26,18 @@ type ReadWriter interface {
 	Writer
 }
 
+type ReadCloser interface {
+	Reader
+	Closer
+}
+
 type WriteCloser interface {
+	Writer
+	Closer
+}
+
+type ReadWriteCloser interface {
+	Reader
 	Writer
 	Closer
 }
@@ -78,4 +89,23 @@ func ReadAtLeast(r Reader, buf []byte, min int) (n int, err error) {
 
 func ReadFull(r Reader, buf []byte) (n int, err error) {
 	return ReadAtLeast(r, buf, len(buf))
+}
+
+func ReadAll(r Reader) ([]byte, error) {
+	b := make([]byte, 0, 512)
+	for {
+		n, err := r.Read(b[len(b):cap(b)])
+		b = b[:len(b)+n]
+		if err != nil {
+			if err == EOF {
+				err = nil
+			}
+			return b, err
+		}
+		if len(b) == cap(b) {
+			nb := make([]byte, len(b), cap(b)*2)
+			copy(nb, b)
+			b = nb
+		}
+	}
 }
