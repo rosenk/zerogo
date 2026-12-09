@@ -82,6 +82,7 @@ jobs:
           ./bin/zerogo audit examples/file_cli_and_verify.go | grep -q "inferred-typestate-pairs=2"
           ./bin/zerogo audit examples/file_cli_and_verify.go | grep -q "inferred-linear-res="
           ./bin/zerogo audit examples/net_crypto_and_gzip.go | grep -q "inferred-linear-res="
+          ./bin/zerogo audit examples/net_crypto_and_gzip.go | grep -q "vrange-bce="
           ./bin/zerogo audit examples/echo_server | grep -q "syscall-contracts="
           # Verify go.mod multi-package resolution + recursive zerogo lint ./...
           mkdir -p /tmp/zg_ci_mod/internal/calc /tmp/zg_ci_mod/cmd/app

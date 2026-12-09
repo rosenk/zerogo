@@ -290,7 +290,10 @@ type Program struct {
 	NilDerefCount       u32
 	SyscallContracts    u32
 	ContractViolations  u32
+	VRangeBCE           u32
+	VRangeBugs          u32
 	andGlobAddr         [MaxVals]bool
+	vrStates            [vrMaxBlocks]vrState
 }
 
 func (m *Program) Reset() {
@@ -330,6 +333,8 @@ func (m *Program) Reset() {
 	m.NilDerefCount = 0
 	m.SyscallContracts = 0
 	m.ContractViolations = 0
+	m.VRangeBCE = 0
+	m.VRangeBugs = 0
 	m.PrunedFuncCount = 0
 	m.GlobPts = PtsSet{}
 	for i := usize(0); i < MaxFuncs; i++ {

@@ -1,0 +1,1228 @@
+// Flix-Style Lattice Datalog Relational Value-Range & Dependent-Type Verifier (`vrange.fc`).
+// Modeled directly after FinCore's `compiler/mir/vrange.fc`, operating purely on MIR
+// underneath 100% standard Go syntax (zero extra keywords, zero hardcoded names!).
+//
+// Abstract domain per CFG block:
+//   - Signed integer intervals:        k in [lo[k], hi[k]]
+//   - Relational order facts:          LT(a, b) [a < b], LE(a, b) [a <= b], EQ(a, b) [a == b]
+//   - Symbolic affine offsets:         Off(dst, base, delta) [dst == base + delta]
+//   - Sequence length/cap relations:   LenOf(lenKey, seqKey, isCap)
+//
+// Proves & enforces at compile time:
+//   1. Relational BCE (`OpIndexAddr`/`OpStrIndex` Aux=1): eliminates runtime bounds checks for
+//      `i < len(s)`, `i+k < len(s)`, `i < len(s)-k`, `b & mask`, `b >> k`, `i % N`, `len(b) >= K`,
+//      reverse loops `for i := len(s)-1; i >= 0; i--`, and `copy`/`SYS_READ` bounded returns.
+//   2. Guaranteed OOB & off-by-one loops (`[ZGO-E002]`): `for i := 0; i <= len(s); i++ { s[i] }`,
+//      negative indices, `idx >= len(s)`, inverted/negative slice bounds `s[lo:hi]` (`lo > hi`).
+//   3. Relational div/mod by zero (`[ZGO-E008]`): e.g. `if a == b { x / (a - b) }`.
+//   4. Invalid `make` / negative shifts (`[ZGO-E010]`): `make([]T, len, cap)` with `len > cap`
+//      or `len < 0`, negative shift `x << sh` with `sh < 0`.
+//   5. Impossible relational branches (`[ZGO-W006]`): e.g. `a < b && b < c && a >= c`, `len(s) < 0`.
+package gomir pure
+
+import (
+	"github.com/rosenk/zerogo/gopool"
+	"github.com/rosenk/zerogo/golex"
+	"github.com/rosenk/zerogo/gotype"
+)
+
+const (
+	vrRelLT u8 = 1
+	vrRelLE u8 = 2
+	vrRelEQ u8 = 3
+
+	vrInfMin i64 = -1152921504606846976 // -(1 << 60), overflow-safe for add/sub
+	vrInfMax i64 = 1152921504606846976  // +(1 << 60)
+
+	vrMaxKeys   usize = 128
+	vrMaxRels   usize = 64
+	vrMaxOffs   usize = 48
+	vrMaxLens   usize = 32
+	vrMaxBlocks usize = 128
+)
+
+type vrRel struct {
+	kind u8
+	pad  u8
+	a    u16
+	b    u16
+}
+
+type vrOff struct {
+	dst   u16
+	base  u16
+	pad   u32
+	delta i64
+}
+
+type vrLen struct {
+	lenKey u16
+	seqKey u16
+	isCap  u8
+	pad    u8
+}
+
+type vrState struct {
+	valid bool
+	lo    [vrMaxKeys]i64
+	hi    [vrMaxKeys]i64
+	rels  [vrMaxRels]vrRel
+	nRels u16
+	offs  [vrMaxOffs]vrOff
+	nOffs u16
+	lens  [vrMaxLens]vrLen
+	nLens u16
+}
+
+type vrCmpFact struct {
+	valid bool
+	op    u8
+	a     u16
+	b     u16
+}
+
+func vrInitState(st *vrState) {
+	st.valid = true
+	st.nRels = 0
+	st.nOffs = 0
+	st.nLens = 0
+	for k := usize(0); k < vrMaxKeys; k++ {
+		st.lo[k] = vrInfMin
+		st.hi[k] = vrInfMax
+	}
+}
+
+func vrClamp(v i64) i64 {
+	if v < vrInfMin { return vrInfMin }
+	if v > vrInfMax { return vrInfMax }
+	return v
+}
+
+func vrTighten(st *vrState, k u16, lo i64, hi i64) bool {
+	if k == 0 || usize(k) >= vrMaxKeys {
+		return false
+	}
+	clo := vrClamp(lo)
+	chi := vrClamp(hi)
+	changed := false
+	if clo > st.lo[k] {
+		st.lo[k] = clo
+		changed = true
+	}
+	if chi < st.hi[k] {
+		st.hi[k] = chi
+		changed = true
+	}
+	return changed
+}
+
+func vrSetRange(st *vrState, k u16, lo i64, hi i64) {
+	if k == 0 || usize(k) >= vrMaxKeys {
+		return
+	}
+	st.lo[k] = vrClamp(lo)
+	st.hi[k] = vrClamp(hi)
+}
+
+func vrAddRel(st *vrState, kind u8, a u16, b u16) bool {
+	if a == 0 || b == 0 || usize(a) >= vrMaxKeys || usize(b) >= vrMaxKeys {
+		return false
+	}
+	if a == b && (kind == vrRelEQ || kind == vrRelLE) {
+		return false
+	}
+	for i := u16(0); i < st.nRels; i++ {
+		r := st.rels[i]
+		if r.a == a && r.b == b {
+			if r.kind == kind {
+				return false
+			}
+			// LT strengthens LE
+			if r.kind == vrRelLT && kind == vrRelLE {
+				return false
+			}
+			if r.kind == vrRelLE && kind == vrRelLT {
+				st.rels[i].kind = vrRelLT
+				return true
+			}
+		}
+	}
+	if usize(st.nRels) >= vrMaxRels {
+		return false
+	}
+	st.rels[st.nRels] = vrRel{kind: kind, a: a, b: b}
+	st.nRels++
+	return true
+}
+
+func vrHasRel(st const *vrState, kind u8, a u16, b u16) bool {
+	if a == 0 || b == 0 {
+		return false
+	}
+	if a == b && (kind == vrRelEQ || kind == vrRelLE) {
+		return true
+	}
+	for i := u16(0); i < st.nRels; i++ {
+		r := st.rels[i]
+		if r.a == a && r.b == b {
+			if r.kind == kind {
+				return true
+			}
+			if kind == vrRelLE && (r.kind == vrRelLT || r.kind == vrRelEQ) {
+				return true
+			}
+		}
+		if kind == vrRelEQ && r.kind == vrRelEQ && r.a == b && r.b == a {
+			return true
+		}
+	}
+	return false
+}
+
+func vrAddOff(st *vrState, dst u16, base u16, delta i64) bool {
+	if dst == 0 || base == 0 || dst == base || usize(dst) >= vrMaxKeys || usize(base) >= vrMaxKeys {
+		return false
+	}
+	for i := u16(0); i < st.nOffs; i++ {
+		if st.offs[i].dst == dst && st.offs[i].base == base && st.offs[i].delta == delta {
+			return false
+		}
+	}
+	if usize(st.nOffs) >= vrMaxOffs {
+		return false
+	}
+	st.offs[st.nOffs] = vrOff{dst: dst, base: base, delta: delta}
+	st.nOffs++
+	return true
+}
+
+func vrAddLen(st *vrState, lenKey u16, seqKey u16, isCap u8) {
+	if lenKey == 0 || seqKey == 0 {
+		return
+	}
+	for i := u16(0); i < st.nLens; i++ {
+		if st.lens[i].lenKey == lenKey && st.lens[i].seqKey == seqKey && st.lens[i].isCap == isCap {
+			return
+		}
+	}
+	if usize(st.nLens) < vrMaxLens {
+		st.lens[st.nLens] = vrLen{lenKey: lenKey, seqKey: seqKey, isCap: isCap}
+		st.nLens++
+	}
+	// If another lenKey already represents the same (seqKey, isCap), assert EQ!
+	for i := u16(0); i < st.nLens; i++ {
+		if st.lens[i].seqKey == seqKey && st.lens[i].isCap == isCap && st.lens[i].lenKey != lenKey {
+			_ = vrAddRel(st, vrRelEQ, lenKey, st.lens[i].lenKey)
+		}
+		if st.lens[i].seqKey == seqKey && st.lens[i].isCap != isCap {
+			if isCap == 1 {
+				_ = vrAddRel(st, vrRelLE, st.lens[i].lenKey, lenKey)
+			} else {
+				_ = vrAddRel(st, vrRelLE, lenKey, st.lens[i].lenKey)
+			}
+		}
+	}
+}
+
+func vrInvalidateKey(st *vrState, k u16) {
+	if k == 0 || usize(k) >= vrMaxKeys {
+		return
+	}
+	st.lo[k] = vrInfMin
+	st.hi[k] = vrInfMax
+	// Compact rels
+	w := u16(0)
+	for i := u16(0); i < st.nRels; i++ {
+		if st.rels[i].a != k && st.rels[i].b != k {
+			st.rels[w] = st.rels[i]
+			w++
+		}
+	}
+	st.nRels = w
+	// Compact offs
+	wo := u16(0)
+	for i := u16(0); i < st.nOffs; i++ {
+		if st.offs[i].dst != k && st.offs[i].base != k {
+			st.offs[wo] = st.offs[i]
+			wo++
+		}
+	}
+	st.nOffs = wo
+	// Compact lens
+	wl := u16(0)
+	for i := u16(0); i < st.nLens; i++ {
+		if st.lens[i].lenKey != k && st.lens[i].seqKey != k {
+			st.lens[wl] = st.lens[i]
+			wl++
+		}
+	}
+	st.nLens = wl
+}
+
+// Datalog + Interval Lattice Monotone Fixed-Point Closure
+func vrClose(st *vrState) {
+	for pass := u32(0); pass < 6; pass++ {
+		changed := false
+
+		// 1. Offset -> Order & Interval propagation
+		for oi := u16(0); oi < st.nOffs; oi++ {
+			o := st.offs[oi]
+			if o.delta > 0 {
+				if vrAddRel(st, vrRelLT, o.base, o.dst) { changed = true }
+			} else if o.delta < 0 {
+				if vrAddRel(st, vrRelLT, o.dst, o.base) { changed = true }
+			} else {
+				if vrAddRel(st, vrRelEQ, o.dst, o.base) { changed = true }
+			}
+			// Interval forward: dst = base + delta
+			if st.lo[o.base] > vrInfMin && st.hi[o.base] < vrInfMax {
+				if vrTighten(st, o.dst, st.lo[o.base]+o.delta, st.hi[o.base]+o.delta) {
+					changed = true
+				}
+			} else if st.lo[o.base] > vrInfMin {
+				if vrTighten(st, o.dst, st.lo[o.base]+o.delta, vrInfMax) {
+					changed = true
+				}
+			} else if st.hi[o.base] < vrInfMax {
+				if vrTighten(st, o.dst, vrInfMin, st.hi[o.base]+o.delta) {
+					changed = true
+				}
+			}
+			// Interval backward: base = dst - delta
+			if st.lo[o.dst] > vrInfMin {
+				if vrTighten(st, o.base, st.lo[o.dst]-o.delta, vrInfMax) {
+					changed = true
+				}
+			}
+			if st.hi[o.dst] < vrInfMax {
+				if vrTighten(st, o.base, vrInfMin, st.hi[o.dst]-o.delta) {
+					changed = true
+				}
+			}
+			// Key BCE rule: dst = base + k (k>0), base < limSub, limSub = lim - j (j>=k) => dst < lim!
+			if o.delta > 0 {
+				for oj := u16(0); oj < st.nOffs; oj++ {
+					o2 := st.offs[oj]
+					if o2.delta < 0 {
+						j := -o2.delta
+						if j >= o.delta && vrHasRel(st, vrRelLT, o.base, o2.dst) {
+							if vrAddRel(st, vrRelLT, o.dst, o2.base) { changed = true }
+						} else if j > o.delta && vrHasRel(st, vrRelLE, o.base, o2.dst) {
+							if vrAddRel(st, vrRelLT, o.dst, o2.base) { changed = true }
+						} else if j == o.delta && vrHasRel(st, vrRelLE, o.base, o2.dst) {
+							if vrAddRel(st, vrRelLE, o.dst, o2.base) { changed = true }
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Relational Datalog closure: Symmetry + Transitivity + Order->Interval meet
+		curN := st.nRels
+		for i := u16(0); i < curN; i++ {
+			r1 := st.rels[i]
+			if r1.kind == vrRelEQ {
+				if vrAddRel(st, vrRelEQ, r1.b, r1.a) { changed = true }
+				if vrTighten(st, r1.a, st.lo[r1.b], st.hi[r1.b]) { changed = true }
+				if vrTighten(st, r1.b, st.lo[r1.a], st.hi[r1.a]) { changed = true }
+			} else if r1.kind == vrRelLT {
+				if st.lo[r1.a] > vrInfMin {
+					if vrTighten(st, r1.b, st.lo[r1.a]+1, vrInfMax) { changed = true }
+				}
+				if st.hi[r1.b] < vrInfMax {
+					if vrTighten(st, r1.a, vrInfMin, st.hi[r1.b]-1) { changed = true }
+				}
+			} else if r1.kind == vrRelLE {
+				if st.lo[r1.a] > vrInfMin {
+					if vrTighten(st, r1.b, st.lo[r1.a], vrInfMax) { changed = true }
+				}
+				if st.hi[r1.b] < vrInfMax {
+					if vrTighten(st, r1.a, vrInfMin, st.hi[r1.b]) { changed = true }
+				}
+			}
+			for j := u16(0); j < curN; j++ {
+				if i == j { continue }
+				r2 := st.rels[j]
+				if r1.b != r2.a {
+					continue
+				}
+				if r1.kind == vrRelLT {
+					if vrAddRel(st, vrRelLT, r1.a, r2.b) { changed = true }
+				} else if r2.kind == vrRelLT {
+					if vrAddRel(st, vrRelLT, r1.a, r2.b) { changed = true }
+				} else if r1.kind == vrRelEQ && r2.kind == vrRelEQ {
+					if vrAddRel(st, vrRelEQ, r1.a, r2.b) { changed = true }
+				} else {
+					if vrAddRel(st, vrRelLE, r1.a, r2.b) { changed = true }
+				}
+			}
+		}
+
+		if !changed {
+			break
+		}
+	}
+}
+
+func vrIsContradiction(st const *vrState, maxK u16) bool {
+	for k := u16(1); k <= maxK && usize(k) < vrMaxKeys; k++ {
+		if st.lo[k] > st.hi[k] {
+			return true
+		}
+	}
+	for i := u16(0); i < st.nRels; i++ {
+		r := st.rels[i]
+		if r.kind == vrRelLT {
+			if r.a == r.b || vrHasRel(st, vrRelLE, r.b, r.a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func vrJoinInto(dst *vrState, src const *vrState, maxK u16) bool {
+	if !src.valid {
+		return false
+	}
+	if !dst.valid {
+		*dst = *src
+		return true
+	}
+	changed := false
+	for k := u16(1); k <= maxK && usize(k) < vrMaxKeys; k++ {
+		if src.lo[k] < dst.lo[k] {
+			dst.lo[k] = src.lo[k]
+			changed = true
+		}
+		if src.hi[k] > dst.hi[k] {
+			dst.hi[k] = src.hi[k]
+			changed = true
+		}
+	}
+	// Intersect relational facts (keep only facts holding on BOTH paths!)
+	w := u16(0)
+	for i := u16(0); i < dst.nRels; i++ {
+		r := dst.rels[i]
+		if vrHasRel(src, r.kind, r.a, r.b) {
+			dst.rels[w] = r
+			w++
+		} else if r.kind == vrRelLT && vrHasRel(src, vrRelLE, r.a, r.b) {
+			dst.rels[w] = vrRel{kind: vrRelLE, a: r.a, b: r.b}
+			w++
+			changed = true
+		} else {
+			changed = true
+		}
+	}
+	dst.nRels = w
+	// Intersect offsets
+	wo := u16(0)
+	for i := u16(0); i < dst.nOffs; i++ {
+		o := dst.offs[i]
+		found := false
+		for j := u16(0); j < src.nOffs; j++ {
+			if src.offs[j].dst == o.dst && src.offs[j].base == o.base && src.offs[j].delta == o.delta {
+				found = true
+				break
+			}
+		}
+		if found {
+			dst.offs[wo] = o
+			wo++
+		} else {
+			changed = true
+		}
+	}
+	dst.nOffs = wo
+	// Intersect lens
+	wl := u16(0)
+	for i := u16(0); i < dst.nLens; i++ {
+		l := dst.lens[i]
+		found := false
+		for j := u16(0); j < src.nLens; j++ {
+			if src.lens[j].lenKey == l.lenKey && src.lens[j].seqKey == l.seqKey && src.lens[j].isCap == l.isCap {
+				found = true
+				break
+			}
+		}
+		if found {
+			dst.lens[wl] = l
+			wl++
+		} else {
+			changed = true
+		}
+	}
+	dst.nLens = wl
+	return changed
+}
+
+func vrApplyBranchFact(st *vrState, cmp vrCmpFact, takeTrue bool) {
+	if !cmp.valid || cmp.a == 0 || cmp.b == 0 {
+		return
+	}
+	op := cmp.op
+	if !takeTrue {
+		if op == golex.TokLt { op = golex.TokGe } else if op == golex.TokLe { op = golex.TokGt } else if op == golex.TokGt { op = golex.TokLe } else if op == golex.TokGe { op = golex.TokLt } else if op == golex.TokEqEq { op = golex.TokNotEq } else if op == golex.TokNotEq { op = golex.TokEqEq }
+	}
+	if op == golex.TokLt {
+		_ = vrAddRel(st, vrRelLT, cmp.a, cmp.b)
+	} else if op == golex.TokLe {
+		_ = vrAddRel(st, vrRelLE, cmp.a, cmp.b)
+	} else if op == golex.TokGt {
+		_ = vrAddRel(st, vrRelLT, cmp.b, cmp.a)
+	} else if op == golex.TokGe {
+		_ = vrAddRel(st, vrRelLE, cmp.b, cmp.a)
+	} else if op == golex.TokEqEq {
+		_ = vrAddRel(st, vrRelEQ, cmp.a, cmp.b)
+	} else if op == golex.TokNotEq {
+		// If we already know a <= b and now a != b => a < b!
+		if vrHasRel(st, vrRelLE, cmp.a, cmp.b) {
+			_ = vrAddRel(st, vrRelLT, cmp.a, cmp.b)
+		} else if vrHasRel(st, vrRelLE, cmp.b, cmp.a) {
+			_ = vrAddRel(st, vrRelLT, cmp.b, cmp.a)
+		}
+		// Tight interval edge trim if one side is a known constant equal to the other's bound
+		if st.lo[cmp.b] == st.hi[cmp.b] && st.lo[cmp.b] > vrInfMin && st.hi[cmp.b] < vrInfMax {
+			c := st.lo[cmp.b]
+			if st.lo[cmp.a] == c { _ = vrTighten(st, cmp.a, c+1, vrInfMax) }
+			if st.hi[cmp.a] == c { _ = vrTighten(st, cmp.a, vrInfMin, c-1) }
+		}
+		if st.lo[cmp.a] == st.hi[cmp.a] && st.lo[cmp.a] > vrInfMin && st.hi[cmp.a] < vrInfMax {
+			c := st.lo[cmp.a]
+			if st.lo[cmp.b] == c { _ = vrTighten(st, cmp.b, c+1, vrInfMax) }
+			if st.hi[cmp.b] == c { _ = vrTighten(st, cmp.b, vrInfMin, c-1) }
+		}
+	}
+	vrClose(st)
+}
+
+func vrTypeRange(env const *gotype.TypeEnv, ty u32) (i64, i64) {
+	u := env.Under(ty)
+	if u == 0 || u >= env.TypeCount {
+		return vrInfMin, vrInfMax
+	}
+	t := env.Types[u]
+	if t.Kind == gotype.TKBool {
+		return 0, 1
+	}
+	if t.Kind == gotype.TKInt {
+		if (t.Flags & 1) != 0 {
+			if t.Size == 1 { return 0, 255 }
+			if t.Size == 2 { return 0, 65535 }
+			if t.Size == 4 { return 0, 4294967295 }
+			return 0, vrInfMax
+		}
+		if t.Size == 1 { return -128, 127 }
+		if t.Size == 2 { return -32768, 32767 }
+		if t.Size == 4 { return -2147483648, 2147483647 }
+	}
+	return vrInfMin, vrInfMax
+}
+
+func vrSeqLenKey(st const *vrState, seqK u16, isCap u8) u16 {
+	if seqK == 0 {
+		return 0
+	}
+	for i := u16(0); i < st.nLens; i++ {
+		if st.lens[i].seqKey == seqK && st.lens[i].isCap == isCap {
+			return st.lens[i].lenKey
+		}
+	}
+	return 0
+}
+
+func RunVRange(p *gopool.Pool, env *gotype.TypeEnv, m *Program) {
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		runVRangeFunc(p, env, m, fi)
+	}
+}
+
+func runVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32) {
+	fn := m.Funcs[fi]
+	if fn.BlockCount == 0 || usize(fn.BlockCount) > vrMaxBlocks || fn.AstNode == 0 {
+		return
+	}
+	nb := fn.BlockCount
+
+	// 1. Collect local non-escaping symbols & assign compact keys 1..vrMaxKeys-1
+	var symList [vrMaxKeys]u32
+	var symKeyCount u16 = 0
+	// Helper closure-free symbol registration: params first, then OpSymLoad/OpSymStore syms
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		ps := m.ParamSyms[fn.ParamStart+pi]
+		if ps != 0 && (env.Syms[ps].Flags&(1|4|64)) == 0 && usize(symKeyCount+1) < vrMaxKeys {
+			symKeyCount++
+			symList[symKeyCount] = ps
+		}
+	}
+	for rel := u32(0); rel < nb; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if (ins.Op == OpSymLoad || ins.Op == OpSymStore) && ins.A != 0 && (env.Syms[ins.A].Flags&(1|4|64)) == 0 {
+				found := false
+				for k := u16(1); k <= symKeyCount; k++ {
+					if symList[k] == ins.A { found = true; break }
+				}
+				if !found && usize(symKeyCount+1) < vrMaxKeys {
+					symKeyCount++
+					symList[symKeyCount] = ins.A
+				}
+			}
+		}
+	}
+
+	// Find value ID range in this function for compact local lookup
+	var minV u32 = 0xFFFFFFFF
+	var maxV u32 = 0
+	for rel := u32(0); rel < nb; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Dst != 0 {
+				if ins.Dst < minV { minV = ins.Dst }
+				if ins.Dst > maxV { maxV = ins.Dst }
+			}
+		}
+	}
+	if minV > maxV || (maxV-minV) >= 2048 {
+		return
+	}
+
+	// 2. Identify loop headers (blocks with a back-edge pred >= rel) and symbols modified in each loop
+	var isLoopHdr [vrMaxBlocks]bool
+	var loopModMask [vrMaxBlocks]u64
+	var loopIncMask [vrMaxBlocks]u64 // monotonic +c (c > 0)
+	var loopDecMask [vrMaxBlocks]u64 // monotonic -c (c > 0)
+	var loopBadMask [vrMaxBlocks]u64 // non-monotonic write
+	for rel := u32(0); rel < nb; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for si := u32(0); si < 2; si++ {
+			var sb u32 = blk.Succ0
+			if si == 1 { sb = blk.Succ1 }
+			if sb == 0 { continue }
+			if sb >= fn.BlockStart && sb < fn.BlockStart+nb {
+				srel := sb - fn.BlockStart
+				if srel <= rel {
+					isLoopHdr[srel] = true
+					// Scan blocks [srel..rel] for symbol mutations
+					for lr := srel; lr <= rel; lr++ {
+						lb := m.Blocks[fn.BlockStart+lr]
+						for ii := u32(0); ii < lb.InstCount; ii++ {
+							in := m.Insts[lb.InstStart+ii]
+							if in.Op == OpSymStore && in.A != 0 {
+								var sk u16 = 0
+								for k := u16(1); k <= symKeyCount; k++ {
+									if symList[k] == in.A { sk = k; break }
+								}
+								if sk > 0 && sk < 64 {
+									bit := u64(1) << u64(sk)
+									loopModMask[srel] |= bit
+									// Check if monotonic `s = s + c` (c > 0) or `s = s - c` (c > 0)
+									isInc := false
+									isDec := false
+									for jj := u32(0); jj < ii; jj++ {
+										prev := m.Insts[lb.InstStart+jj]
+										if prev.Dst == in.B && prev.Op == OpBin && (prev.Aux == golex.TokPlus || prev.Aux == golex.TokMinus) {
+											lhsSym := traceLocalSymInFunc(m, fn, prev.A)
+											cv, isC := findConstInFunc(m, fn, prev.B)
+											if lhsSym == in.A && isC && cv > 0 {
+												if prev.Aux == golex.TokPlus { isInc = true } else { isDec = true }
+											}
+										}
+									}
+									if isInc {
+										loopIncMask[srel] |= bit
+									} else if isDec {
+										loopDecMask[srel] |= bit
+									} else {
+										loopBadMask[srel] |= bit
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Per-block forward dataflow with Datalog closure (stored in Program BSS `m.vrStates`)
+	for rel := u32(0); rel < nb; rel++ {
+		m.vrStates[rel].valid = false
+	}
+	vrInitState(&m.vrStates[0])
+	// Seed parameter type ranges (e.g. `byte` in [0, 255], `uint` >= 0)
+	for k := u16(1); k <= symKeyCount; k++ {
+		tlo, thi := vrTypeRange(env, env.Syms[symList[k]].TypeID)
+		vrSetRange(&m.vrStates[0], k, tlo, thi)
+	}
+
+	// Precompute per-function value -> key mapping and comparison facts
+	var valKey [2048]u16
+	var cmpFacts [2048]vrCmpFact
+	var nextKey u16 = symKeyCount
+
+	// Bounded fixed-point over blocks (up to 4 sweeps for loop/join convergence)
+	for sweep := u32(0); sweep < 4; sweep++ {
+		sweepChanged := false
+		isFinal := false
+		if sweep == 3 {
+			isFinal = true
+		}
+
+		for rel := u32(0); rel < nb; rel++ {
+			if !m.vrStates[rel].valid {
+				continue
+			}
+			var st vrState = m.vrStates[rel]
+			// On loop header entry, apply sound widening for variables modified inside the loop!
+			if isLoopHdr[rel] && loopModMask[rel] != 0 {
+				mm := loopModMask[rel]
+				for k := u16(1); k <= symKeyCount && k < 64; k++ {
+					bit := u64(1) << u64(k)
+					if (mm & bit) == 0 {
+						continue
+					}
+					savedLo := st.lo[k]
+					savedHi := st.hi[k]
+					isMonoInc := (loopBadMask[rel]&bit) == 0 && (loopIncMask[rel]&bit) != 0 && (loopDecMask[rel]&bit) == 0
+					isMonoDec := (loopBadMask[rel]&bit) == 0 && (loopDecMask[rel]&bit) != 0 && (loopIncMask[rel]&bit) == 0
+					// Preserve invariant upper bounds (k < X / k <= X) for monotonic decreasing vars,
+					// and invariant lower bounds (X < k / X <= k) for monotonic increasing vars!
+					var keptRels [16]vrRel
+					keptCnt := usize(0)
+					if isMonoInc || isMonoDec {
+						for ri := u16(0); ri < st.nRels && keptCnt < 16; ri++ {
+							r := st.rels[ri]
+							if isMonoDec && r.a == k && (r.kind == vrRelLT || r.kind == vrRelLE) {
+								if r.b > symKeyCount || r.b >= 64 || (mm&(u64(1)<<u64(r.b))) == 0 {
+									keptRels[keptCnt] = r
+									keptCnt++
+								}
+							} else if isMonoInc && r.b == k && (r.kind == vrRelLT || r.kind == vrRelLE) {
+								if r.a > symKeyCount || r.a >= 64 || (mm&(u64(1)<<u64(r.a))) == 0 {
+									keptRels[keptCnt] = r
+									keptCnt++
+								}
+							}
+						}
+					}
+					tlo, thi := vrTypeRange(env, env.Syms[symList[k]].TypeID)
+					vrInvalidateKey(&st, k)
+					st.lo[k] = tlo
+					st.hi[k] = thi
+					if isMonoInc {
+						if savedLo > st.lo[k] { st.lo[k] = savedLo }
+					} else if isMonoDec {
+						if savedHi < st.hi[k] { st.hi[k] = savedHi }
+					}
+					for ki := usize(0); ki < keptCnt; ki++ {
+						_ = vrAddRel(&st, keptRels[ki].kind, keptRels[ki].a, keptRels[ki].b)
+					}
+				}
+				vrClose(&st)
+			}
+
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				instIdx := blk.InstStart + ii
+				ins := m.Insts[instIdx]
+				op := ins.Op
+
+				if op == OpConst && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					dOff := ins.Dst - minV
+					dk := valKey[dOff]
+					if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+						nextKey++
+						dk = nextKey
+						valKey[dOff] = dk
+					}
+					if dk != 0 {
+						cv := m.ConstPool[ins.A]
+						vrSetRange(&st, dk, cv, cv)
+					}
+				} else if op == OpSymLoad && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					var sk u16 = 0
+					for k := u16(1); k <= symKeyCount; k++ {
+						if symList[k] == ins.A { sk = k; break }
+					}
+					if sk != 0 {
+						valKey[ins.Dst-minV] = sk
+					} else if usize(nextKey+1) < vrMaxKeys {
+						dOff := ins.Dst - minV
+						dk := valKey[dOff]
+						if dk == 0 {
+							nextKey++
+							dk = nextKey
+							valKey[dOff] = dk
+						}
+						tlo, thi := vrTypeRange(env, ins.Type)
+						vrSetRange(&st, dk, tlo, thi)
+					}
+				} else if op == OpSymStore && ins.A != 0 {
+					var sk u16 = 0
+					for k := u16(1); k <= symKeyCount; k++ {
+						if symList[k] == ins.A { sk = k; break }
+					}
+					if sk != 0 {
+						var srcK u16 = 0
+						if ins.B >= minV && ins.B <= maxV {
+							srcK = valKey[ins.B-minV]
+						}
+						var nlo i64 = vrInfMin
+						var nhi i64 = vrInfMax
+						tlo, thi := vrTypeRange(env, env.Syms[ins.A].TypeID)
+						if srcK != 0 {
+							nlo = st.lo[srcK]
+							nhi = st.hi[srcK]
+						}
+						if tlo > nlo { nlo = tlo }
+						if thi < nhi { nhi = thi }
+						vrInvalidateKey(&st, sk)
+						vrSetRange(&st, sk, nlo, nhi)
+						if srcK != 0 && srcK != sk {
+							_ = vrAddRel(&st, vrRelEQ, sk, srcK)
+							vrClose(&st)
+						}
+					}
+				} else if op == OpCopy && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					dOff := ins.Dst - minV
+					if ins.A >= minV && ins.A <= maxV && valKey[ins.A-minV] != 0 {
+						ak := valKey[ins.A-minV]
+						// Keep same key if destination type doesn't narrow/reinterpret sign
+						tlo, thi := vrTypeRange(env, ins.Type)
+						if st.lo[ak] >= tlo && st.hi[ak] <= thi {
+							valKey[dOff] = ak
+						} else {
+							dk := valKey[dOff]
+							if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+								nextKey++
+								dk = nextKey
+								valKey[dOff] = dk
+							}
+							if dk != 0 {
+								vrSetRange(&st, dk, tlo, thi)
+								if st.lo[ak] >= tlo && st.hi[ak] <= thi {
+									_ = vrTighten(&st, dk, st.lo[ak], st.hi[ak])
+								}
+							}
+						}
+					}
+				} else if op == OpBuiltin && (ins.Aux == gotype.BiLen || ins.Aux == gotype.BiCap) && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					dOff := ins.Dst - minV
+					dk := valKey[dOff]
+					if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+						nextKey++
+						dk = nextKey
+						valKey[dOff] = dk
+					}
+					if dk != 0 {
+						vrSetRange(&st, dk, 0, vrInfMax)
+						if ins.C >= 1 {
+							seqV := m.Args[ins.B]
+							seqTy := m.ValType[seqV]
+							uSeq := env.Under(seqTy)
+							if uSeq != 0 && env.Types[uSeq].Kind == gotype.TKArray {
+								al := i64(env.Types[uSeq].B)
+								vrSetRange(&st, dk, al, al)
+							} else if uSeq != 0 && env.Types[uSeq].Kind == gotype.TKPtr {
+								pe := env.Under(env.Types[uSeq].A)
+								if pe != 0 && env.Types[pe].Kind == gotype.TKArray {
+									al := i64(env.Types[pe].B)
+									vrSetRange(&st, dk, al, al)
+								}
+							}
+							if seqV >= minV && seqV <= maxV {
+								sqK := valKey[seqV-minV]
+								if sqK != 0 {
+									var isC u8 = 0
+									if ins.Aux == gotype.BiCap { isC = 1 }
+									vrAddLen(&st, dk, sqK, isC)
+									vrClose(&st)
+								}
+							}
+						}
+					}
+				} else if op == OpBuiltin && ins.Aux == gotype.BiMake && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					// Check make([]T, len [, cap]) dependent preconditions: len >= 0, cap >= 0, len <= cap!
+					dOff := ins.Dst - minV
+					dk := valKey[dOff]
+					if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+						nextKey++
+						dk = nextKey
+						valKey[dOff] = dk
+					}
+					if ins.C >= 2 {
+						lenV := m.Args[ins.B]
+						capV := m.Args[ins.B+1]
+						var lk u16 = 0
+						var ck u16 = 0
+						if lenV >= minV && lenV <= maxV { lk = valKey[lenV-minV] }
+						if capV >= minV && capV <= maxV { ck = valKey[capV-minV] }
+						if dk != 0 && lk != 0 {
+							vrAddLen(&st, lk, dk, 0)
+						}
+						if dk != 0 && ck != 0 {
+							vrAddLen(&st, ck, dk, 1)
+						}
+						if isFinal && !isStdFile(p, ins.File) {
+							if lk != 0 && st.hi[lk] < 0 && !hasDiagAt(p, ins.File, ins.Off) {
+								m.ContractViolations++
+								m.VRangeBugs++
+								p.AddError(ins.File, ins.Off, "[ZGO-E010] relational dependent contract violated: make() length is guaranteed negative")
+							} else if ck != 0 && st.hi[ck] < 0 && !hasDiagAt(p, ins.File, ins.Off) {
+								m.ContractViolations++
+								m.VRangeBugs++
+								p.AddError(ins.File, ins.Off, "[ZGO-E010] relational dependent contract violated: make() capacity is guaranteed negative")
+							} else if lk != 0 && ck != 0 && (vrHasRel(&st, vrRelLT, ck, lk) || st.lo[lk] > st.hi[ck]) && !hasDiagAt(p, ins.File, ins.Off) {
+								m.ContractViolations++
+								m.VRangeBugs++
+								p.AddError(ins.File, ins.Off, "[ZGO-E010] relational dependent contract violated: make() length exceeds capacity (len > cap)")
+							}
+						}
+					}
+				} else if op == OpBuiltin && ins.Aux == gotype.BiCopy && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					// Dependent postcondition of copy(dst, src): 0 <= ret <= len(dst) && ret <= len(src)!
+					dOff := ins.Dst - minV
+					dk := valKey[dOff]
+					if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+						nextKey++
+						dk = nextKey
+						valKey[dOff] = dk
+					}
+					if dk != 0 {
+						vrSetRange(&st, dk, 0, vrInfMax)
+						if ins.C >= 2 {
+							dstV := m.Args[ins.B]
+							srcV := m.Args[ins.B+1]
+							if dstV >= minV && dstV <= maxV && valKey[dstV-minV] != 0 {
+								if dlk := vrSeqLenKey(&st, valKey[dstV-minV], 0); dlk != 0 {
+									_ = vrAddRel(&st, vrRelLE, dk, dlk)
+								}
+							}
+							if srcV >= minV && srcV <= maxV && valKey[srcV-minV] != 0 {
+								if slk := vrSeqLenKey(&st, valKey[srcV-minV], 0); slk != 0 {
+									_ = vrAddRel(&st, vrRelLE, dk, slk)
+								}
+							}
+							vrClose(&st)
+						}
+					}
+				} else if op == OpBin && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					dOff := ins.Dst - minV
+					var ak u16 = 0
+					var bk u16 = 0
+					if ins.A >= minV && ins.A <= maxV { ak = valKey[ins.A-minV] }
+					if ins.B >= minV && ins.B <= maxV { bk = valKey[ins.B-minV] }
+					bop := ins.Aux
+					if bop == golex.TokLt || bop == golex.TokLe || bop == golex.TokGt || bop == golex.TokGe || bop == golex.TokEqEq || bop == golex.TokNotEq {
+						if ak != 0 && bk != 0 {
+							cmpFacts[dOff] = vrCmpFact{valid: true, op: bop, a: ak, b: bk}
+						}
+					} else if !env.IsFloat(ins.Type) {
+						dk := valKey[dOff]
+						if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+							nextKey++
+							dk = nextKey
+							valKey[dOff] = dk
+						}
+						if dk != 0 {
+							tlo, thi := vrTypeRange(env, ins.Type)
+							vrSetRange(&st, dk, tlo, thi)
+							if ak != 0 && bk != 0 {
+								alo := st.lo[ak]; ahi := st.hi[ak]
+								blo := st.lo[bk]; bhi := st.hi[bk]
+								if bop == golex.TokPlus {
+									if alo > vrInfMin && blo > vrInfMin && ahi < vrInfMax && bhi < vrInfMax {
+										_ = vrTighten(&st, dk, alo+blo, ahi+bhi)
+									} else if alo > vrInfMin && blo > vrInfMin {
+										_ = vrTighten(&st, dk, alo+blo, vrInfMax)
+									}
+									if blo == bhi && blo > -1000000 && blo < 1000000 {
+										_ = vrAddOff(&st, dk, ak, blo)
+										vrClose(&st)
+									} else if alo == ahi && alo > -1000000 && alo < 1000000 {
+										_ = vrAddOff(&st, dk, bk, alo)
+										vrClose(&st)
+									}
+								} else if bop == golex.TokMinus {
+									if vrHasRel(&st, vrRelEQ, ak, bk) {
+										vrSetRange(&st, dk, 0, 0)
+									} else if alo > vrInfMin && blo > vrInfMin && ahi < vrInfMax && bhi < vrInfMax {
+										_ = vrTighten(&st, dk, alo-bhi, ahi-blo)
+									}
+									if blo == bhi && blo > -1000000 && blo < 1000000 {
+										_ = vrAddOff(&st, dk, ak, -blo)
+										vrClose(&st)
+									}
+								} else if bop == golex.TokAmp {
+									if blo == bhi && blo >= 0 {
+										_ = vrTighten(&st, dk, 0, blo)
+									} else if alo == ahi && alo >= 0 {
+										_ = vrTighten(&st, dk, 0, alo)
+									}
+								} else if bop == golex.TokShr {
+									if isFinal && !isStdFile(p, ins.File) && bhi < 0 && !hasDiagAt(p, ins.File, ins.Off) {
+										m.ContractViolations++
+										m.VRangeBugs++
+										p.AddError(ins.File, ins.Off, "[ZGO-E010] relational dependent contract violated: negative right-shift count")
+									}
+									if alo >= 0 && blo == bhi && blo >= 0 && blo <= 60 {
+										_ = vrTighten(&st, dk, alo>>u64(blo), ahi>>u64(blo))
+									}
+								} else if bop == golex.TokShl {
+									if isFinal && !isStdFile(p, ins.File) && bhi < 0 && !hasDiagAt(p, ins.File, ins.Off) {
+										m.ContractViolations++
+										m.VRangeBugs++
+										p.AddError(ins.File, ins.Off, "[ZGO-E010] relational dependent contract violated: negative left-shift count")
+									}
+								} else if bop == golex.TokSlash || bop == golex.TokPercent {
+									if isFinal && !isStdFile(p, ins.File) && blo == 0 && bhi == 0 && !hasDiagAt(p, ins.File, ins.Off) {
+										m.DivZeroCount++
+										m.VRangeBugs++
+										p.AddError(ins.File, ins.Off, "[ZGO-E008] guaranteed integer division/modulo by zero (proven by relational value-range analysis)")
+									}
+									if bop == golex.TokPercent && blo == bhi && blo > 0 {
+										if alo >= 0 {
+											_ = vrTighten(&st, dk, 0, blo-1)
+										} else {
+											_ = vrTighten(&st, dk, -(blo - 1), blo-1)
+										}
+									} else if bop == golex.TokSlash && blo == bhi && blo > 0 && alo >= 0 {
+										_ = vrTighten(&st, dk, alo/blo, ahi/blo)
+									}
+								}
+							}
+						}
+					}
+				} else if op == OpIndexAddr || op == OpStrIndex {
+					var seqK u16 = 0
+					var idxK u16 = 0
+					if ins.A >= minV && ins.A <= maxV { seqK = valKey[ins.A-minV] }
+					if ins.B >= minV && ins.B <= maxV { idxK = valKey[ins.B-minV] }
+					var arrLen i64 = -1
+					if op == OpIndexAddr {
+						ub := env.Under(ins.C)
+						if ub != 0 && env.Types[ub].Kind == gotype.TKArray {
+							arrLen = i64(env.Types[ub].B)
+						}
+					}
+					lenK := vrSeqLenKey(&st, seqK, 0)
+					if isFinal {
+						// 1. Relational BCE proof: lo(idx) >= 0 && (LT(idx, len) || hi(idx) < arrLen || hi(idx) < lo(len))
+						proven := false
+						if idxK != 0 && st.lo[idxK] >= 0 {
+							if arrLen > 0 && st.hi[idxK] < arrLen {
+								proven = true
+							} else if lenK != 0 && (vrHasRel(&st, vrRelLT, idxK, lenK) || (st.lo[lenK] > 0 && st.hi[idxK] < st.lo[lenK])) {
+								proven = true
+							}
+						}
+						if proven && ins.Aux == 0 {
+							m.Insts[instIdx].Aux = 1
+							m.VRangeBCE++
+							env.ProvenBCECount++
+						}
+						// 2. Guaranteed OOB detection (user code only, 100% certain!)
+						if !proven && !isStdFile(p, ins.File) && idxK != 0 && !hasDiagAt(p, ins.File, ins.Off) {
+							oob := false
+							if st.hi[idxK] < 0 {
+								oob = true
+							} else if arrLen >= 0 && st.lo[idxK] >= arrLen {
+								oob = true
+							} else if lenK != 0 && (vrHasRel(&st, vrRelLE, lenK, idxK) || (st.hi[lenK] < vrInfMax && st.lo[idxK] >= st.hi[lenK])) {
+								oob = true
+							}
+							if oob {
+								env.StaticOOBCount++
+								m.VRangeBugs++
+								p.AddError(ins.File, ins.Off, "[ZGO-E002] guaranteed out-of-bounds index (proven by relational value-range analysis)")
+							}
+						}
+					}
+					// Post-access refinement (Go BCE hint `_ = b[7]`): surviving seq[idx] proves idx >= 0 and idx < len(seq)!
+					if seqK != 0 && idxK != 0 && st.lo[idxK] >= 0 {
+						if lenK == 0 && usize(nextKey+1) < vrMaxKeys {
+							nextKey++
+							lenK = nextKey
+							vrSetRange(&st, lenK, 0, vrInfMax)
+							vrAddLen(&st, lenK, seqK, 0)
+						}
+						if lenK != 0 {
+							if vrAddRel(&st, vrRelLT, idxK, lenK) {
+								vrClose(&st)
+							}
+						}
+					}
+					// OpStrIndex always produces a byte in [0, 255] (enables BCE on 256-entry lookup tables!)
+					if op == OpStrIndex && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+						dOff := ins.Dst - minV
+						dk := valKey[dOff]
+						if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+							nextKey++
+							dk = nextKey
+							valKey[dOff] = dk
+						}
+						if dk != 0 {
+							vrSetRange(&st, dk, 0, 255)
+						}
+					}
+				} else if op == OpSliceExpr {
+					var loV u32 = ins.B
+					var hiV u32 = ins.C
+					var maxVArg u32 = 0
+					if ins.Aux == 1 {
+						loV = m.Args[ins.A+1]
+						hiV = m.Args[ins.A+2]
+						maxVArg = m.Args[ins.A+3]
+					}
+					var loK u16 = 0
+					var hiK u16 = 0
+					var maxK u16 = 0
+					if loV != 0 && loV >= minV && loV <= maxV { loK = valKey[loV-minV] }
+					if hiV != 0 && hiV >= minV && hiV <= maxV { hiK = valKey[hiV-minV] }
+					if maxVArg != 0 && maxVArg >= minV && maxVArg <= maxV { maxK = valKey[maxVArg-minV] }
+					if isFinal && !isStdFile(p, ins.File) && !hasDiagAt(p, ins.File, ins.Off) {
+						badSlice := false
+						if loK != 0 && st.hi[loK] < 0 { badSlice = true }
+						if hiK != 0 && st.hi[hiK] < 0 { badSlice = true }
+						if maxK != 0 && st.hi[maxK] < 0 { badSlice = true }
+						if loK != 0 && hiK != 0 && (vrHasRel(&st, vrRelLT, hiK, loK) || st.lo[loK] > st.hi[hiK]) {
+							badSlice = true
+						}
+						if hiK != 0 && maxK != 0 && (vrHasRel(&st, vrRelLT, maxK, hiK) || st.lo[hiK] > st.hi[maxK]) {
+							badSlice = true
+						}
+						if badSlice {
+							env.StaticOOBCount++
+							m.VRangeBugs++
+							p.AddError(ins.File, ins.Off, "[ZGO-E002] guaranteed invalid slice bounds (negative or inverted lo > hi, proven by relational value-range analysis)")
+						}
+					}
+					// Record resulting slice length for `s[:hi]` or `s[0:hi]` -> len(dst) == hi!
+					if ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV && hiK != 0 && (loV == 0 || (loK != 0 && st.lo[loK] == 0 && st.hi[loK] == 0)) {
+						dOff := ins.Dst - minV
+						dk := valKey[dOff]
+						if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+							nextKey++
+							dk = nextKey
+							valKey[dOff] = dk
+						}
+						if dk != 0 {
+							vrAddLen(&st, hiK, dk, 0)
+						}
+					}
+				} else if (op == OpLoad || op == OpCall || op == OpIfaceCall || op == OpCallIndirect) && ins.Dst != 0 && ins.Dst >= minV && ins.Dst <= maxV {
+					// Seed exact type-width bounds for loaded/returned integers (e.g. `byte` in [0, 255], `uint16` in [0, 65535])
+					tlo, thi := vrTypeRange(env, ins.Type)
+					if tlo > vrInfMin || thi < vrInfMax {
+						dOff := ins.Dst - minV
+						dk := valKey[dOff]
+						if dk == 0 && usize(nextKey+1) < vrMaxKeys {
+							nextKey++
+							dk = nextKey
+							valKey[dOff] = dk
+						}
+						if dk != 0 {
+							vrSetRange(&st, dk, tlo, thi)
+						}
+					}
+				}
+			}
+
+			// Propagate to successors with edge refinement!
+			if blk.InstCount == 0 {
+				continue
+			}
+			last := m.Insts[blk.InstStart+blk.InstCount-1]
+			if last.Op == OpJump {
+				if last.A >= fn.BlockStart && last.A < fn.BlockStart+nb {
+					trel := last.A - fn.BlockStart
+					if vrJoinInto(&m.vrStates[trel], &st, nextKey) {
+						sweepChanged = true
+					}
+				}
+			} else if last.Op == OpBranch {
+				var cf vrCmpFact
+				if last.A >= minV && last.A <= maxV {
+					cf = cmpFacts[last.A-minV]
+				}
+				// Off-by-one loop detector: `for i := 0; i <= len(s); i++ { s[i] }`
+				if isFinal && !isStdFile(p, last.File) && isLoopHdr[rel] && cf.valid {
+					var leIdx u16 = 0
+					var leLim u16 = 0
+					if cf.op == golex.TokLe {
+						leIdx = cf.a; leLim = cf.b
+					} else if cf.op == golex.TokGe {
+						leIdx = cf.b; leLim = cf.a
+					}
+					if leIdx > 0 && leIdx <= symKeyCount && leIdx < 64 && (loopIncMask[rel]&(u64(1)<<u64(leIdx))) != 0 && (loopBadMask[rel]&(u64(1)<<u64(leIdx))) == 0 {
+						// Find if `leLim` is len(seq) for some seqKey
+						var targetSeq u16 = 0
+						for li := u16(0); li < st.nLens; li++ {
+							if st.lens[li].lenKey == leLim && st.lens[li].isCap == 0 {
+								targetSeq = st.lens[li].seqKey
+								break
+							}
+						}
+						if targetSeq != 0 && last.B >= fn.BlockStart && last.B < fn.BlockStart+nb {
+							bodyB := m.Blocks[last.B]
+							// Check unconditional accesses in bodyB before any branch/return
+							for bi := u32(0); bi < bodyB.InstCount; bi++ {
+								bins := m.Insts[bodyB.InstStart+bi]
+								if bins.Op == OpBranch || bins.Op == OpReturn {
+									break
+								}
+								if (bins.Op == OpIndexAddr || bins.Op == OpStrIndex) && !hasDiagAt(p, bins.File, bins.Off) {
+									var bSeq u16 = 0
+									var bIdx u16 = 0
+									if bins.A >= minV && bins.A <= maxV { bSeq = valKey[bins.A-minV] }
+									if bins.B >= minV && bins.B <= maxV { bIdx = valKey[bins.B-minV] }
+									if bSeq == targetSeq && bIdx == leIdx {
+										env.StaticOOBCount++
+										m.VRangeBugs++
+										p.AddError(bins.File, bins.Off, "[ZGO-E002] off-by-one loop out-of-bounds: loop condition allows i == len(s) before unconditional s[i]")
+									}
+								}
+							}
+						}
+					}
+				}
+
+				var stTrue vrState = st
+				vrApplyBranchFact(&stTrue, cf, true)
+				trueImpossible := vrIsContradiction(&stTrue, nextKey)
+
+				var stFalse vrState = st
+				vrApplyBranchFact(&stFalse, cf, false)
+				falseImpossible := vrIsContradiction(&stFalse, nextKey)
+
+				if isFinal && !isStdFile(p, last.File) && cf.valid && (trueImpossible || falseImpossible) && !hasDiagAt(p, last.File, last.Off) {
+					if trueImpossible {
+						p.AddWarn(last.File, last.Off, "[ZGO-W006] relational branch condition is always false (proven by relational value-range analysis)")
+					}
+				}
+
+				if !trueImpossible && last.B >= fn.BlockStart && last.B < fn.BlockStart+nb {
+					trel := last.B - fn.BlockStart
+					if vrJoinInto(&m.vrStates[trel], &stTrue, nextKey) {
+						sweepChanged = true
+					}
+				}
+				if !falseImpossible && last.C >= fn.BlockStart && last.C < fn.BlockStart+nb {
+					frel := last.C - fn.BlockStart
+					if vrJoinInto(&m.vrStates[frel], &stFalse, nextKey) {
+						sweepChanged = true
+					}
+				}
+			}
+		}
+
+		if !sweepChanged && !isFinal {
+			// Run one final checking sweep with converged facts!
+			sweep = 2
+		}
+	}
+}

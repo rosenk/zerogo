@@ -45,8 +45,11 @@ func RunLinearAndChecks(p *gopool.Pool, env *gotype.TypeEnv, m *Program, opts An
 	planMemoryOps(p, env, m, opts)
 
 	// 4. Deep principle-based verification (inferred 2-state typestate, loop/recursion progress,
-	//    and path-sensitive value/nullness lattice abstract interpretation)
+	//    path-sensitive value/nullness lattice, and MIR kernel syscall dependent contracts)
 	RunDeepVerification(p, env, m)
+
+	// 5. Flix-style Lattice Datalog relational value-range & dependent-type BCE + verifier
+	RunVRange(p, env, m)
 }
 
 func hasDiagAt(p const *gopool.Pool, file u16, off u32) bool {

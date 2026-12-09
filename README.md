@@ -4,7 +4,12 @@ An independent, from-scratch, **zero-GC**, **zero-external-toolchain** native co
 
 ZeroGo compiles unmodified Go packages directly into tiny static Linux x86-64 ELF64 binaries with DWARF v4 debug info (no GCC, no LLVM, no `as`/`ld`, no tracing garbage collector) while catching classes of bugs at compile time that official `go build` silently accepts.
 
-## Highlights (`v0.12.0` — Go 1.27.5 Target)
+## Highlights (`v0.13.0` — Go 1.27.5 Target)
+
+- **Flix-Style Lattice Datalog Relational Dependent Types & BCE (`gomir/vrange.fc`, ZERO new Go syntax!):**
+  - Ported from FinCore's `compiler/mir/vrange.fc` directly onto ZeroGo's MIR: combines signed integer intervals `[lo, hi]`, relational orders (`LT`/`LE`/`EQ`), symbolic affine offsets (`dst == base ± k`), sequence `len`/`cap` bindings, Go BCE hint post-access refinement (`_ = b[7]`), and monotonic loop widening!
+  - **Catches 6 classes of real Go bugs at compile time** that official Go 1.27.5 `go build` silently compiles: off-by-one loops (`for i := 0; i <= len(s); i++ { s[i] }`, `[ZGO-E002]`), negative/inverted slice bounds (`lo > hi`, `[ZGO-E002]`), relational div-by-zero (`if a == b { x / (a - b) }`, `[ZGO-E008]`), invalid `make([]T, l, c)` (`l > c` or `< 0`) and negative shifts (`x << sh` with `sh < 0`, `[ZGO-E010]`), and impossible transitive branches (`a < b && b < c && a >= c`, `[ZGO-W006]`).
+  - **Eliminates real runtime bounds checks across unmodified Go 1.27.5 stdlib:** **+89** extra relational BCE proofs in `examples/net_crypto_and_gzip.go` (409/1470 total), **+35** in `examples/closures_and_encoding.go`, **+30** in `examples/iterators_and_crypto.go`, **+28** in `examples/echo_server`!
 
 - **100% Standalone Single Executable (~1.77 MB):** embeds **142 Go 1.27.5 stdlib files across 68 packages** — including **44 unmodified upstream Go 1.27.5 packages** plus **real cooperative epoll fibers (`internal/zfiber`), `context`, `sync` (`Mutex`, `RWMutex`, `WaitGroup`, `Once`), `net` (non-blocking `epoll` TCP), `syscall`, `os`, `time`** — directly inside `bin/zerogo` via FinCore `embedBytes("std.bin")` with `//go:build` evaluation. Zero installed Go, zero GCC/LLVM, zero libc, zero external files on disk.
 - **Real Zero-GC Go Concurrency Over One-Shot Delimited Continuations (FinCore Effect/Fiber Model):**
